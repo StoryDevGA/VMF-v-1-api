@@ -1,4 +1,6 @@
 import crypto from 'node:crypto'
+import { researchSourceInputSchema, buildPublicResearchSource, projectPublicResearchSource,
+  assertPublicResearchSourcePairs } from './publicResearchSourceContract.js'
 import { originalSourceLocator, projectOriginalContentReference, originalHash, requireOriginal, decodeOriginalInput } from './evidenceOriginalContentContract.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
 import { lookup } from 'node:dns/promises'
@@ -1145,15 +1147,7 @@ const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onP
       const { done, value } = await reader.read()
       assertWebsiteAcquisitionActive(signal)
       if (done) break
-      if (retainOriginalBytes) {
-        if (!(value instanceof Uint8Array)) throw new Error('Website response is not a byte stream.')
-        originalByteLength += value.byteLength
-        if (originalByteLength > 320000) {
-          cancelOnAbort()
-          throw new Error('Website original exceeds its supported byte limit.')
-        }
-        originalChunks.push(Buffer.from(value))
-      }
+      // Charge the received chunk before a retention ceiling can reject it.
       if (maxResponseBytes !== undefined) {
         if (!(value instanceof Uint8Array)) throw new Error('Website response is not a byte stream.')
         bytesRead += value.byteLength
@@ -1162,6 +1156,15 @@ const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onP
           cancelOnAbort()
           throw new Error('Website response exceeded its research byte limit.')
         }
+      }
+      if (retainOriginalBytes) {
+        if (!(value instanceof Uint8Array)) throw new Error('Website response is not a byte stream.')
+        originalByteLength += value.byteLength
+        if (originalByteLength > 320000) {
+          cancelOnAbort()
+          throw new Error('Website original exceeds its supported byte limit.')
+        }
+        originalChunks.push(Buffer.from(value))
       }
       const decodedChunk = decoder.decode(value, { stream: true })
       const remainingCharacters = maxCharacters - text.length
@@ -2343,7 +2346,7 @@ export const buildControlledReplayEvidenceFromDecodedHtml = ({ html, descriptor,
 
 export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
   html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt,
-  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit,
+  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit, researchSource,
 } = {}) => {
   if (typeof recordSourceCapture !== 'boolean') throw new Error('Website source capture mode must be a boolean.')
   if (typeof html !== 'string') throw new Error('Website decoded HTML must be a string.')
@@ -2415,11 +2418,15 @@ export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
     contentCharacterLimit: characterLimit,
   }
 
-  return {
-    source,
-    sourceRegistryEntry,
-    evidenceObjects,
+  if (researchSource !== undefined) {
+    if (evidenceObjects.some(row => !row.evidenceSupport)) {
+      throw new Error('Public-source provenance requires exact support for every candidate.')
+    }
+    const provenance = buildPublicResearchSource(source, researchSource)
+    source.publicResearchProvenance = provenance
+    sourceRegistryEntry.publicResearchProvenance = structuredClone(provenance)
   }
+  return { source, sourceRegistryEntry, evidenceObjects }
 }
 
 const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
@@ -2430,6 +2437,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   retainOriginalBytes = false,
   acquisitionIdentity,
   researchTransport,
+  researchSource,
   observeResearchTransport,
   signal,
 } = {}) => {
@@ -2445,7 +2453,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
     response = await fetchWebsiteWithGovernedRedirects({
       normalizedUrl,
       signal,
-      ...(researchTransport ? { maxRedirects: 0 } : {}),
+      ...(researchTransport || researchSource ? { maxRedirects: 0 } : {}),
     })
   } catch (err) {
     throw new Error(err?.message || 'Website acquisition could not fetch the requested website.')
@@ -2453,6 +2461,9 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
 
   const finalUrl = response?.url || normalizedUrl
   assertWebsiteDomainBoundary({ requestedUrl: normalizedUrl, finalUrl })
+  if (researchSource !== undefined && finalUrl !== normalizedUrl) {
+    throw new Error('Public-source fixtures must not redirect.')
+  }
   observeResearchTransport?.({ httpStatus: response.status, requestedUrl: normalizedUrl, finalUrl, responseText: '', bytesRead: 0 })
 
   if (!response?.ok && !researchTransport) {
@@ -2502,7 +2513,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
       throw new Error('Website research response was unsuccessful or partial.')
     const material = buildWebsiteDiscoveryEvidenceFromDecodedHtml({
       html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt, recordSourceCapture,
-      contentTruncated, charactersRead, characterLimit,
+      contentTruncated, charactersRead, characterLimit, researchSource,
     })
     if (acquisitionIdentity) {
       for (const source of [material.source, material.sourceRegistryEntry]) {
@@ -2521,6 +2532,10 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
 }
 
 export const acquireWebsiteDiscoveryEvidence = async (options = {}) => {
+  if (options.researchSource !== undefined) {
+    researchSourceInputSchema.parse(options.researchSource)
+    if (options.recordSourceCapture !== true) throw new Error('Public-source provenance requires recorded capture.')
+  }
   if (options.acquisitionIdentity !== undefined) {
     const identity = options.acquisitionIdentity
     const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
@@ -2793,6 +2808,7 @@ const buildSourceRegistryEntryFromLineage = ({
     sourceId,
     sourceType: inputConfig.sourceType || source.sourceType || source.type || 'DISCOVERY_NOTES',
     ...original,
+    ...projectPublicResearchSource(source),
     ...(Object.hasOwn(original, 'originalContentRef') ? { sourceRef: originalSourceLocator(source),
       ...(source.contentHash != null ? { contentHash: source.contentHash } : {}) } : {}),
     ...projectControlledReplayProvenance(source),
@@ -3028,6 +3044,7 @@ export const buildDiscoverySourceRegistry = ({
   sources = [],
 } = {}) => {
   const existingRegistry = Array.isArray(sourceRegistry) ? sourceRegistry : []
+  if (existingRegistry.length && sources.length) assertPublicResearchSourcePairs(sources, existingRegistry)
   const registry = existingRegistry.length > 0
     ? existingRegistry
     : sources
@@ -3055,6 +3072,7 @@ export const buildDiscoverySourceRegistry = ({
       sourceId,
       sourceType: String(source?.sourceType || source?.type || 'DISCOVERY_NOTES').trim(),
       ...projectOriginalContentReference(source),
+      ...projectPublicResearchSource(source),
       ...projectControlledReplayProvenance(source),
       ...postLock,
       label: String(source?.label || sourceId || '').trim(),

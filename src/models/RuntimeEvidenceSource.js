@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { validatePublicResearchSource } from '../services/publicResearchSourceContract.js'
 import { validPostLockRow } from '../services/postLockEvidenceIntakeContract.js'
 import { projectPostLockOrigin } from '../services/postLockSuccessorAdmissionContract.js'
 import { sourceVerificationContextSchema } from '../services/sourceVerificationContext.js'
@@ -34,6 +35,12 @@ const runtimeEvidenceSourceSchema = createRuntimeStateSchema({
   collection: 'runtime_evidence_sources',
   validatePostLockAssociation: row => validPostLockRow(row, 'source'),
   fields: {
+    publicResearchProvenance: { type: mongoose.Schema.Types.Mixed, default: undefined, validate: {
+      validator: function (value) {
+        if (value === undefined) return true
+        try { validatePublicResearchSource(value, this.toObject({ depopulate: true })); return true } catch { return false }
+      }, message: 'Invalid public-source provenance.',
+    } },
     originalContentRef: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true, validate: {
       validator: function (value) {
         if (value === undefined) return true

@@ -63,6 +63,7 @@
     "jsonwebtoken": "^9.0.3",
     "jszip": "3.10.1",
     "mongoose": "^8.18.2",
+    "parse5": "8.1.1",
     "pdfjs-dist": "^4.3.136",
     "pdfkit": "0.19.1",
     "pino": "^9.5.0",

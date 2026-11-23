@@ -1,4 +1,10 @@
 import { beforeAll, afterAll, test, expect, jest } from '@jest/globals'
+import { spawnSync } from 'node:child_process'
+import { coverageSources, researchSourceFor } from './fixtures/publicResearchCoverageFixture.js'
+import { acquirePublicResearchFixturePages } from '../services/publicResearchTraversalService.js'
+import { normalizeDiscoveryEvidenceObjects, buildDiscoverySourceRegistry } from '../services/discoveryIntelligenceService.js'
+import { lookupAcquisitionRequest, startAcquisitionRun, bindAcquisitionSourceProcessing, withAcquisitionTransaction,
+  recordAcquisitionTerminal, readCommittedAcquisition } from '../services/acquisitionRunService.js'
 import { createRetainedPdfFixture, createRetainedPptxFixture, retainedDocumentText } from './fixtures/retainedDocumentFormats.js'
 import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -42,7 +48,7 @@ const database = `original_content_${namespace.replaceAll('-', '')}`
 const rollbackStages = ['root-audit', 'capture-audit', 'chunk', 'receipt']
 const mismatchedContexts = ['capture', 'metadata', 'bytes', 'recovery'].flatMap(surface => ['tenant', 'customer']
   .map(context => ({ surface, context, label: `selected-${surface}-${context}` })))
-const labels = ['golden', 'reuse', ...rollbackStages.map(stage => `rollback-${stage}`), 'read-audit', 'tamper', 'scope',
+const labels = ['research-coverage', 'research-coverage-protected', 'golden', 'reuse', ...rollbackStages.map(stage => `rollback-${stage}`), 'read-audit', 'tamper', 'scope',
   'scope-foreign', ...mismatchedContexts.map(row => row.label), 'dependency-runtime', 'dependency-content',
   'policy', 'decided', 'concurrent', 'parent', 'expired', 'changed', 'reviewed', 'url-adapter', 'url-adapter-failure', 'url-adapter-policy', 'url-adapter-identity', 'url-scope', 'url-scope-other-tenant', 'url-scope-other-customer', 'url-scope-dependency', 'upload-txt', 'upload-docx', 'upload-pdf', 'upload-pptx', 'upload-failure', 'upload-policy', 'upload-identity', 'upload-scope', 'upload-scope-other-tenant', 'upload-scope-other-customer', 'upload-dependency', 'upload-mixed', 'upload-url-mixed']
 const oid = label => new mongoose.Types.ObjectId(createHash('sha256').update(`${namespace}:${label}`).digest('hex').slice(0, 24))
@@ -559,6 +565,160 @@ test('existing source review decisions refuse attachment without clearing record
 
 // Exercise the actual mounted discovery-input owner. Fetch and DNS are supplied
 // self-authored responses; permissions, acquisition/native persistence and audits are real.
+
+test('research coverage source checkpoint persists four distinct originals with qualified category metadata', async () => {
+  const label = 'research-coverage', initial = await seed(label, undefined, [])
+  const beforeCanary = await seed('research-coverage-protected')
+  const canaryHash = originalByteHash(mongoose.mongo.BSON.serialize(beforeCanary))
+  const inputs = { companyName: 'Self-authored source checkpoint', marketRegion: 'Synthetic region',
+    targetOffer: 'Synthetic monitoring', companyWebsite: coverageSources[0].url,
+    websiteSources: coverageSources.map(row => row.url) }
+  const payload = { requestKey: randomUUID(), expectedUpdatedAt: initial.updatedAt.toISOString(),
+    acquisitionProfile: 'STANDARD', inputs }
+  const context = await lookupAcquisitionRequest({ runtimeInstance: initial, actorUserId: String(ids.actor),
+    actionKey: 'SAVE_DISCOVERY_INPUTS', payload })
+  await startAcquisitionRun(context, inputs)
+  const originalFetch = globalThis.fetch, originalDns = globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__
+  const fixtureByUrl = new Map(coverageSources.map(row => [row.url, row]))
+  const fetch = jest.fn(async url => {
+    const row = fixtureByUrl.get(String(url))
+    if (!row) throw new Error('UNEXPECTED_FIXTURE_DESTINATION')
+    return new Response(Buffer.from(row.html, 'utf8'), { headers: { 'content-type': 'text/html' } })
+  })
+  globalThis.fetch = fetch
+  globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = jest.fn(async host => {
+    if (!coverageSources.some(row => new URL(row.url).hostname === host)) throw new Error('UNEXPECTED_FIXTURE_HOST')
+    return [{ address: '93.184.216.34', family: 4 }]
+  })
+  try {
+    const traversal = await acquirePublicResearchFixturePages({ mode: 'PROVIDER_FREE_FIXTURE',
+      startingUrl: coverageSources[0].url, approvedUrls: coverageSources.slice(0, 2).map(row => row.url),
+      acquisitionProfile: 'STANDARD', researchSource: researchSourceFor(coverageSources[0]),
+      acquisitionIdentity: { runId: context.runId, attemptId: context.executionAttemptId, inputIndex: 0 },
+      limits: { maxPages: 2, maxDepth: 1, maxLinks: 20, maxPageBytes: 320000,
+        maxTotalBytes: 640000, maxRequestMs: 6000, maxElapsedMs: 18000 } })
+    expect(traversal.outcome).toBe('COMPLETE')
+    expect(traversal.pages.map(row => ({ url: row.url, depth: row.depth }))).toEqual([
+      { url: coverageSources[0].url, depth: 0 }, { url: coverageSources[1].url, depth: 1 }])
+    expect(traversal.links).toEqual([{ fromUrl: coverageSources[0].url, url: coverageSources[1].url,
+      depth: 1, outcome: 'SUCCEEDED' }])
+    const materials = [...traversal.materials]
+    for (const [index, row] of coverageSources.slice(2).entries()) {
+      const inputIndex = index + 2
+      materials.push(await acquireWebsiteDiscoveryEvidence({ websiteUrl: row.url, acquiredAt: new Date().toISOString(),
+        acquisitionProfile: 'STANDARD', recordSourceCapture: true, retainOriginalBytes: true,
+        acquisitionIdentity: { runId: context.runId, attemptId: context.executionAttemptId, inputIndex },
+        researchSource: researchSourceFor(row) }))
+    }
+    expect(fetch).toHaveBeenCalledTimes(4)
+    const sources = materials.map(row => row.source)
+    const evidenceObjects = normalizeDiscoveryEvidenceObjects({ sources, evidenceObjects: materials.flatMap(row => row.evidenceObjects) })
+    const sourceRegistry = buildDiscoverySourceRegistry({ sources,
+      sourceRegistry: materials.map(row => row.sourceRegistryEntry), evidenceObjects })
+    const pack = { inputComplete: true, acquisitionProfile: 'STANDARD', sourceRegistry, evidenceObjects,
+      lineage: { sources }, acquisition: { websiteAcquisition: { latestAttempt: { items: materials.map((row, inputIndex) => ({
+        inputIndex, status: 'SUCCEEDED', sourceId: row.source.sourceId, evidenceObjectCount: row.evidenceObjects.length,
+      })) } }, documentAcquisition: { latestAttempt: { items: [] } } } }
+    bindAcquisitionSourceProcessing(context, pack)
+    context.extractionSettled = true
+    const next = versionFor(label, 'captured'), framework = { ...initial.framework_state,
+      evidence_pack: pack, intelligence_graph: { graphVersion: next, nodes: [], edges: [] } }
+    const save = async () => withAcquisitionTransaction(async session => {
+      await stageRuntimeStateSourceRollover({ runtimeInstance: initial, expectedStateVersion: initial.stateVersion,
+        nextStateVersion: next, nextFrameworkState: framework, mutationTimestamp: new Date().toISOString(), session })
+      const changed = await Runtime.collection.updateOne({ _id: initial._id, stateVersion: initial.stateVersion },
+        { $set: { framework_state: framework, stateVersion: next, updatedAt: new Date() } }, { session })
+      expect(changed.modifiedCount).toBe(1)
+      const audit = await auditService.log({ actorUserId: String(ids.actor), action: 'RUNTIME_STATE_MUTATED',
+        resourceType: 'RuntimeInstance', resourceId: initial._id,
+        scope: { ...scopeQuery, runtimeInstanceId: String(initial._id) },
+        diff: { stateVersion: next, acquisitionRunId: context.runId } }, { session, throwOnError: true })
+      await recordAcquisitionTerminal({ context, pack, outputStateVersion: next, saveAudit: audit, session })
+    }, context)
+    // Real rollback after native inserts and root CAS, not a callback-only session mock.
+    const beforeSave = await snapshot(), originalLog = auditService.log.bind(auditService)
+    const failure = jest.spyOn(auditService, 'log').mockImplementation(async (event, options) => {
+      if (event.action === 'RUNTIME_STATE_MUTATED') throw new Error('SYNTHETIC_REQUIRED_AUDIT_FAILURE')
+      return originalLog(event, options)
+    })
+    try { await expect(save()).rejects.toThrow() } finally { failure.mockRestore() }
+    expect(await snapshot()).toEqual(beforeSave)
+    await save()
+    const run = await readCommittedAcquisition(context)
+    expect(run.canonicalSaved).toBe(true)
+    expect(run.outcomes.filter(row => row.kind === 'WEBSITE' && row.status === 'SUCCEEDED')).toHaveLength(4)
+    const captured = await rootFor(label)
+    const policy = { ...fixture.policy, profiles: materials.map((material, index) => ({
+      actorUserId: String(ids.actor), binding: { customerId: String(ids.customer), tenantId: String(ids.tenant),
+        runtimeInstanceId: String(initial._id), runtimeInstanceKey: initial.runtimeInstanceKey, revisionNumber: 1,
+        sourceId: material.source.sourceId, sourceContentHash: material.source.contentHash,
+        sourceLocator: coverageSources[index].url }, inputKind: 'PUBLIC_URL',
+      byteHash: originalByteHash(Buffer.from(coverageSources[index].html)), retain: true, read: true,
+      rightsEvidence: 'SELF_AUTHORED_SYNTHETIC_QA_FIXTURE',
+    })) }
+    policies.push(policy); process.env.FS006_ORIGINAL_FIXTURE_ENABLED = 'true'
+    process.env.FS006_ORIGINAL_FIXTURE_POLICY = JSON.stringify(policy)
+    for (const [index, material] of materials.entries()) {
+      const root = await rootFor(label), source = root.framework_state.evidence_pack.sourceRegistry.find(row => row.sourceId === material.source.sourceId)
+      const originalPayload = { requestKey: randomUUID(), expectedStateVersion: root.stateVersion,
+        expectedUpdatedAt: root.updatedAt.toISOString(),
+        input: { kind: 'PUBLIC_URL', contentBase64: Buffer.from(coverageSources[index].html).toString('base64') } }
+      const sendOriginal = () => request(app).post('/' + root.runtimeInstanceKey + '/discovery-sources/' + source.sourceId + '/originals')
+        .query(scopeQuery).set('Authorization', 'Bearer ' + token).send(originalPayload)
+      const responses = index === 0 ? await Promise.all([sendOriginal(), sendOriginal()]) : [await sendOriginal()]
+      const response = responses[0]
+      expect(responses.map(row => row.status)).toEqual(responses.map(() => 200))
+      expect(new Set(responses.map(row => row.body.data.receiptId)).size).toBe(1)
+      expect(await Content.countDocuments({ runtimeInstanceId: root._id, sourceId: source.sourceId })).toBe(1)
+      expect({ status: response.status, error: response.body.error }).toEqual({ status: 200, error: undefined })
+      const receipt = response.body.data, bytes = Buffer.from(coverageSources[index].html)
+      const opened = await request(app).get('/' + root.runtimeInstanceKey + '/discovery-sources/' + source.sourceId
+        + '/originals/' + receipt.originalContentRef.originalId + '/content')
+        .query({ ...scopeQuery, purpose: 'Verify self-authored coverage original.' }).set('Authorization', 'Bearer ' + token)
+      expect(opened.status).toBe(200); expect(opened.body).toEqual(bytes)
+      positive.push({ fixtureInputKey: 'research-coverage-' + index, runtimeId: String(root._id), sourceId: source.sourceId,
+        reference: receipt.originalContentRef, receiptId: receipt.receiptId, byteHash: originalByteHash(bytes),
+        byteLength: bytes.length, originalBytesBase64: bytes.toString('base64'), runId: run.runId,
+        researchCategory: coverageSources[index].category })
+    }
+    const final = await rootFor(label)
+    const read = await request(app).get('/' + initial.runtimeInstanceKey + '/state/sources')
+      .query(scopeQuery).set('Authorization', 'Bearer ' + token)
+    expect({ status: read.status, error: read.body.error }).toEqual({ status: 200, error: undefined })
+    const publicSources = read.body.data.sourceRegistry
+    expect(publicSources).toHaveLength(4)
+    for (const source of publicSources) {
+      const stored = final.framework_state.evidence_pack.sourceRegistry.find(row => row.sourceId === source.sourceId)
+      expect(source.publicResearchProvenance).toEqual(stored.publicResearchProvenance)
+      expect(source.publicResearchProvenance.publishedAt).toBeNull()
+      expect(source.publicResearchProvenance.currentness).toBe('SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS')
+    }
+    expect(final.framework_state.evidence_pack.evidenceObjects.every(row => row.reviewStatus === 'PENDING'
+      && !row.neutralQualification && !row.draftQualification && !row.acceptedBy)).toBe(true)
+    const beforeReplay = await snapshot()
+    const replay = await lookupAcquisitionRequest({ runtimeInstance: final, actorUserId: String(ids.actor),
+      actionKey: 'SAVE_DISCOVERY_INPUTS', payload })
+    expect(replay.replay.replay).toBe(true)
+    expect(await snapshot()).toEqual(beforeReplay); expect(fetch).toHaveBeenCalledTimes(4)
+    expect(originalByteHash(mongoose.mongo.BSON.serialize(await rootFor('research-coverage-protected')))).toBe(canaryHash)
+    expect(captured.framework_state.evidence_pack.sourceRegistry).toHaveLength(4)
+    for (const audit of await Audit.find({ 'scope.runtimeInstanceId': initial._id })) expect(audit.verifySignature()).toBe(true)
+    const witness = { database, uri, runtimeId: String(initial._id), runId: run.runId, scopeQuery,
+      sources: publicSources, originals: positive.filter(row => row.runId === run.runId), nodeEgress: 0,
+      fixtureFetchCount: fetch.mock.calls.length, expectedEvidenceCount: final.framework_state.evidence_pack.evidenceObjects.length,
+      traversal: { outcome: traversal.outcome, pages: traversal.pages, links: traversal.links,
+        bytesRead: traversal.bytesRead, ledgerPersistence: 'IN_MEMORY_WITNESS_ONLY' } }
+    fs.writeFileSync(path.join(process.env.VMF_ORIGINAL_EVIDENCE_DIR, 'research-coverage-witness.json'), JSON.stringify(witness, null, 2))
+    if (process.env.VMF_COVERAGE_READER) {
+      const child = spawnSync(process.execPath, [process.env.VMF_COVERAGE_READER], { encoding: 'utf8', timeout: 30000,
+        env: { ...process.env, VMF_COVERAGE_WITNESS: path.join(process.env.VMF_ORIGINAL_EVIDENCE_DIR, 'research-coverage-witness.json') } })
+      fs.writeFileSync(path.join(process.env.VMF_ORIGINAL_EVIDENCE_DIR, 'coverage-cold-reader.txt'), child.stdout + child.stderr)
+      expect({ status: child.status, signal: child.signal, error: child.error?.code }).toEqual({ status: 0, signal: null, error: undefined })
+    }
+  } finally { globalThis.fetch = originalFetch; globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = originalDns }
+}, 120000)
+
+
 const adapterUrl = 'https://original-adapter.example/'
 const adapterBytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(
   '<html><p>The synthetic café company provides workflow monitoring services to customers in the United Kingdom.</p></html>')])

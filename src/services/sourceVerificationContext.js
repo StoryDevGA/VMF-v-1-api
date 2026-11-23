@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { projectPublicResearchSource } from './publicResearchSourceContract.js'
 import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { generateChecksum } from './governanceAudit/checksumService.js'
 import { projectControlledReplayProvenance } from './controlledReplayContract.js'
@@ -35,6 +36,7 @@ export const sourceMaterialFingerprint = (source) => `sha256:${generateChecksum(
   lineageRef: String(source.lineageRef ?? source.lineage ?? '').trim(),
   ...projectControlledReplayProvenance(source),
   ...projectOriginalContentReference(source),
+  ...projectPublicResearchSource(source),
 })}`
 
 export const resolveSourceRecordedReview = (source) => {

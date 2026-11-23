@@ -829,10 +829,18 @@ describe('ordinary capture support and owner lineage (offline)', () => {
       expect(() => validateSourceCapture(capture)).toThrow('Recorded source evidence metadata is invalid.')
     })
 
-  test('does not extend document receipt grammar to website owner linkage', () => {
+  test.each([[runId, attemptId], [null, null]])('document receipt preserves its existing complete owner or legacy null pair %s/%s', (run, attempt) => {
     const capture = buildSourceCapture({ sourceId: 'document', originalContentHash: hash('document text'), captureText: 'document text',
       adapter: 'document-txt-text-extraction-v1', extractionMethod: 'TEXT_NATIVE', capturedAt: fixture.capturedAt, inputIndex: 0 })
-    Object.assign(capture.captureReceipt, { runId, attemptId })
+    Object.assign(capture.captureReceipt, { runId: run, attemptId: attempt })
+    expect(validateSourceCapture(capture)).toEqual(capture)
+  })
+
+  test.each([[runId, null, 0], [null, attemptId, 0], ['pretend', attemptId, 0], [runId, 'pretend', 0],
+    [runId, attemptId, 5]])('document receipt rejects incomplete/invalid owners or out-of-range input %s/%s/%s', (run, attempt, inputIndex) => {
+    const capture = buildSourceCapture({ sourceId: 'document', originalContentHash: hash('document text'), captureText: 'document text',
+      adapter: 'document-txt-text-extraction-v1', extractionMethod: 'TEXT_NATIVE', capturedAt: fixture.capturedAt, inputIndex: 0 })
+    Object.assign(capture.captureReceipt, { runId: run, attemptId: attempt, inputIndex })
     expect(() => validateSourceCapture(capture)).toThrow()
   })
 })

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { projectPublicResearchSource } from './publicResearchSourceContract.js'
 import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { createHash } from 'node:crypto'
 import { serializeRuntimeStateLegacyDomains } from './runtimeStateCanonicalSerializer.js'
@@ -268,6 +269,7 @@ const RUNTIME_STATE_V2_EVIDENCE_SOURCE_PROJECTION = Object.freeze({
   processingReceipt: 1,
   sourceCapture: 1,
   originalContentRef: 1,
+  publicResearchProvenance: 1,
   controlledReplayProvenance: 1,
   verificationContext: 1,
   acquisitionStatus: 1,
@@ -1250,6 +1252,7 @@ const serializeEvidenceSource = (row, stateVersion) => {
     label: truncateSummary(row.title, 1000),
     sourceRef,
     ...projectOriginalContentReference(row, row),
+    ...projectPublicResearchSource(row),
     ...(sourceType === 'WEBSITE' && sourceRef ? { url: sourceRef } : {}),
     ...(sourceType === 'UPLOADED_DOCUMENT' && sourceRef ? { fileName: sourceRef } : {}),
     contentHash: normalizeText(row.contentHash),

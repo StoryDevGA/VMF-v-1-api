@@ -1,4 +1,5 @@
 import { normalizeDiscoveryWebsiteUrl } from './discoveryIntelligenceService.js'
+import { assertPublicResearchSourcePairs } from './publicResearchSourceContract.js'
 import { isDeepStrictEqual } from 'node:util'
 import { assertSourceEvidenceMetadataPairs } from './sourceEvidenceContract.js'
 import { assertControlledReplayProvenancePairs } from './controlledReplayContract.js'
@@ -28,6 +29,7 @@ const indexed = rows => {
   return urls
 }
 const assertCaptureContinuity = (sources, registry, evidenceObjects) => {
+  assertPublicResearchSourcePairs(sources, [...registry.values()])
   try {
     assertSourceEvidenceMetadataPairs({ sources, evidenceObjects })
     assertSourceEvidenceMetadataPairs({ sources: [...registry.values()], evidenceObjects })
