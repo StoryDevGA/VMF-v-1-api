@@ -12,6 +12,7 @@ const canonicalUrl = z.string().max(2000).refine(value => {
 })
 const positive = max => z.number().int().min(1).max(max)
 const uuid = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
+const callback = z.custom(value => typeof value === 'function')
 const schema = z.object({
   mode: z.literal('PROVIDER_FREE_FIXTURE'), startingUrl: canonicalUrl,
   approvedUrls: z.array(canonicalUrl).min(1).max(3),
@@ -23,6 +24,7 @@ const schema = z.object({
     maxLinks: positive(100), maxPageBytes: positive(320000), maxTotalBytes: positive(960000),
     maxRequestMs: positive(6000), maxElapsedMs: positive(18000) }).strict(),
   signal: z.instanceof(AbortSignal).optional(),
+  lifecycle: z.object({ reserve: callback, complete: callback, capture: callback }).strict().optional(),
 }).strict().refine(value => new Set(value.approvedUrls).size === value.approvedUrls.length
   && value.approvedUrls.includes(value.startingUrl)
   && value.approvedUrls.every(url => new URL(url).origin === new URL(value.startingUrl).origin)
@@ -72,14 +74,28 @@ export const acquirePublicResearchFixturePages = async options => {
   for (let cursor = 0; cursor < queue.length; cursor++) {
     if (!canContinue()) break
     if (pages.length >= limits.maxPages) { reasons.add('PAGE_LIMIT'); break }
-    const requestMs = Math.min(limits.maxRequestMs, remainingMs())
+    let requestMs = Math.min(limits.maxRequestMs, remainingMs())
     if (requestMs <= 0) { reasons.add('TIME_LIMIT'); break }
     const item = queue[cursor], ordinal = pages.length
     const page = { ...item, ordinal, outcome: 'FAILED', bytesRead: null }
     pages.push(page)
+    if (input.lifecycle) {
+      await input.lifecycle.reserve({ ...page })
+      if (!canContinue()) {
+        Object.assign(page, { reason: 'NOT_ATTEMPTED', bytesRead: 0 })
+        await input.lifecycle.complete({ ...page })
+        break
+      }
+    }
+    if (input.lifecycle) requestMs = Math.min(limits.maxRequestMs, remainingMs())
+    if (requestMs <= 0) {
+      reasons.add('TIME_LIMIT')
+      if (input.lifecycle) await input.lifecycle.complete({ ...page, reason: 'NOT_ATTEMPTED', bytesRead: 0 })
+      break
+    }
     let material
     try {
-      material = await acquireWebsiteDiscoveryEvidence({ websiteUrl: item.url,
+      material = await (input.lifecycle?.capture || acquireWebsiteDiscoveryEvidence)({ websiteUrl: item.url,
         acquiredAt: new Date().toISOString(), acquisitionProfile: input.acquisitionProfile,
         researchSource: input.researchSource, recordSourceCapture: true, retainOriginalBytes: true,
         ...(input.acquisitionIdentity ? { acquisitionIdentity: { ...input.acquisitionIdentity,
@@ -100,9 +116,11 @@ export const acquirePublicResearchFixturePages = async options => {
       else bytesRead += page.bytesRead
       page.reason = error.transportReceipt?.transportOutcome === 'LIMIT_EXCEEDED' ? 'BYTE_LIMIT' : 'CAPTURE_UNAVAILABLE'
       reasons.add(page.reason)
+      if (input.lifecycle) await input.lifecycle.complete({ ...page }, undefined, error.transportReceipt)
       if (!canContinue()) break
       continue
     }
+    if (input.lifecycle) await input.lifecycle.complete({ ...page }, material)
     if (!canContinue()) break
     const discovered = extractPublicResearchPageLinks(material.transportReceipt.responseText, limits.maxLinks - links.length)
     if (discovered.base) { reasons.add('UNSUPPORTED_BASE'); continue }

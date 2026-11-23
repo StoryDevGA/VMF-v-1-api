@@ -1,21 +1,33 @@
 import { z } from 'zod'
 import { generateChecksum } from './governanceAudit/checksumService.js'
 import { sourceEvidenceHash } from './sourceEvidenceContract.js'
+import coverageFixture from '../runtime-contracts/controlled-replay/public-research-coverage.v2.json' with { type: 'json' }
+import { PUBLIC_RESEARCH_COVERAGE_FIXTURE } from '../constants/publicResearchFixtureBindings.js'
 
 export const PUBLIC_RESEARCH_RUN_VERSION = 'public-research-run.v1'
 export const PUBLIC_RESEARCH_PLANNER_VERSION = 'public-research-planner.v1'
 export const PUBLIC_RESEARCH_FIXTURE_ID = 'controlled-public-research.v1'
+export const PUBLIC_RESEARCH_RUN_V2 = 'public-research-run.v2'
+export const PUBLIC_RESEARCH_PLANNER_V2 = 'public-research-planner.v2'
+export const isPublicResearchRunVersion = version => [PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_V2].includes(version)
+export const isCoverageFixturePlan = plan => plan?.contractVersion === PUBLIC_RESEARCH_PLANNER_V2
+export const publicResearchRunVersionFor = plan => isCoverageFixturePlan(plan) ? PUBLIC_RESEARCH_RUN_V2 : PUBLIC_RESEARCH_RUN_VERSION
+export const isCoverageFixtureSelector = selector => selector?.mode === 'OFFLINE' && selector.fixture?.fixtureId === PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureId
 const uuid = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/)
 const id = z.string().regex(/^[a-f0-9]{24}$/)
 const text = z.string().trim().min(1).max(180)
 const hash = z.string().regex(/^sha256:[a-f0-9]{64}$/)
 const fixtureIdentitySchema = z.object({ fixtureId: z.literal(PUBLIC_RESEARCH_FIXTURE_ID), fixtureVersion: z.literal(1),
   fixtureFileSha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()
+const coverageIdentitySchema = z.object({ fixtureId: z.literal(PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureId), fixtureVersion: z.literal(2),
+  fixtureFileSha256: z.literal(PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureFileSha256) }).strict()
 const date = z.string().datetime()
 const stateVersion = z.string().refine(value => value.startsWith('rsv2:') && uuid.safeParse(value.slice(5)).success)
 const url = z.string().max(500).url().refine(value => {
-  const parsed = new URL(value)
-  return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.hash && (!parsed.port || parsed.port === '443')
+  try {
+    const parsed = new URL(value)
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.hash && (!parsed.port || parsed.port === '443')
+  } catch { return false }
 })
 const urls = max => z.array(url).max(max).refine(items => new Set(items).size === items.length)
 const terms = z.array(z.string().min(1).max(80).regex(/^[\p{L}\p{N}]+(?:[ -][\p{L}\p{N}]+)*$/u)).max(4)
@@ -49,12 +61,24 @@ const planSchema = z.object({ contractVersion: z.literal(PUBLIC_RESEARCH_PLANNER
   approvedTerms: terms, hostname: z.string().min(1).max(253), registry: z.object({ selected: z.boolean(), applicable: z.boolean(),
     reason: z.union([z.literal('UK_REGISTRY_NOT_APPLICABLE'), z.null()]), company: policyFields.company }).strict(),
   partialSave: policyFields.partialSave, limits: publicResearchLimitsSchema, fixture: fixtureIdentitySchema.optional(), planHash: hash }).strict()
+const coveragePlanSchema = planSchema.extend({ contractVersion: z.literal(PUBLIC_RESEARCH_PLANNER_V2),
+  mode: z.literal('OFFLINE'), fixture: coverageIdentitySchema }).refine(plan =>
+  JSON.stringify(plan.selectedCategories) === JSON.stringify(['WEBSITE'])
+  && JSON.stringify(plan.startingUrls) === JSON.stringify([coverageFixture.pages[0].url])
+  && JSON.stringify(plan.approvedDiscoveryUrls) === JSON.stringify([coverageFixture.pages[1].url])
+  && plan.approvedTerms.length === 0 && !plan.registry.selected && !plan.registry.applicable
+  && !plan.registry.company && plan.registry.reason === null && plan.limits.maxPages === 2
+  && plan.limits.maxSearchRequests === 0 && plan.limits.maxRegistryRequests === 0
+  && plan.limits.maxPageBytes === coverageFixture.limits.maxPageBytes && plan.limits.maxTotalBytes === coverageFixture.limits.maxTotalBytes
+  && plan.limits.maxRequestMs === coverageFixture.limits.maxRequestMs && plan.limits.maxElapsedMs === coverageFixture.limits.maxElapsedMs
+  && plan.limits.maxCostMicros === 0 && plan.limits.searchRequestCostMicros === 0 && plan.limits.registryRequestCostMicros === 0)
+const researchPlanSchema = z.union([planSchema, coveragePlanSchema])
 export const publicResearchFailure = reason => { throw Object.assign(new Error('Public research is unavailable for this request.'), {
   status: 409, code: 'CONFLICT', details: { reason },
 }) }
 const same = (left, right) => publicResearchHash(left) === publicResearchHash(right)
 export const publicResearchSelectorSchema = z.discriminatedUnion('mode', [
-  z.object({ mode: z.literal('OFFLINE'), fixture: fixtureIdentitySchema }).strict(),
+  z.object({ mode: z.literal('OFFLINE'), fixture: z.union([fixtureIdentitySchema, coverageIdentitySchema]) }).strict(),
   z.object({ mode: z.literal('LIVE'), releaseId: uuid }).strict(),
 ])
 
@@ -120,7 +144,7 @@ export const selectPublicResearchWebsites = (plan, discoveryItems = []) => {
 }
 
 export const validatePublicResearchPlan = plan => {
-  if (!planSchema.safeParse(plan).success)
+  if (!researchPlanSchema.safeParse(plan).success)
     publicResearchFailure('PUBLIC_RESEARCH_PLAN_UNVERIFIED')
   const { planHash, ...body } = plan
   if (!hash.safeParse(planHash).success || planHash !== publicResearchHash(body)
@@ -146,7 +170,7 @@ const operationSchema = z.object({ ordinal: z.number().int().min(0).max(4), oper
   mapping: z.unknown().optional(), capture: z.object({ sourceId: z.string().regex(/^[A-Za-z0-9_-]{1,160}$/),
     contentHash: hash, evidenceObjectCount: z.number().int().positive().max(100) }).strict().optional(),
 }).strict()
-const stateSchema = z.object({ plan: planSchema, operations: z.array(operationSchema).max(5),
+const stateSchema = z.object({ plan: researchPlanSchema, operations: z.array(operationSchema).max(5),
   ledgerSequence: z.number().int().min(0).max(10), previousLedgerHash: hash.nullable(), ledgerHash: hash,
   ledgerAuditId: id.nullable(), ledgerAuditSignatureVersion: z.number().int().min(1).max(3).nullable() }).strict()
 export const publicResearchLedgerHash = state => publicResearchHash({ sequence: state.ledgerSequence,
@@ -161,6 +185,8 @@ export const publicResearchOperationId = ({ runId, executionAttemptId }, operati
   runId, executionAttemptId, ordinal: operation.ordinal, category: operation.category,
   inputIndex: operation.inputIndex, requestHash: operation.requestHash })
 export const publicResearchInputDescriptors = (plan, controlledDescriptor) => {
+  if (isCoverageFixturePlan(plan)) return coverageFixture.pages.map((page, inputIndex) => ({ kind: 'WEBSITE', inputIndex,
+    contentHash: publicResearchHash({ planHash: plan.planHash, inputIndex, target: page.url }).slice(7) }))
   const inputs = []
   if (plan.selectedCategories.includes('SEARCH')) inputs.push({ kind: 'SEARCH', inputIndex: 0,
     contentHash: publicResearchHash({ hostname: plan.hostname, terms: plan.approvedTerms }).slice(7) })
@@ -197,6 +223,14 @@ export const validatePublicResearchState = (value, row) => {
     publicResearchFailure('PUBLIC_RESEARCH_RECEIPT_UNVERIFIED')
   for (const operation of operations) {
     const request = operation.requestDescriptor
+    if (isCoverageFixturePlan(plan) && (operation.ordinal !== operation.inputIndex
+      || operation.category !== 'WEBSITE' || request.url !== coverageFixture.pages[operation.inputIndex]?.url
+      || operation.outcome === 'EMPTY' || operation.capture && operation.outcome !== 'SUCCEEDED'
+      || operation.outcome === 'SUCCEEDED' && (!operation.capture || !operation.receipt?.bodyComplete
+        || operation.receipt.responseText !== coverageFixture.pages[operation.inputIndex].html
+        || operation.receipt.bytesRead !== Buffer.byteLength(coverageFixture.pages[operation.inputIndex].html)
+        || operation.capture.contentHash !== sourceEvidenceHash(operation.receipt.responseText))))
+      publicResearchFailure('PUBLIC_RESEARCH_RECEIPT_UNVERIFIED')
     if (!plan.selectedCategories.includes(operation.category)
       || operation.category === 'SEARCH' && (operation.inputIndex !== 0 || request.url !== 'https://api.tavily.com/search' || request.method !== 'POST'
         || operation.reservedCostMicros !== plan.limits.searchRequestCostMicros)
@@ -208,7 +242,7 @@ export const validatePublicResearchState = (value, row) => {
       || row && operation.operationId !== publicResearchOperationId(row, operation)) publicResearchFailure('PUBLIC_RESEARCH_RECEIPT_UNVERIFIED')
   }
   if (row) {
-    if (row.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION || row.plannerVersion !== PUBLIC_RESEARCH_PLANNER_VERSION
+    if (row.contractVersion !== publicResearchRunVersionFor(plan) || row.plannerVersion !== plan.contractVersion
       || row.requestKey !== plan.releaseId || row.actorUserId.toString() !== plan.binding.actorUserId
       || ['customerId', 'tenantId', 'runtimeInstanceKey'].some(key => String(row[key]) !== plan.binding[key])
       || String(row.runtimeInstanceId) !== plan.binding.runtimeInstanceId || row.basisStateVersion !== plan.binding.basisStateVersion
@@ -216,7 +250,8 @@ export const validatePublicResearchState = (value, row) => {
       || row.researchConfiguration?.configurationVersion !== plan.binding.configurationVersion
       || row.researchConfiguration?.configurationHash !== plan.binding.configurationHash
       || !same(row.inputs, publicResearchInputDescriptors(plan, row.controlledReplayProvenance))
-      || plan.mode === 'OFFLINE' && (!row.controlledReplayProvenance || !plan.fixture)
+      || isCoverageFixturePlan(plan) && row.controlledReplayProvenance !== undefined
+      || plan.mode === 'OFFLINE' && (!plan.fixture || !isCoverageFixturePlan(plan) && !row.controlledReplayProvenance)
       || plan.mode === 'LIVE' && (row.controlledReplayProvenance !== undefined || plan.fixture !== undefined))
       publicResearchFailure('PUBLIC_RESEARCH_RECEIPT_UNVERIFIED')
   }
@@ -234,6 +269,8 @@ export const buildPublicResearchOutcomes = (row, canonicalSaved = false) => row.
     ...(status !== 'SUCCEEDED' ? { reason: operation?.failureReason || (operation ? 'PUBLIC_RESEARCH_OPERATION_UNCONFIRMED' : 'PUBLIC_RESEARCH_NOT_ATTEMPTED') } : {}) }
 })
 export const publicResearchTerminalStatus = state => {
+  if (isCoverageFixturePlan(state.plan) && state.operations.length !== 2)
+    return state.operations.some(operation => operation.outcome === 'SUCCEEDED') ? 'PARTIALLY_SUCCEEDED' : 'FAILED'
   if (state.operations.some(operation => operation.phase !== 'RECORDED' || !['SUCCEEDED', 'EMPTY'].includes(operation.outcome)))
     return state.operations.some(operation => ['SUCCEEDED', 'EMPTY'].includes(operation.outcome)) ? 'PARTIALLY_SUCCEEDED' : 'FAILED'
   return state.operations.length ? 'SUCCEEDED' : 'FAILED'
@@ -249,6 +286,7 @@ export const validatePublicResearchRun = row => {
     || row.status !== 'QUEUED' && !(row.status === 'CANCELLED' && !row.startedAt)
       && (!row.startedAt || !row.startAuditId || !row.startAuditSignatureVersion)) invalid()
   if (terminal) {
+    if (isCoverageFixturePlan(state.plan) && row.status === 'SUCCEEDED' && publicResearchTerminalStatus(state) !== 'SUCCEEDED') invalid()
     if (!row.terminalAuditId || !row.terminalAuditSignatureVersion || typeof row.canonicalSaved !== 'boolean'
       || row.canonicalSaved && (!row.outputStateVersion || !row.saveAuditId || !row.saveAuditSignature || !row.saveAuditSignatureVersion)
       || !row.canonicalSaved && (row.outputStateVersion || row.saveAuditId || row.saveAuditSignature || row.saveAuditSignatureVersion)) invalid()
@@ -266,7 +304,7 @@ export const validatePublicResearchRun = row => {
 }
 export const publicPublicResearchSummary = row => {
   const state = validatePublicResearchState(row.publicResearch, row), plan = state.plan, saved = row.canonicalSaved === true
-  const categories = ['SEARCH', 'WEBSITE', 'REGISTRY'].map(key => {
+  const categories = (isCoverageFixturePlan(plan) ? ['WEBSITE'] : ['SEARCH', 'WEBSITE', 'REGISTRY']).map(key => {
     const items = state.operations.filter(operation => operation.category === key), selected = plan.selectedCategories.includes(key)
     const counts = { completedCount: items.filter(operation => operation.phase === 'RECORDED').length,
       failedCount: items.filter(operation => operation.outcome === 'FAILED').length,

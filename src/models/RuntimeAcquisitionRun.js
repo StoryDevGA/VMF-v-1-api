@@ -1,7 +1,7 @@
 import { validateResearchRunConfiguration, validateProviderFreeSearchRun,
   PROVIDER_FREE_SEARCH_RUN_VERSION, PROVIDER_FREE_SEARCH_PLANNER_VERSION } from '../services/researchConfigurationContract.js'
 import mongoose from 'mongoose'
-import { PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, validatePublicResearchRun } from '../services/publicResearchContract.js'
+import { PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_RUN_V2, PUBLIC_RESEARCH_PLANNER_V2, isPublicResearchRunVersion, validatePublicResearchRun } from '../services/publicResearchContract.js'
 import { createControlledReplayProvenanceSchema, validateStoredControlledReplayProvenance } from '../services/controlledReplayContract.js'
 
 export const ACQUISITION_RUN_VERSION = 'acquisition-run.v1'
@@ -37,8 +37,8 @@ const schema = new mongoose.Schema({
   providerFreeSearch: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true, select: false },
   publicResearch: { type: mongoose.Schema.Types.Mixed, default: undefined, select: false },
   receiptRecorded: { type: Boolean, default: undefined },
-  contractVersion: { ...text(80), enum: [ACQUISITION_RUN_VERSION, CONTROLLED_ACQUISITION_RUN_VERSION, PROVIDER_FREE_SEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_VERSION] },
-  plannerVersion: { ...text(80), enum: [ACQUISITION_PLANNER_VERSION, CONTROLLED_ACQUISITION_PLANNER_VERSION, PROVIDER_FREE_SEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION] },
+  contractVersion: { ...text(80), enum: [ACQUISITION_RUN_VERSION, CONTROLLED_ACQUISITION_RUN_VERSION, PROVIDER_FREE_SEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_V2] },
+  plannerVersion: { ...text(80), enum: [ACQUISITION_PLANNER_VERSION, CONTROLLED_ACQUISITION_PLANNER_VERSION, PROVIDER_FREE_SEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_PLANNER_V2] },
   controlledReplayProvenance: { type: createControlledReplayProvenanceSchema(mongoose), default: undefined, immutable: true,
     set: value => value === undefined ? undefined : validateStoredControlledReplayProvenance(value) },
   actorUserId: id('User'), authority: { ...text(80), enum: ['VMF_UPDATE'] },
@@ -69,17 +69,17 @@ schema.index({ customerId: 1, tenantId: 1, runtimeInstanceId: 1, createdAt: -1, 
 schema.index({ customerId: 1, tenantId: 1, runtimeInstanceId: 1, runId: 1 },
   { unique: true, name: 'unique_scoped_acquisition_run' })
 schema.pre('validate', function () {
-  if (this.publicResearch !== undefined && this.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION)
+  if (this.publicResearch !== undefined && !isPublicResearchRunVersion(this.contractVersion))
     this.invalidate('publicResearch', 'Public Research data requires its own contract.')
   if (this.predecessorExecutionAttemptId !== undefined && (!this.researchConfiguration || !this.predecessorRunId)
     || this.researchConfiguration && Boolean(this.predecessorRunId) !== Boolean(this.predecessorExecutionAttemptId))
     this.invalidate('predecessorExecutionAttemptId', 'Research retry requires its exact predecessor Run and Attempt.')
   try { validateResearchRunConfiguration(this) } catch { this.invalidate('researchConfiguration', 'Research configuration must bind this controlled Run.') }
-  if (this.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) {
+  if (isPublicResearchRunVersion(this.contractVersion)) {
     try {
       const row = this.toObject({ depopulate: true })
       validatePublicResearchRun(row)
-      if (row.publicResearch.plan.mode === 'OFFLINE') {
+      if (row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION && row.publicResearch.plan.mode === 'OFFLINE') {
         const descriptor = validateStoredControlledReplayProvenance(row.controlledReplayProvenance, {
           customerId: String(row.customerId), tenantId: String(row.tenantId), runtimeInstanceId: String(row.runtimeInstanceId),
           runtimeInstanceKey: row.runtimeInstanceKey })

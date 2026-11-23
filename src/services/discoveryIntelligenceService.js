@@ -2429,6 +2429,15 @@ export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
   return { source, sourceRegistryEntry, evidenceObjects }
 }
 
+const fixtureWebsiteRequests = new WeakMap()
+// Internal provider-free entry. A raw caller option cannot select this transport.
+export const acquireWebsiteFixtureEvidence = ({ html, ...options }) => {
+  if (typeof html !== 'string' || options.researchSource?.mode !== 'PROVIDER_FREE_FIXTURE'
+    || options.recordSourceCapture !== true || options.retainOriginalBytes !== true)
+    throw new Error('Provider-free website fixture is invalid.')
+  fixtureWebsiteRequests.set(options, html)
+  return acquireWebsiteDiscoveryEvidence(options)
+}
 const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   acquisitionProfile,
   acquiredAt,
@@ -2440,6 +2449,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   researchSource,
   observeResearchTransport,
   signal,
+  fixtureHtml,
 } = {}) => {
   if (typeof recordSourceCapture !== 'boolean') throw new Error('Website source capture mode must be a boolean.')
   const normalizedUrl = normalizeDiscoveryWebsiteUrl(websiteUrl)
@@ -2450,7 +2460,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
 
   let response
   try {
-    response = await fetchWebsiteWithGovernedRedirects({
+    response = fixtureHtml !== undefined ? new Response(fixtureHtml, { headers: { 'content-type': 'text/html' } }) : await fetchWebsiteWithGovernedRedirects({
       normalizedUrl,
       signal,
       ...(researchTransport || researchSource ? { maxRedirects: 0 } : {}),
@@ -2560,6 +2570,7 @@ export const acquireWebsiteDiscoveryEvidence = async (options = {}) => {
   try {
     return await withTimeout({
       promise: acquireWebsiteDiscoveryEvidenceWithinDeadline({ ...options, signal: controller.signal,
+        fixtureHtml: fixtureWebsiteRequests.get(options),
         observeResearchTransport: research ? patch => { if (!expired) observation = { ...observation, ...patch } } : undefined }),
       timeoutMs: research?.timeoutMs || WEBSITE_ACQUISITION_LIMITS.timeoutMs,
       timeoutMessage: 'Website acquisition timed out.',

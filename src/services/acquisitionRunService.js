@@ -1,3 +1,4 @@
+import { verifyCoverageFixtureScope } from './publicResearchFixtureService.js'
 import { validateStoredResearchConfiguration, validateResearchRunConfiguration, researchConfigurationReference,
   PROVIDER_FREE_SEARCH_RUN_VERSION, PROVIDER_FREE_SEARCH_PLANNER_VERSION, validateProviderFreeSearchRun,
   validateProviderFreeSearchReceipt, providerFreeSearchRecordHash, hashProviderFreeSearchValue, hashProviderFreeSearchDescriptor,
@@ -12,7 +13,7 @@ import { assertControlledReplayNotActivated, validateStoredControlledReplayProve
   assertControlledReplayProvenancePairs, validateControlledReplayRunIdentity } from './controlledReplayContract.js'
 import { assertResolvedControlledReplay, assertControlledReplayCurrent, verifyControlledReplayCurrentAuthority,
   buildProviderFreeSearchFixtureInput, verifyPublicResearchFixtureReadScope } from './controlledReplayAcquisitionService.js'
-import { PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, initialPublicResearchState,
+import { PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_V2, isPublicResearchRunVersion, isCoverageFixtureSelector, publicResearchRunVersionFor, initialPublicResearchState,
   publicResearchHash, publicResearchLedgerHash, publicResearchOperationId, publicResearchInputDescriptors,
   validatePublicResearchState, validatePublicResearchRun, buildPublicResearchOutcomes, publicResearchTerminalStatus,
   publicPublicResearchSummary } from './publicResearchContract.js'
@@ -50,7 +51,7 @@ const fail = (reason, message, status = 409, runId) => { throw Object.assign(new
 const validatePersistedPublicResearch = (row, validate) => {
   try { return validate() }
   catch (error) {
-    if (row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION
+    if (isPublicResearchRunVersion(row.contractVersion)
       && ['PUBLIC_RESEARCH_PLAN_UNVERIFIED', 'PUBLIC_RESEARCH_RECEIPT_UNVERIFIED'].includes(error?.details?.reason))
       fail('ACQUISITION_RECEIPT_UNVERIFIED', 'Stored Public Research receipt could not be verified.', 503, row.runId)
     throw error
@@ -68,7 +69,7 @@ const identity = context => ({ ...context.scope, runId: context.runId, actorUser
   executionAttemptId: context.executionAttemptId, requestFingerprint: context.requestFingerprint })
 
 export const acquisitionRequestFingerprint = ({ payload = {}, actionKey, actorUserId, controlledContext }) => {
-  if (payload.publicResearch) return snapshotHash({ contractVersion: PUBLIC_RESEARCH_RUN_VERSION, actionKey,
+  if (payload.publicResearch) return snapshotHash({ contractVersion: isCoverageFixtureSelector(payload.publicResearch) ? PUBLIC_RESEARCH_RUN_V2 : PUBLIC_RESEARCH_RUN_VERSION, actionKey,
     actorUserId: String(actorUserId), expectedUpdatedAt: payload.expectedUpdatedAt, acquisitionProfile: payload.acquisitionProfile,
     publicResearch: payload.publicResearch, researchConfiguration: payload.researchConfiguration,
     controlledReplay: payload.controlledReplay || null, predecessorRunId: payload.predecessorRunId || null,
@@ -110,7 +111,7 @@ const publicResearchCancellationCurrent = async (row, runtime, args, session) =>
       === snapshotHash(researchConfigurationReference(validateResearchRunConfiguration(row))))
 }
 export const publicAcquisitionRun = (row, options = {}) => ({
-  ...(row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION ? { plannerVersion: row.plannerVersion,
+  ...(isPublicResearchRunVersion(row.contractVersion) ? { plannerVersion: row.plannerVersion,
     publicResearch: publicPublicResearchSummary(row) } : {}),
   contractVersion: row.contractVersion, runId: row.runId, requestKey: row.requestKey, executionAttemptId: row.executionAttemptId,
   scope: { customerId: String(row.customerId), tenantId: String(row.tenantId), runtimeInstanceId: String(row.runtimeInstanceId),
@@ -119,7 +120,7 @@ export const publicAcquisitionRun = (row, options = {}) => ({
   basisStateVersion: row.basisStateVersion, basisUpdatedAt: row.basisUpdatedAt,
   ...(row.contractVersion === CONTROLLED_ACQUISITION_RUN_VERSION
     ? { controlledReplayProvenance: validateControlledReplayRunIdentity(row) } : {}),
-  ...(row.researchConfiguration !== undefined ? { researchConfiguration: [PROVIDER_FREE_SEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_VERSION].includes(row.contractVersion)
+  ...(row.researchConfiguration !== undefined ? { researchConfiguration: (row.contractVersion === PROVIDER_FREE_SEARCH_RUN_VERSION || isPublicResearchRunVersion(row.contractVersion))
     ? researchConfigurationReference(validateResearchRunConfiguration(row)) : validateResearchRunConfiguration(row) } : {}),
   ...(row.contractVersion === PROVIDER_FREE_SEARCH_RUN_VERSION ? { receiptRecorded: row.receiptRecorded,
     providerFreeSearch: publicProviderFreeSearchReceipt(validateProviderFreeSearchRun(row)) } : {}),
@@ -163,12 +164,12 @@ const recordedAudit = async ({ context, phase, session, extra = {} }) => {
         predecessorExecutionAttemptId: context.payload?.predecessorExecutionAttemptId || context.row.predecessorExecutionAttemptId } } : {}),
       ...(context.researchConfiguration ? { researchConfiguration: researchConfigurationReference(context.researchConfiguration) } : {}),
       ...(context.providerFreeSearch ? { providerFreeSearch: providerFreeSearchAuditBinding(context.providerFreeSearch) } : {}),
-      ...(context.publicResearchExecution || context.row?.contractVersion === PUBLIC_RESEARCH_RUN_VERSION ? {
+      ...(context.publicResearchExecution || isPublicResearchRunVersion(context.row?.contractVersion) ? {
         publicResearchPlanHash: (context.row?.publicResearch || context.publicResearch)?.plan.planHash,
         publicResearchControlledDescriptorHash: controlledDescriptor ? snapshotHash(controlledDescriptor)
           : context.row?.controlledReplayProvenance ? snapshotHash(context.row.controlledReplayProvenance) : null,
       } : {}),
-      ...(controlledDescriptor && !context.publicResearchExecution && context.row?.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION ? { controlledRun: { contractVersion: CONTROLLED_ACQUISITION_RUN_VERSION,
+      ...(controlledDescriptor && !context.publicResearchExecution && !isPublicResearchRunVersion(context.row?.contractVersion) ? { controlledRun: { contractVersion: CONTROLLED_ACQUISITION_RUN_VERSION,
         plannerVersion: CONTROLLED_ACQUISITION_PLANNER_VERSION,
         descriptorHash: snapshotHash(controlledDescriptor) } } : {}), ...extra },
   }, { session, throwOnError: true })
@@ -232,7 +233,7 @@ const verifiedAudit = async (row, auditId, phase, deadline, session = null) => {
     if (snapshotHash(audit.diff.providerFreeSearch) !== snapshotHash(providerFreeSearchAuditBinding(validateProviderFreeSearchRun(row))))
       fail('ACQUISITION_RECEIPT_UNVERIFIED', 'Provider-free receipt audit binding changed.', 503, row.runId)
   } else if (audit.diff.providerFreeSearch !== undefined) fail('ACQUISITION_RECEIPT_UNVERIFIED', 'Unexpected receipt contract.', 503, row.runId)
-  if (row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) {
+  if (isPublicResearchRunVersion(row.contractVersion)) {
     const state = validatePersistedPublicResearch(row, () => validatePublicResearchState(row.publicResearch, row))
     if (audit.diff.publicResearchPlanHash !== state.plan.planHash
       || audit.diff.publicResearchControlledDescriptorHash !== (row.controlledReplayProvenance ? snapshotHash(row.controlledReplayProvenance) : null))
@@ -245,7 +246,7 @@ const verifiedAudit = async (row, auditId, phase, deadline, session = null) => {
   return audit
 }
 const verifyPublicResearchLedger = async (row, deadline, session = null) => {
-  if (row.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION) return
+  if (!isPublicResearchRunVersion(row.contractVersion)) return
   const state = validatePersistedPublicResearch(row, () => validatePublicResearchState(row.publicResearch, row))
   if (state.ledgerSequence) {
     const audit = await verifiedAudit(row, state.ledgerAuditId, 'RUNNING', deadline, session)
@@ -263,7 +264,7 @@ const verifyPublicResearchLedger = async (row, deadline, session = null) => {
   if (later) fail('ACQUISITION_RECEIPT_UNVERIFIED', 'A later Public Research operation receipt exists.', 503, row.runId)
 }
 const verifyTerminal = async (row, deadline, session = null) => {
-  if (row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) {
+  if (isPublicResearchRunVersion(row.contractVersion)) {
     validatePersistedPublicResearch(row, () => validatePublicResearchRun(row))
     await verifyPublicResearchLedger(row, deadline, session)
     await verifiedAudit(row, row.admissionAuditId, 'QUEUED', deadline, session)
@@ -365,7 +366,7 @@ const assertResearchRunActive = async (context, session = null) => {
   const row = await RuntimeAcquisitionRun.collection.findOne({ ...identity(context), status: 'RUNNING', active: true }, { session, maxTimeMS: 2000 })
   if (!row) fail('ACQUISITION_RUN_NOT_ACTIVE', 'This Run no longer owns an evidence save. Read its receipt.', 409, context.runId)
 }
-const publicResearchAuditFields = row => row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION ? {
+const publicResearchAuditFields = row => isPublicResearchRunVersion(row.contractVersion) ? {
   publicResearchReceiptHash: row.publicResearch.ledgerHash,
   publicResearchLedgerSequence: row.publicResearch.ledgerSequence,
 } : {}
@@ -378,7 +379,7 @@ const withPublicResearchSnapshot = async work => {
   finally { await session.endSession() }
 }
 const verifyPublicResearchRow = async (row, deadline, session) => {
-  if (!row || row.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION)
+  if (!row || !isPublicResearchRunVersion(row.contractVersion))
     fail('ACQUISITION_RECEIPT_UNVERIFIED', 'Public Research receipt is unavailable.', 503, row?.runId)
   if (terminal(row)) return verifyTerminal(row, deadline, session)
   validatePersistedPublicResearch(row, () => validatePublicResearchRun(row))
@@ -404,7 +405,7 @@ export const assertPublicResearchOperationCurrent = async context => {
 }
 const writePublicResearchLedger = async (context, transform, requireCurrent) => {
   const expected = context.row?.publicResearch
-  if (!expected || context.row.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION)
+  if (!expected || !isPublicResearchRunVersion(context.row.contractVersion))
     fail('ACQUISITION_RECEIPT_UNVERIFIED', 'Research operation ownership is unavailable.', 503, context.runId)
   let target
   try {
@@ -538,8 +539,8 @@ export const startAcquisitionRun = async (context, inputs) => {
     rootRuntimeInstanceKey: context.runtime.revision?.rootRuntimeInstanceKey || context.runtime.runtimeInstanceKey,
     runId: context.runId, requestKey: context.requestKey, executionAttemptId: context.executionAttemptId,
     requestFingerprint: context.requestFingerprint, plannerFingerprint: snapshotHash({ plan, descriptors }),
-    contractVersion: combined ? PUBLIC_RESEARCH_RUN_VERSION : controlled ? CONTROLLED_ACQUISITION_RUN_VERSION : ACQUISITION_RUN_VERSION,
-    plannerVersion: combined ? PUBLIC_RESEARCH_PLANNER_VERSION : controlled ? CONTROLLED_ACQUISITION_PLANNER_VERSION : ACQUISITION_PLANNER_VERSION,
+    contractVersion: combined ? publicResearchRunVersionFor(combined.plan) : controlled ? CONTROLLED_ACQUISITION_RUN_VERSION : ACQUISITION_RUN_VERSION,
+    plannerVersion: combined ? combined.plan.contractVersion : controlled ? CONTROLLED_ACQUISITION_PLANNER_VERSION : ACQUISITION_PLANNER_VERSION,
     ...(combined ? { publicResearch: context.publicResearch } : {}),
     ...(controlled ? { controlledReplayProvenance: controlled.descriptor } : {}),
     actorUserId: context.actorUserId, authority: 'VMF_UPDATE', actionKey: context.actionKey, acquisitionProfile: plan.profile,
@@ -562,7 +563,7 @@ export const startAcquisitionRun = async (context, inputs) => {
             approvedDiscoveryUrls: value.approvedDiscoveryUrls, approvedTerms: value.approvedTerms, registry: value.registry,
             partialSave: value.partialSave, limits: value.limits, references: value.references,
             licensingRef: value.licensingRef, retentionRef: value.retentionRef, disclosureRef: value.disclosureRef, processingRegion: value.processingRegion })
-          if (predecessor.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION || String(predecessor.actorUserId) !== String(context.actorUserId)
+          if (!isPublicResearchRunVersion(predecessor.contractVersion) || String(predecessor.actorUserId) !== String(context.actorUserId)
             || predecessor.executionAttemptId !== base.predecessorExecutionAttemptId
             || predecessor.canonicalSaved !== false || predecessor.basisStateVersion !== context.basisStateVersion
             || new Date(predecessor.basisUpdatedAt).getTime() !== base.basisUpdatedAt.getTime()
@@ -619,7 +620,7 @@ export const startAcquisitionRun = async (context, inputs) => {
 }
 
 export const buildAcquisitionRunOutcomes = (context, pack, error) => {
-  if (context.row?.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) return buildPublicResearchOutcomes(context.row, Boolean(pack))
+  if (isPublicResearchRunVersion(context.row?.contractVersion)) return buildPublicResearchOutcomes(context.row, Boolean(pack))
   if (context.row.contractVersion === CONTROLLED_ACQUISITION_RUN_VERSION) {
     const invalid = () => fail('ACQUISITION_OUTCOME_INVALID', 'Actual controlled outcomes do not match their execution inputs.', 409, context.runId)
     let descriptor
@@ -722,7 +723,7 @@ export const buildAcquisitionRunOutcomes = (context, pack, error) => {
   })
 }
 export const bindAcquisitionSourceProcessing = (context, pack) => {
-  if (context.row?.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) {
+  if (isPublicResearchRunVersion(context.row?.contractVersion)) {
     const operations = context.row.publicResearch.operations.filter(operation => operation.capture)
     const updates = operations.map(operation => {
       const capture = operation.capture, sources = pack.sourceRegistry?.filter(item => item.sourceId === capture.sourceId)
@@ -827,7 +828,7 @@ export const executeAcquisitionBuild = async (context, build) => {
 
 export const recordAcquisitionTerminal = async ({ context, pack, error, outputStateVersion, saveAudit, session }) => {
   const canonicalSaved = Boolean(outputStateVersion && saveAudit?._id && saveAudit.signature && saveAudit.signatureVersion)
-  const research = context.row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION
+  const research = isPublicResearchRunVersion(context.row.contractVersion)
   if (research) {
     const current = await activePublicResearchRow(context, session)
     context.row = current
@@ -901,6 +902,8 @@ export const recoverStoppedAcquisitionRun = async ({ runId, runtimeInstanceId, a
     if (session) await authorize(session)
     const row = await RuntimeAcquisitionRun.collection.findOne(filter, { session, maxTimeMS: 2000 })
     if (!row) fail('ACQUISITION_RECOVERY_PROOF_INVALID', 'Exact recovery Run is unavailable.', 422, runId)
+    if (row.contractVersion === PUBLIC_RESEARCH_RUN_V2)
+      fail('ACQUISITION_RECOVERY_VERSION_UNSUPPORTED', 'This fixture version has no stopped-worker recovery grant.', 422, runId)
     assertStoppedRecoveryWitness(row, proof)
     if (terminal(row)) { await verifyTerminal(row, Date.now() + 6000, session); return { replay: publicAcquisitionRun(row, { replay: true }) } }
     if (row.status !== 'RUNNING' || !row.active || row.canonicalSaved !== undefined || row.saveAuditId || row.outputStateVersion || row.terminalAuditId)
@@ -938,7 +941,7 @@ export const recoverStoppedAcquisitionRun = async ({ runId, runtimeInstanceId, a
 }
 export const readCommittedAcquisition = async context => {
   const deadline = Date.now() + 6000
-  if (context.row?.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) return withPublicResearchSnapshot(async session => {
+  if (isPublicResearchRunVersion(context.row?.contractVersion)) return withPublicResearchSnapshot(async session => {
     const row = await readExact(identity(context), deadline, session)
     if (!terminal(row)) return null
     await verifyTerminal(row, deadline, session)
@@ -1007,11 +1010,11 @@ const readAcquisitionRuns = async args => {
   const items = rows.slice(0, 25), last = items.at(-1), hasMore = rows.length > 25
   if (items.some(row => row.contractVersion === PROVIDER_FREE_SEARCH_RUN_VERSION))
     await verifyProviderFreeSearchReceiptScope({ runtimeInstance: runtime, actorUserId: args.actorUserId })
-  const publicRows = items.filter(item => item.contractVersion === PUBLIC_RESEARCH_RUN_VERSION)
+  const publicRows = items.filter(item => isPublicResearchRunVersion(item.contractVersion))
   if (publicRows.length) {
     await assertFreshPublicResearchPermission({ actorUserId: args.actorUserId, scopes: args.scopes, runtime, permission: 'VMF_VIEW' })
-    if (publicRows.some(row => row.publicResearch?.plan?.mode === 'OFFLINE'))
-      await verifyPublicResearchFixtureReadScope({ runtimeInstance: runtime, actorUserId: args.actorUserId })
+    for (const row of publicRows.filter(row => row.publicResearch?.plan?.mode === 'OFFLINE'))
+      await (row.contractVersion === PUBLIC_RESEARCH_RUN_V2 ? verifyCoverageFixtureScope : verifyPublicResearchFixtureReadScope)({ runtimeInstance: runtime, actorUserId: args.actorUserId })
     for (const row of publicRows) validatePersistedPublicResearch(row, () => validatePublicResearchState(row.publicResearch, row))
   }
   return { contractVersion: ACQUISITION_RUN_VERSION, scope: { ...Object.fromEntries(Object.entries(scope).map(([key, value]) => [key, String(value)])),
@@ -1027,7 +1030,7 @@ const readAcquisitionRun = async args => {
   const runtime = await loadReadContext(args, deadline)
   const row = await readExact({ ...scopeFor(runtime), runId: args.runId, ...requestLookupFilter(args) }, deadline)
   if (!row) fail('ACQUISITION_RUN_NOT_FOUND', 'Acquisition Run not found in this revision.', 404)
-  if (row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) return withPublicResearchSnapshot(async session => {
+  if (isPublicResearchRunVersion(row.contractVersion)) return withPublicResearchSnapshot(async session => {
     const currentRuntime = await getRuntimeInstance({ scopes: args.scopes, runtimeInstanceId: args.runtimeInstanceId, session,
       projection: 'customerId tenantId runtimeInstanceKey runtimeType revision stateVersion updatedAt status lockedAt framework_state.lock framework_state.publish framework_state.lifecycle',
       maxTimeMS: queryBudget(deadline).maxTimeMS, metadataMaxTimeMS: 2000 })
@@ -1036,7 +1039,7 @@ const readAcquisitionRun = async args => {
     const current = await readExact({ ...scopeFor(currentRuntime), runId: args.runId, ...requestLookupFilter(args) }, deadline, session)
     if (!current) fail('ACQUISITION_RUN_NOT_FOUND', 'Acquisition Run not found in this revision.', 404)
     if (current.publicResearch?.plan?.mode === 'OFFLINE')
-      await verifyPublicResearchFixtureReadScope({ runtimeInstance: currentRuntime, actorUserId: args.actorUserId, session })
+      await (current.contractVersion === PUBLIC_RESEARCH_RUN_V2 ? verifyCoverageFixtureScope : verifyPublicResearchFixtureReadScope)({ runtimeInstance: currentRuntime, actorUserId: args.actorUserId, session })
     await verifyPublicResearchRow(current, deadline, session)
     const cancellable = cancellationEligible(current, currentRuntime, args.actorUserId)
       && await publicResearchCancellationCurrent(current, currentRuntime, args, session)
@@ -1077,12 +1080,12 @@ export const replayPublicResearchRequest = async args => {
     await assertFreshPublicResearchPermission({ actorUserId: args.actorUserId, scopes: args.scopes, runtime, session })
     const prior = await readExact({ ...scopeFor(runtime), requestKey: args.payload.requestKey }, deadline, session)
     if (!prior) return null
-    if (prior.contractVersion !== PUBLIC_RESEARCH_RUN_VERSION || String(prior.actorUserId) !== String(args.actorUserId)
+    if (!isPublicResearchRunVersion(prior.contractVersion) || String(prior.actorUserId) !== String(args.actorUserId)
       || prior.requestFingerprint !== acquisitionRequestFingerprint({ payload: args.payload,
         actionKey: args.actionKey || 'BUILD_EVIDENCE_PACK', actorUserId: args.actorUserId }))
       fail('ACQUISITION_REQUEST_CONFLICT', 'This request identity belongs to different inputs, authority or basis.', 409, prior.runId)
     if (prior.publicResearch?.plan?.mode === 'OFFLINE')
-      await verifyPublicResearchFixtureReadScope({ runtimeInstance: runtime, actorUserId: args.actorUserId, session })
+      await (prior.contractVersion === PUBLIC_RESEARCH_RUN_V2 ? verifyCoverageFixtureScope : verifyPublicResearchFixtureReadScope)({ runtimeInstance: runtime, actorUserId: args.actorUserId, session })
     await verifyPublicResearchRow(prior, deadline, session)
     if (!terminal(prior)) fail('ACQUISITION_RUN_IN_PROGRESS', 'This acquisition outcome remains unconfirmed. Inspect its Run.', 409, prior.runId)
     return publicAcquisitionRun(prior, { replay: true, requiresRefresh: true })
@@ -1254,19 +1257,19 @@ export const cancelAcquisitionRun = async args => {
     })
     if (row.executionAttemptId !== args.payload.executionAttemptId)
       fail('ACQUISITION_CANCELLATION_STALE', 'The execution attempt does not match this Run.', 409, args.runId)
-    if (!row.researchConfiguration || ![CONTROLLED_ACQUISITION_RUN_VERSION, PUBLIC_RESEARCH_RUN_VERSION].includes(row.contractVersion))
+    if (!row.researchConfiguration || !(row.contractVersion === CONTROLLED_ACQUISITION_RUN_VERSION || isPublicResearchRunVersion(row.contractVersion)))
       fail('ACQUISITION_CANCELLATION_UNAVAILABLE', 'Only controlled research attempts support cancellation here.', 409, args.runId)
     validateResearchRunConfiguration(row)
-    if (row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) {
+    if (isPublicResearchRunVersion(row.contractVersion)) {
       await assertFreshPublicResearchPermission({ actorUserId: args.actorUserId, scopes: args.scopes, runtime, session })
       if (row.publicResearch?.plan?.mode === 'OFFLINE')
-        await verifyPublicResearchFixtureReadScope({ runtimeInstance: runtime, actorUserId: args.actorUserId, session })
+        await (row.contractVersion === PUBLIC_RESEARCH_RUN_V2 ? verifyCoverageFixtureScope : verifyPublicResearchFixtureReadScope)({ runtimeInstance: runtime, actorUserId: args.actorUserId, session })
       await verifyPublicResearchLedger(row, Date.now() + 6000, session)
     }
     if (row.status === 'CANCELLED') { await verifyTerminal(row, Date.now() + 6000, session); return }
     if (terminal(row)) { await verifyTerminal(row, Date.now() + 6000, session); fail('ACQUISITION_ALREADY_COMPLETED', 'This Run already completed. Its saved material is unchanged.', 409, args.runId) }
     if (!cancellationEligible(row, runtime, args.actorUserId)
-      || row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION && !await publicResearchCancellationCurrent(row, runtime, args, session))
+      || isPublicResearchRunVersion(row.contractVersion) && !await publicResearchCancellationCurrent(row, runtime, args, session))
       fail('ACQUISITION_CANCELLATION_UNAVAILABLE', 'The current revision does not permit this cancellation.', 409, args.runId)
     await verifiedAudit(row, row.admissionAuditId, 'QUEUED', Date.now() + 6000, session)
     if (row.startedAt) await verifiedAudit(row, row.startAuditId, 'RUNNING', Date.now() + 6000, session)

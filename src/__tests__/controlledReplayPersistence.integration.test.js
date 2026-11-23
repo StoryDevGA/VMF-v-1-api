@@ -1,7 +1,7 @@
 import { beforeAll, afterAll, beforeEach, afterEach, describe, test, expect, jest } from '@jest/globals'
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { isAbsolute, resolve, relative, sep } from 'node:path'
 import mongoose from 'mongoose'
@@ -9,6 +9,19 @@ import capabilityMatrix from '../runtime-contracts/public-research-capability-ma
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import express from 'express'
 import request from 'supertest'
+const coverageRegistration = await import('../constants/publicResearchFixtureBindings.js')
+const coverageBindings = []
+jest.unstable_mockModule('../constants/publicResearchFixtureBindings.js', () => ({ ...coverageRegistration,
+  PUBLIC_RESEARCH_COVERAGE_BINDINGS: coverageBindings }))
+const realDiscovery = await import('../services/discoveryIntelligenceService.js')
+const coverageCaptureObserver = jest.fn(), coverageMaterials = []
+jest.unstable_mockModule('../services/discoveryIntelligenceService.js', () => ({ ...realDiscovery,
+  acquireWebsiteFixtureEvidence: async options => {
+    await coverageCaptureObserver(options)
+    const material = await realDiscovery.acquireWebsiteFixtureEvidence(options)
+    coverageMaterials.push(material)
+    return material
+  } }))
 
 // Only fixture registration/authority and the renderer's action projection are
 // substituted. Persistence, scoped permission checks, writers and readers are real.
@@ -36,6 +49,14 @@ const { RuntimeInstance, FrameworkPackage, RuntimePathRegistry, Customer, Tenant
 const { default: Run } = await import('../models/RuntimeAcquisitionRun.js')
 const { default: User } = await import('../models/User.js')
 const { default: Role } = await import('../models/Role.js')
+const { default: OriginalContent } = await import('../models/EvidenceOriginalContent.js')
+const { default: OriginalChunk } = await import('../models/EvidenceOriginalChunk.js')
+const { default: OriginalReceipt } = await import('../models/EvidenceOriginalRequestReceipt.js')
+const { captureAcquiredWebsiteOriginalContent } = await import('../services/evidenceOriginalContentService.js')
+const { originalByteHash } = await import('../services/evidenceOriginalContentContract.js')
+const { validateEvidenceSupport } = await import('../services/sourceEvidenceContract.js')
+const { readEvidenceOriginalBytes } = await import('../controllers/evidenceOriginalContent.controller.js')
+const { validateOriginalReadParams, validateOriginalReadScope } = await import('../validators/evidenceOriginalContent.validator.js')
 const { default: auditService } = await import('../services/auditService.js')
 const { stageRuntimeStateNativeInitialization, buildRuntimeStateNativeInitialFrameworkState } = await import('../services/runtimeStateNativeInitializationService.js')
 const { storedControlledReplayBindingDigest, assertControlledReplayProvenancePairs,
@@ -97,7 +118,7 @@ describe('provider-free fixture data directory', () => {
 })
 const models = [RuntimeInstance, FrameworkPackage, RuntimePathRegistry, Customer, Tenant, LicenseLevel,
   Run, RuntimeEvidenceSource, RuntimeEvidenceObject, RuntimeStateSection, RuntimeStateMigrationReceipt,
-  RuntimeGraphSnapshot, RuntimeGraphElement, RuntimeEvidenceSnapshot, AuditLog, User, Role]
+  RuntimeGraphSnapshot, RuntimeGraphElement, RuntimeEvidenceSnapshot, AuditLog, User, Role, OriginalContent, OriginalChunk, OriginalReceipt]
 const ids = Object.fromEntries(['runtime', 'customer', 'tenant', 'actor', 'package', 'license']
   .map((key, index) => [key, new mongoose.Types.ObjectId(String(index + 1).repeat(24))]))
 const at = '2026-11-11T10:00:00.000Z'
@@ -131,6 +152,7 @@ const appFor = (selectedScopes = scopes(), actorId = String(ids.actor)) => {
   app.get('/:runtimeInstanceId/acquisition-runs/:runId', validateAcquisitionRunParams, validateResearchConfigurationScope, readAcquisitionRun)
   app.post('/:runtimeInstanceId/acquisition-runs/:runId/cancel', validateAcquisitionRunParams, validateResearchConfigurationScope, validateAcquisitionCancellation, cancelRecordedAcquisitionRun)
   app.get('/:runtimeInstanceId/research-configuration', validateRuntimeInstanceId, validateResearchConfigurationScope, readResearchConfiguration)
+  app.get('/:runtimeInstanceId/discovery-sources/:sourceId/originals/:originalId/content', validateOriginalReadParams, validateOriginalReadScope, readEvidenceOriginalBytes)
   app.put('/:runtimeInstanceId/research-configuration', validateRuntimeInstanceId, validateResearchConfigurationScope,
     validateResearchConfigurationSave, writeResearchConfiguration)
   app.use((error, _req, res, _next) => res.status(error.status || 500).json({
@@ -172,7 +194,7 @@ isolated('provider-free acquisition through real persistence and ordinary reader
       throw new Error('Empty fixed fixture database required.')
     owned = true; assertOwned()
     for (const model of models) await model.createCollection()
-    for (const model of [Run, RuntimeEvidenceSource, RuntimeEvidenceObject, RuntimeInstance, RuntimeEvidenceSnapshot]) await model.createIndexes()
+    for (const model of [Run, RuntimeEvidenceSource, RuntimeEvidenceObject, RuntimeInstance, RuntimeEvidenceSnapshot, OriginalContent, OriginalChunk, OriginalReceipt]) await model.createIndexes()
     expect((await mongoose.connection.db.admin().command({ hello: 1 })).setName).toEqual(expect.any(String))
   }, 120000)
   afterAll(async () => {
@@ -182,6 +204,8 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     } finally { await replica?.stop({ doCleanup: false, force: false }); owned = false }
   })
   beforeEach(async () => {
+    coverageBindings.splice(0)
+    coverageCaptureObserver.mockReset(); coverageMaterials.splice(0)
     assertOwned(); jest.restoreAllMocks()
     expectedFixtureFetchCalls = 0; expectedFixtureDnsCalls = 0
     const actual = (await mongoose.connection.db.listCollections().toArray()).map(row => row.name).sort()
@@ -238,6 +262,234 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     return { record, payload: { ...body(), researchConfiguration: { configurationVersion: record.configurationVersion,
       configurationHash: record.configurationHash, basisStateVersion: record.basisStateVersion } } }
   }
+  const prepareCoverageDispatch = async () => {
+    assertOwned()
+    await User.create({ _id: ids.actor, name: 'Synthetic coverage operator', email: 'coverage@fixture.invalid', isActive: true,
+      memberships: [], vmfGrants: [], tenantMemberships: [{ customerId: ids.customer, tenantId: ids.tenant, roles: ['COVERAGE_FIXTURE_OPERATOR'] }] })
+    await Role.create({ key: 'COVERAGE_FIXTURE_OPERATOR', name: 'Synthetic coverage operator', scope: 'TENANT',
+      isActive: true, permissions: ['VMF_VIEW', 'VMF_UPDATE'] })
+    await Customer.collection.updateOne({ _id: ids.customer }, { $set: { status: 'ACTIVE' } })
+    await Tenant.collection.updateOne({ _id: ids.tenant }, { $set: { status: 'ENABLED' } })
+    const root = await currentRoot(), initial = buildRuntimeStateNativeInitialFrameworkState({ frameworkState: {}, stateVersion: root.stateVersion })
+    const initialized = await RuntimeInstance.collection.updateOne({ _id: ids.runtime, stateVersion: state, updatedAt: new Date(at) },
+      { $set: { 'framework_state.sections': initial.sections, 'framework_state.evidence_pack': initial.evidence_pack,
+        'framework_state.intelligence_graph': initial.intelligence_graph } })
+    expect(initialized.matchedCount).toBe(1)
+    const settings = configurationBody()
+    settings.settings.sources = ['WEBSITE']; settings.settings.startingUrls = ['https://coverage.example/']
+    const saved = await putConfiguration(settings)
+    expect(saved.status).toBe(200)
+    const record = saved.body.data.configuration
+    coverageBindings.push({ scope: { customerId: String(ids.customer), tenantId: String(ids.tenant), runtimeInstanceId: String(ids.runtime) },
+      revisionId: runtimeKey, actorUserId: String(ids.actor), manifestHash: coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureFileSha256 })
+    return { expectedUpdatedAt: at, requestKey: randomUUID(), acquisitionProfile: 'STANDARD',
+      publicResearch: { mode: 'OFFLINE', fixture: coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE },
+      researchConfiguration: { configurationVersion: record.configurationVersion, configurationHash: record.configurationHash,
+        basisStateVersion: record.basisStateVersion } }
+  }
+  test('two-page native fixture commits distinct operation receipts before capture and replays without dispatch', async () => {
+    const payload = await prepareCoverageDispatch(), originalLog = auditService.log.bind(auditService), events = []
+    coverageMaterials.splice(0)
+    coverageCaptureObserver.mockImplementation(async options => {
+      const { runId, inputIndex } = options.acquisitionIdentity
+      const committed = await Run.collection.findOne({ runId })
+      expect(committed.publicResearch.ledgerSequence).toBe(inputIndex * 2 + 1)
+      expect(committed.publicResearch.operations[inputIndex]).toMatchObject({ phase: 'DISPATCHING', inputIndex })
+      const audit = await AuditLog.findById(committed.publicResearch.ledgerAuditId)
+      expect(audit.verifySignature()).toBe(true)
+      expect(audit.diff.publicResearchLedgerHash).toBe(committed.publicResearch.ledgerHash)
+    })
+    const log = jest.spyOn(auditService, 'log').mockImplementation(async (event, options) => {
+      if (event.diff?.phase === 'RUNNING' && event.diff.publicResearchLedgerSequence) events.push(event.diff.publicResearchLedgerSequence)
+      return originalLog(event, options)
+    })
+    const response = await acquire(appFor(), payload)
+    expect([response.status, response.body.error]).toEqual([200, undefined])
+    const dto = response.body.data.acquisitionRun, row = await Run.collection.findOne({ runId: dto.runId })
+    expect(dto).toMatchObject({ contractVersion: 'public-research-run.v2', plannerVersion: 'public-research-planner.v2',
+      status: 'SUCCEEDED', canonicalSaved: true, publicResearch: { operationCount: 2, completedOperationCount: 2, liveExecutionEnabled: false } })
+    expect(row.controlledReplayProvenance).toBeUndefined()
+    expect(row.inputs.map(input => [input.kind, input.inputIndex])).toEqual([['WEBSITE', 0], ['WEBSITE', 1]])
+    expect(row.publicResearch.operations.map(operation => [operation.ordinal, operation.category, operation.phase, operation.outcome]))
+      .toEqual([[0, 'WEBSITE', 'RECORDED', 'SUCCEEDED'], [1, 'WEBSITE', 'RECORDED', 'SUCCEEDED']])
+    expect(events).toEqual([1, 2, 3, 4]); log.mockRestore()
+    const sources = await request(appFor()).get(`/${runtimeKey}/state/sources`)
+    const evidence = await request(appFor()).get(`/${runtimeKey}/state/evidence`).query({ reviewStatus: 'PENDING', pageSize: 50 })
+    expect(sources.status).toBe(200); expect(evidence.status).toBe(200)
+    expect(sources.body.data.sourceRegistry).toHaveLength(2)
+    expect(new Set(sources.body.data.sourceRegistry.map(source => source.sourceId)).size).toBe(2)
+    expect(evidence.body.data.evidenceObjects.every(object => object.reviewStatus === 'PENDING')).toBe(true)
+    for (const [index, operation] of row.publicResearch.operations.entries()) {
+      const source = sources.body.data.sourceRegistry.find(source => source.sourceId === operation.capture.sourceId)
+      expect(source.publicResearchProvenance).toMatchObject({ category: 'WEBSITE', publishedAt: null, currentness: 'SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS' })
+      expect(source.sourceCapture.captureReceipt).toMatchObject({ runId: row.runId, attemptId: row.executionAttemptId, inputIndex: index })
+      expect(operation.receipt.responseTextHash).toBe(source.sourceCapture.originalContentHash)
+      expect(operation.receipt.bodyComplete).toBe(true)
+    }
+    const inspected = await request(appFor()).get(`/${runtimeKey}/acquisition-runs/${row.runId}`).query(configQuery)
+    expect(inspected.status).toBe(200)
+    const before = await snapshotMaterial(), auditCount = await AuditLog.countDocuments(), digestBefore = digest(row)
+    const replay = await acquire(appFor(), payload)
+    expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun).toMatchObject({ runId: row.runId, replay: true })
+    expect(digest(await Run.collection.findOne({ runId: row.runId }))).toBe(digestBefore)
+    expect(await snapshotMaterial()).toEqual(before); expect(await AuditLog.countDocuments()).toBe(auditCount)
+    expect(globalThis.fetch).not.toHaveBeenCalled(); expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
+    expect(coverageMaterials).toHaveLength(2)
+    const fixturePolicy = JSON.parse(readFileSync(new URL('./fixtures/evidenceOriginalContentFixture.json', import.meta.url))).policy
+    const policy = { ...fixturePolicy, profiles: coverageMaterials.map(material => ({ actorUserId: String(ids.actor),
+      binding: { ...configQuery, runtimeInstanceId: String(ids.runtime), runtimeInstanceKey: runtimeKey, revisionNumber: 1,
+        sourceId: material.source.sourceId, sourceContentHash: material.source.contentHash, sourceLocator: material.source.url },
+      inputKind: 'PUBLIC_URL', byteHash: originalByteHash(realDiscovery.readAcquiredWebsiteOriginal(material).bytes),
+      retain: true, read: true, rightsEvidence: 'SELF_AUTHORED_SYNTHETIC_QA_FIXTURE' })) }
+    const priorEnvironment = { enabled: process.env.FS006_ORIGINAL_FIXTURE_ENABLED, policy: process.env.FS006_ORIGINAL_FIXTURE_POLICY }
+    process.env.FS006_ORIGINAL_FIXTURE_ENABLED = 'true'; process.env.FS006_ORIGINAL_FIXTURE_POLICY = JSON.stringify(policy)
+    try {
+      for (const material of coverageMaterials) {
+        const root = await currentRoot(), sourceId = material.source.sourceId
+        const retained = await captureAcquiredWebsiteOriginalContent({ acquisition: material, actorUserId: String(ids.actor),
+          scopes: scopes(), runtimeInstanceId: runtimeKey, sourceId,
+          payload: { requestKey: randomUUID(), expectedStateVersion: root.stateVersion, expectedUpdatedAt: root.updatedAt.toISOString() } })
+        const opened = await request(appFor()).get(`/${runtimeKey}/discovery-sources/${sourceId}/originals/${retained.originalContentRef.originalId}/content`)
+          .query({ ...configQuery, purpose: 'Verify exact self-authored native v2 original.' })
+        expect(opened.status).toBe(200)
+        expect(opened.body).toEqual(realDiscovery.readAcquiredWebsiteOriginal(material).bytes)
+      }
+      const child = spawn(process.execPath, ['--experimental-vm-modules', fileURLToPath(new URL('../../node_modules/jest/bin/jest.js', import.meta.url)),
+        '--config', process.env.VMF_CONTROLLED_REPLAY_JEST_CONFIG || fileURLToPath(new URL('../../package.json', import.meta.url)),
+        '--runInBand', '--runTestsByPath', fileURLToPath(import.meta.url), '--testNamePattern', '^owned interrupted worker child '], {
+        cwd: process.cwd(), env: { ...process.env, VMF_CONTROLLED_REPLAY_CHILD_MODE: 'coverage-reader',
+          VMF_CONTROLLED_REPLAY_CHILD_OWNED_URI: replica.getUri(database), VMF_CONTROLLED_REPLAY_CHILD_PAYLOAD: JSON.stringify(payload) },
+        stdio: ['ignore', 'pipe', 'pipe'] })
+      let output = ''
+      const result = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { child.kill(); reject(new Error('Owned cold reader exceeded its deadline.')) }, 30000)
+        const collect = chunk => { output += chunk.toString() }
+        child.stdout.on('data', collect); child.stderr.on('data', collect)
+        child.once('error', error => { clearTimeout(timer); reject(error) })
+        child.once('exit', code => { clearTimeout(timer); resolve(code) })
+      })
+      writeFileSync(resolve(process.env.VMF_CONTROLLED_REPLAY_DATA_DIR, '..', 'cold-reader.log'), output)
+      expect({ code: result, proof: output.includes('NATIVE_TWO_PAGE_COLD_READ') }).toEqual({ code: 0, proof: true })
+    } finally {
+      for (const [key, value] of [['FS006_ORIGINAL_FIXTURE_ENABLED', priorEnvironment.enabled], ['FS006_ORIGINAL_FIXTURE_POLICY', priorEnvironment.policy]])
+        if (value === undefined) delete process.env[key]; else process.env[key] = value
+    }
+    console.info(JSON.stringify({ proof: 'NATIVE_TWO_PAGE_FIXTURE', runId: row.runId, attemptId: row.executionAttemptId,
+      operations: 2, sources: 2, evidence: evidence.body.data.evidenceObjects.length, replayWithoutDispatch: true,
+      identity: 'INJECTED_ISOLATED_ACTOR_NOT_JWT', originalRetention: 'SEPARATE_FS006_TRANSACTIONS', coldReader: true }))
+  })
+  test.each([['registration', 409], ['role', 403], ['manifest', 422]])('two-page native fixture refuses invalid %s before capture', async (kind, status) => {
+    const payload = await prepareCoverageDispatch(), before = await snapshotMaterial()
+    if (kind === 'registration') coverageBindings.splice(0)
+    if (kind === 'role') await Role.collection.updateOne({ key: 'COVERAGE_FIXTURE_OPERATOR' }, { $set: { isActive: false } })
+    if (kind === 'manifest') payload.publicResearch.fixture = { ...payload.publicResearch.fixture, fixtureFileSha256: 'f'.repeat(64) }
+    const response = await acquire(appFor(), payload)
+    expect(response.status).toBe(status); expect(await Run.countDocuments()).toBe(0); expect(coverageMaterials).toHaveLength(0)
+    if (kind !== 'role') expect(await snapshotMaterial()).toEqual(before)
+  })
+  test('two-page native fixture malformed stored URL returns an owned unreadable-receipt response without mutation', async () => {
+    const payload = await prepareCoverageDispatch(), started = await acquire(appFor(), payload)
+    expect(started.status).toBe(200)
+    const runId = started.body.data.acquisitionRun.runId
+    assertOwned()
+    await Run.collection.updateOne({ runId }, { $set: { 'publicResearch.plan.startingUrls.0': 'https://[' } })
+    const before = await snapshotMaterial(), runBefore = digest(await Run.collection.findOne({ runId })), audits = await AuditLog.countDocuments()
+    const read = await request(appFor()).get(`/${runtimeKey}/acquisition-runs/${runId}`).query(configQuery)
+    expect(read.status).toBe(503); expect(read.body.error.details.reason).toBe('ACQUISITION_RECEIPT_UNVERIFIED')
+    expect(read.body.data).toBeUndefined()
+    expect(await snapshotMaterial()).toEqual(before)
+    expect(digest(await Run.collection.findOne({ runId }))).toBe(runBefore); expect(await AuditLog.countDocuments()).toBe(audits)
+    expect(coverageMaterials).toHaveLength(2)
+    expect(globalThis.fetch).not.toHaveBeenCalled(); expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
+  })
+  test.each([[1, 0], [2, 1]])('two-page native fixture ledger audit failure at sequence %s stops capture safely', async (sequence, captures) => {
+    const payload = await prepareCoverageDispatch(), before = await currentRoot(), original = auditService.log.bind(auditService)
+    const fail = jest.spyOn(auditService, 'log').mockImplementation(async (event, options) => {
+      if (event.diff?.phase === 'RUNNING' && event.diff.publicResearchLedgerSequence === sequence) throw Error('REQUIRED_SYNTHETIC_LEDGER_AUDIT_FAILURE')
+      return original(event, options)
+    })
+    const response = await acquire(appFor(), payload)
+    fail.mockRestore()
+    expect(coverageMaterials).toHaveLength(captures)
+    expect(await RuntimeEvidenceSource.countDocuments()).toBe(0); expect(await RuntimeEvidenceObject.countDocuments()).toBe(0)
+    const row = await Run.collection.findOne({ requestKey: payload.requestKey })
+    if (sequence === 1) {
+      expect(response.status).toBe(500); expect(row.status).toBe('FAILED'); expect(row.publicResearch.operations).toEqual([])
+    } else {
+      expect(response.status).toBe(503); expect(row.status).toBe('RUNNING')
+      expect(row.publicResearch.operations).toHaveLength(1); expect(row.publicResearch.operations[0].phase).toBe('DISPATCHING')
+    }
+    const after = await currentRoot()
+    expect(after.framework_state).toEqual(before.framework_state)
+    expect(after.stateVersion).toBe(before.stateVersion); expect(after.updatedAt).toEqual(before.updatedAt)
+    expect(await AuditLog.countDocuments({ 'diff.phase': 'RUNNING', 'diff.publicResearchLedgerSequence': sequence })).toBe(0)
+    // Admission's committed permission fences are intentional; they are not a
+    // canonical-content write and are not rolled back by a later IO failure.
+  })
+  test('two-page native fixture required terminal audit failure rolls back canonical content', async () => {
+    const payload = await prepareCoverageDispatch(), before = await currentRoot(), original = auditService.log.bind(auditService)
+    let attemptedCanonical = false
+    const fail = jest.spyOn(auditService, 'log').mockImplementation(async (event, options) => {
+      if (event.diff?.phase === 'SUCCEEDED' && event.diff.publicResearchPlanHash) {
+        expect(await RuntimeEvidenceSource.countDocuments({ current: true }).session(options.session)).toBe(2)
+        expect(await RuntimeEvidenceObject.countDocuments({ current: true }).session(options.session)).toBeGreaterThan(0)
+        attemptedCanonical = true
+        throw Object.assign(Error('SYNTHETIC_V2_TERMINAL_AUDIT_FAILURE'), { status: 503, code: 'SERVICE_UNAVAILABLE',
+          details: { reason: 'SYNTHETIC_V2_TERMINAL_AUDIT_FAILURE' } })
+      }
+      return original(event, options)
+    })
+    const response = await acquire(appFor(), payload)
+    fail.mockRestore()
+    expect(attemptedCanonical).toBe(true); expect(response.status).toBe(503)
+    const after = await currentRoot()
+    expect(after.framework_state).toEqual(before.framework_state)
+    expect(after.stateVersion).toBe(before.stateVersion); expect(after.updatedAt).toEqual(before.updatedAt)
+    expect(await RuntimeEvidenceSource.countDocuments()).toBe(0); expect(await RuntimeEvidenceObject.countDocuments()).toBe(0)
+    const run = await Run.collection.findOne({ requestKey: payload.requestKey })
+    expect(run.canonicalSaved).toBe(false); expect(run.saveAuditId).toBeUndefined(); expect(run.outputStateVersion).toBeUndefined()
+    expect(run.publicResearch.operations).toHaveLength(2)
+    expect(run.publicResearch.operations.every(operation => operation.phase === 'RECORDED')).toBe(true)
+  })
+  test('two-page native fixture concurrent duplicate cannot dispatch another Run', async () => {
+    const payload = await prepareCoverageDispatch()
+    let reached, release
+    const entered = new Promise(resolve => { reached = resolve }), hold = new Promise(resolve => { release = resolve })
+    coverageCaptureObserver.mockImplementation(async options => { if (options.acquisitionIdentity.inputIndex === 0) { reached(); await hold } })
+    const running = acquire(appFor(), payload).then(response => response)
+    try {
+      await entered
+      const duplicate = await acquire(appFor(), payload)
+      expect(duplicate.status).toBe(409)
+      expect(duplicate.body.error.details.reason).toBe('ACQUISITION_RUN_IN_PROGRESS')
+    } finally { release() }
+    const response = await running
+    expect(response.status).toBe(200); expect(await Run.countDocuments()).toBe(1); expect(coverageMaterials).toHaveLength(2)
+  })
+  test('two-page native fixture cancellation fences a late capture and preserves a readable terminal receipt', async () => {
+    const payload = await prepareCoverageDispatch()
+    let reached, release
+    const entered = new Promise(resolve => { reached = resolve }), hold = new Promise(resolve => { release = resolve })
+    coverageCaptureObserver.mockImplementation(async () => { reached(); await hold })
+    const running = acquire(appFor(), payload).then(response => response)
+    let row
+    try {
+      await entered
+      row = await Run.collection.findOne({ requestKey: payload.requestKey })
+      const cancelled = await request(appFor()).post(`/${runtimeKey}/acquisition-runs/${row.runId}/cancel`)
+        .query(configQuery).send({ executionAttemptId: row.executionAttemptId })
+      expect(cancelled.status).toBe(200); expect(cancelled.body.data.status).toBe('CANCELLED')
+    } finally { release() }
+    const response = await running
+    expect(response.status).toBe(200); expect(response.body.data.acquisitionRun).toMatchObject({ status: 'CANCELLED', canonicalSaved: false })
+    expect(coverageMaterials).toHaveLength(1)
+    expect(await RuntimeEvidenceSource.countDocuments()).toBe(0); expect(await RuntimeEvidenceObject.countDocuments()).toBe(0)
+    const read = await request(appFor()).get(`/${runtimeKey}/acquisition-runs/${row.runId}`).query(configQuery)
+    expect(read.status).toBe(200); expect(read.body.data.status).toBe('CANCELLED')
+    const replay = await acquire(appFor(), payload)
+    expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun.status).toBe('CANCELLED')
+    expect(coverageMaterials).toHaveLength(1)
+  })
   test('category capability metadata reads preserve native state and fail closed on an unverified configuration audit', async () => {
     const snapshot = async () => ({ material: await snapshotMaterial(),
       receipts: Object.fromEntries(await Promise.all([Run, AuditLog].map(async model => [model.collection.name,
@@ -2074,7 +2326,7 @@ isolated('provider-free acquisition through real persistence and ordinary reader
 
 // A child uses only the already-created parent fixture. It never seeds, clears,
 // starts Mongo, exposes HTTP or connects to a configured application database.
-const ownedChildSuite = ['worker', 'reader'].includes(childMode) && process.env.VMF_CONTROLLED_REPLAY_ISOLATED === '1' ? describe : describe.skip
+const ownedChildSuite = ['worker', 'reader', 'coverage-reader'].includes(childMode) && process.env.VMF_CONTROLLED_REPLAY_ISOLATED === '1' ? describe : describe.skip
 ownedChildSuite('owned interrupted worker child', () => {
   beforeAll(async () => {
     const uri = process.env.VMF_CONTROLLED_REPLAY_CHILD_OWNED_URI, parsed = new URL(uri)
@@ -2097,7 +2349,58 @@ ownedChildSuite('owned interrupted worker child', () => {
       pid: process.pid, commandSha256: createHash('sha256').update(JSON.stringify(process.argv)).digest('hex'),
       testSourceSha256: createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url))).digest('hex'),
     }
-    if (childMode === 'reader') {
+    if (childMode === 'coverage-reader') {
+      coverageBindings.push({ scope: { ...configQueryForChild(), runtimeInstanceId: String(ids.runtime) }, revisionId: runtimeKey,
+        actorUserId: String(ids.actor), manifestHash: coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureFileSha256 })
+      const row = await Run.collection.findOne({ requestKey: payload.requestKey }), query = configQueryForChild()
+      const read = await request(appFor()).get(`/${runtimeKey}/acquisition-runs/${row.runId}`).query(query)
+      expect(read.status).toBe(200); expect(read.body.data).toMatchObject({ status: 'SUCCEEDED', publicResearch: { operationCount: 2 } })
+      const sourceRead = await request(appFor()).get(`/${runtimeKey}/state/sources`)
+      expect(sourceRead.status).toBe(200); expect(sourceRead.body.data.sourceRegistry).toHaveLength(2)
+      const manifest = JSON.parse(readFileSync(new URL('../runtime-contracts/controlled-replay/public-research-coverage.v2.json', import.meta.url)))
+      const captureTexts = new Map()
+      for (const source of sourceRead.body.data.sourceRegistry) {
+        const original = source.originalContentRef
+        const bytes = await request(appFor()).get(`/${runtimeKey}/discovery-sources/${source.sourceId}/originals/${original.originalId}/content`)
+          .query({ ...query, purpose: 'Independent native v2 original readback.' })
+        expect(bytes.status).toBe(200)
+        expect(bytes.body.toString()).toBe(manifest.pages.find(page => page.url === source.sourceRef).html)
+        expect(originalByteHash(bytes.body)).toBe(original.byteHash)
+        const html = bytes.body.toString('utf8')
+        // This independent check is intentionally limited to the exact pinned
+        // ASCII fixtures. It is not another general-purpose HTML extractor.
+        // eslint-disable-next-line no-control-regex -- Explicit ASCII fixture boundary.
+        expect(html).not.toMatch(/[^\x00-\x7f]|&|<(?:script|style|noscript|meta)\b/i)
+        const captureText = html.replace(/<[^>]+>/g, ' ')
+        expect(source.sourceCapture.originalContentHash).toBe(originalByteHash(Buffer.from(html, 'utf8')))
+        expect(source.sourceCapture.captureTextHash).toBe(originalByteHash(Buffer.from(captureText, 'utf8')))
+        expect(source.sourceCapture.textLength).toBe(captureText.length)
+        const operation = row.publicResearch.operations.find(operation => operation.capture.sourceId === source.sourceId)
+        expect(source.sourceCapture.captureReceipt).toMatchObject({ runId: row.runId,
+          attemptId: row.executionAttemptId, inputIndex: operation.inputIndex })
+        expect(source.publicResearchProvenance).toMatchObject({ originalContentHash: source.sourceCapture.originalContentHash,
+          category: 'WEBSITE', publishedAt: null, currentness: 'SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS' })
+        captureTexts.set(source.sourceId, { source, captureText })
+      }
+      const evidence = await request(appFor()).get(`/${runtimeKey}/state/evidence`).query({ reviewStatus: 'PENDING', pageSize: 50 })
+      expect(evidence.status).toBe(200); expect(evidence.body.data.evidenceObjects).toHaveLength(3)
+      for (const object of evidence.body.data.evidenceObjects) {
+        expect(object.reviewStatus).toBe('PENDING')
+        expect(object.acceptedBy).toBeFalsy(); expect(object.neutralQualification).toBeFalsy(); expect(object.draftQualification).toBeFalsy()
+        const { source, captureText } = captureTexts.get(object.sourceId), support = object.evidenceSupport
+        expect(() => validateEvidenceSupport(support, { sourceId: object.sourceId, sourceCapture: source.sourceCapture })).not.toThrow()
+        expect(captureText.slice(support.start, support.end)).toBe(support.exactExcerpt)
+        expect(captureText.indexOf(support.exactExcerpt)).toBe(support.start)
+        expect(captureText.indexOf(support.exactExcerpt, support.start + 1)).toBe(-1)
+        expect(originalByteHash(Buffer.from(support.exactExcerpt, 'utf8'))).toBe(support.excerptHash)
+        expect(support.originalContentHash).toBe(source.sourceCapture.originalContentHash)
+        expect(support.captureTextHash).toBe(source.sourceCapture.captureTextHash)
+      }
+      for (const audit of await AuditLog.find()) expect(audit.verifySignature()).toBe(true)
+      console.info(JSON.stringify({ proof: 'NATIVE_TWO_PAGE_COLD_READ', ...identity, runId: row.runId,
+        operations: row.publicResearch.operations.length, originals: 2, exactSpans: 3, evidence: evidence.body.data.evidenceObjects.length,
+        identity: 'INJECTED_ISOLATED_ACTOR_NOT_JWT' }))
+    } else if (childMode === 'reader') {
       const row = await Run.findOne({ runtimeInstanceId: ids.runtime, requestKey: payload.requestKey }).lean()
       expect(row.status).toBe('RUNNING')
       const read = await request(appFor()).get(`/${runtimeKey}/acquisition-runs/${row.runId}`).query({ customerId: String(ids.customer), tenantId: String(ids.tenant) })
@@ -2120,3 +2423,4 @@ ownedChildSuite('owned interrupted worker child', () => {
     expect(globalThis.fetch).not.toHaveBeenCalled(); expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
   }, 120000)
 })
+const configQueryForChild = () => ({ customerId: String(ids.customer), tenantId: String(ids.tenant) })

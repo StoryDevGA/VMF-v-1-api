@@ -1,7 +1,7 @@
 import { assertResearchDispatchPayload } from './researchConfigurationContract.js'
 import { resolveResearchDispatchConfiguration, loadResearchConfigurationForReceipt } from './researchConfigurationService.js'
 import { resolvePublicResearchExecution, executePublicResearchOperations } from './publicResearchOrchestrationService.js'
-import { PUBLIC_RESEARCH_RUN_VERSION } from './publicResearchContract.js'
+import { isPublicResearchRunVersion } from './publicResearchContract.js'
 import mongoose from 'mongoose'
 import { attachNativeControlledReplayIsolation, assertNoControlledReplayIsolation, controlledReplayIsolationCas,
   controlledReplayIsolationWrite, controlledReplayIsolationAudit, controlledReplayIsolationRollback } from './controlledReplayIsolationService.js'
@@ -2082,9 +2082,9 @@ export const executeRuntimeAction = async ({
     if (acquisitionContext) {
       bindAcquisitionSourceProcessing(acquisitionContext, acquiredPack)
       acquiredPack.acquisition.runId = acquisitionContext.runId
-      if (acquisitionContext.row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) {
+      if (isPublicResearchRunVersion(acquisitionContext.row.contractVersion)) {
         delete acquiredPack.acquisition.websiteAcquisition
-        acquiredPack.acquisition.publicResearch = { contractVersion: PUBLIC_RESEARCH_RUN_VERSION,
+        acquiredPack.acquisition.publicResearch = { contractVersion: acquisitionContext.row.contractVersion,
           mode: acquisitionContext.row.publicResearch.plan.mode, planHash: acquisitionContext.row.publicResearch.plan.planHash,
           receiptHash: acquisitionContext.row.publicResearch.ledgerHash }
       }

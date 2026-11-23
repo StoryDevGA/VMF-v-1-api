@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import { generateChecksum } from './governanceAudit/checksumService.js'
-import { PUBLIC_RESEARCH_RUN_VERSION, publicResearchSelectorSchema } from './publicResearchContract.js'
+import { isPublicResearchRunVersion, isCoverageFixtureSelector, publicResearchSelectorSchema } from './publicResearchContract.js'
 import capabilityMatrix from '../runtime-contracts/public-research-capability-matrix.v1.json' with { type: 'json' }
 
 const text = limit => z.string().trim().max(limit)
@@ -108,7 +108,8 @@ export const assertResearchDispatchPayload = (payload, actionKey) => {
     if (!selector.success || !researchConfigurationSelectorSchema.safeParse(payload.researchConfiguration).success
       || actionKey !== 'BUILD_EVIDENCE_PACK' || !uuid.safeParse(payload.requestKey).success
       || !z.string().datetime().safeParse(payload.expectedUpdatedAt).success || Object.keys(payload).some(key => !keys.includes(key))
-      || (selector.data.mode === 'OFFLINE') !== Boolean(payload.controlledReplay)
+      || (selector.data.mode === 'OFFLINE' && !isCoverageFixtureSelector(selector.data)) !== Boolean(payload.controlledReplay)
+      || isCoverageFixtureSelector(selector.data) && payload.predecessorRunId !== undefined
       || selector.data.mode === 'LIVE' && selector.data.releaseId !== payload.requestKey
       || Boolean(payload.predecessorRunId) !== Boolean(payload.predecessorExecutionAttemptId)
       || payload.predecessorRunId !== undefined && (!uuid.safeParse(payload.predecessorRunId).success || !uuid.safeParse(payload.predecessorExecutionAttemptId).success))
@@ -140,7 +141,7 @@ export const validateResearchRunConfiguration = row => {
   const record = validateStoredResearchConfiguration(row.researchConfiguration, { _id: row.runtimeInstanceId,
     customerId: row.customerId, tenantId: row.tenantId, runtimeInstanceKey: row.runtimeInstanceKey })
   const search = row.contractVersion === PROVIDER_FREE_SEARCH_RUN_VERSION
-  const combined = row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION
+  const combined = isPublicResearchRunVersion(row.contractVersion)
   const plan = combined && row.publicResearch?.plan
   if ((!search && !combined && row.contractVersion !== 'controlled-acquisition-run.v1') || row.actionKey !== 'BUILD_EVIDENCE_PACK'
     || record.coverage !== row.acquisitionProfile || record.basisStateVersion !== row.basisStateVersion

@@ -143,6 +143,15 @@ describe('native stopped-worker recovery owner (offline dependencies, not real p
     await expect(recoverStoppedAcquisitionRun({ ...args, dryRun: true })).resolves.toMatchObject({ status: 'RECOVERY_DRY_RUN_PASS' })
     expect(auditService.log).not.toHaveBeenCalled(); expect(RuntimeAcquisitionRun.collection.updateOne).not.toHaveBeenCalled()
   })
+  test('v2 reaches its explicit recovery refusal before witness processing or mutation', async () => {
+    state.row.contractVersion = 'public-research-run.v2'
+    const before = { row: JSON.stringify(state.row), auditCount: state.audits.size }
+    await expect(recoverStoppedAcquisitionRun(args)).rejects.toMatchObject({ status: 422,
+      details: { reason: 'ACQUISITION_RECOVERY_VERSION_UNSUPPORTED' } })
+    expect(JSON.stringify(state.row)).toBe(before.row); expect(state.audits.size).toBe(before.auditCount)
+    expect(RuntimeAcquisitionRun.collection.updateOne).not.toHaveBeenCalled()
+    expect(auditService.log).not.toHaveBeenCalled()
+  })
   test('writes an unknown unsaved terminal through native audit/CAS, then returns idempotently', async () => {
     const result = await recoverStoppedAcquisitionRun(args)
     expect(result).toMatchObject({ status: 'FAILED', canonicalSaved: false, reason: 'STOPPED_WORKER_RECOVERY' })

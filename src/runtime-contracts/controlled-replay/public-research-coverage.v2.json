@@ -1,0 +1,50 @@
+{
+  "fixtureId": "controlled-public-research.v2",
+  "fixtureVersion": 2,
+  "provider": "SELF_AUTHORED_FIXTURE",
+  "pages": [
+    {
+      "category": "WEBSITE",
+      "url": "https://coverage.example/",
+      "publisher": "Synthetic company",
+      "html": "<html><p>The self-authored company fixture describes workflow monitoring services for a controlled research check.</p><a href=\"/about\">About this fixture</a></html>",
+      "researchSource": {
+        "mode": "PROVIDER_FREE_FIXTURE",
+        "provider": "SELF_AUTHORED_FIXTURE",
+        "fixtureId": "public-research-coverage.fixture.v1",
+        "category": "WEBSITE",
+        "publisher": "Synthetic company",
+        "publishedAt": null,
+        "permittedInterpretation": "This is the recorded wording of a self-authored synthetic source.",
+        "prohibitedInterpretation": "Do not infer live access, authenticity, adoption or customer outcomes.",
+        "limitations": "Synthetic fixture only. Publication time and current public accuracy are unknown."
+      }
+    },
+    {
+      "category": "WEBSITE",
+      "url": "https://coverage.example/about",
+      "publisher": "Synthetic company",
+      "html": "<html><p>This second self-authored page describes the synthetic team and its example support process. It is not a real company claim.</p></html>",
+      "researchSource": {
+        "mode": "PROVIDER_FREE_FIXTURE",
+        "provider": "SELF_AUTHORED_FIXTURE",
+        "fixtureId": "public-research-coverage.fixture.v1",
+        "category": "WEBSITE",
+        "publisher": "Synthetic company",
+        "publishedAt": null,
+        "permittedInterpretation": "This is the recorded wording of a self-authored synthetic source.",
+        "prohibitedInterpretation": "Do not infer live access, authenticity, adoption or customer outcomes.",
+        "limitations": "Synthetic fixture only. Publication time and current public accuracy are unknown."
+      }
+    }
+  ],
+  "limits": {
+    "maxPages": 2,
+    "maxDepth": 1,
+    "maxLinks": 20,
+    "maxPageBytes": 320000,
+    "maxTotalBytes": 640000,
+    "maxRequestMs": 6000,
+    "maxElapsedMs": 18000
+  }
+}

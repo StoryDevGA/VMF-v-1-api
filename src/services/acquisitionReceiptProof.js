@@ -3,7 +3,7 @@ import { validateResearchRunConfiguration, researchConfigurationReference, PROVI
 import AuditLog from '../models/AuditLog.js'
 import { snapshotHash } from '../utils/outcomeEvidenceSnapshot.js'
 import { validateControlledReplayRunIdentity, validateStoredControlledReplayProvenance } from './controlledReplayContract.js'
-import { PUBLIC_RESEARCH_RUN_VERSION, validatePublicResearchRun } from './publicResearchContract.js'
+import { isPublicResearchRunVersion, validatePublicResearchRun } from './publicResearchContract.js'
 
 export const STOPPED_WORKER_RECOVERY_REASON = 'STOPPED_WORKER_RECOVERY'
 export const ORIGINAL_EXTRACTION_UNCONFIRMED = 'ORIGINAL_EXTRACTION_OUTCOME_UNCONFIRMED'
@@ -52,7 +52,7 @@ export const assertAcquisitionTerminalProof = (row, terminalAudit, saveAnchor) =
     try { record = validateResearchRunConfiguration(row) } catch { invalid() }
     if (snapshotHash(researchConfigurationReference(record) || null) !== snapshotHash(audit?.diff?.researchConfiguration || null)) invalid()
   }
-  if (row.contractVersion === PUBLIC_RESEARCH_RUN_VERSION) {
+  if (isPublicResearchRunVersion(row.contractVersion)) {
     try {
       validatePublicResearchRun(row)
       if (row.controlledReplayProvenance) validateStoredControlledReplayProvenance(row.controlledReplayProvenance, {
@@ -98,7 +98,7 @@ export const assertAcquisitionTerminalProof = (row, terminalAudit, saveAnchor) =
     || saveAnchor.signatureVersion !== row.saveAuditSignatureVersion
     || !['RUNTIME_STATE_MUTATED', 'RUNTIME_ACTION_EXECUTED'].includes(saveAnchor.action))) invalid()
   if (row.status === 'CANCELLED') {
-    if (!['controlled-acquisition-run.v1', PUBLIC_RESEARCH_RUN_VERSION].includes(row.contractVersion) || !row.researchConfiguration || row.active !== false
+    if (!(row.contractVersion === 'controlled-acquisition-run.v1' || isPublicResearchRunVersion(row.contractVersion)) || !row.researchConfiguration || row.active !== false
       || row.canonicalSaved !== false || row.outputStateVersion || row.saveAuditId || row.reason !== 'CANCELLED_BEFORE_SAVE'
       || Boolean(row.startedAt) !== Boolean(row.startAuditId) || Boolean(row.startedAt) !== Boolean(row.startAuditSignatureVersion)
       || audit.diff.cancellationStage !== (row.startedAt ? 'RUNNING' : 'QUEUED') || audit.diff.workerStopConfirmed !== false
