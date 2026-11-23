@@ -7,6 +7,7 @@ import { assertResolvedControlledReplay, buildResolvedControlledReplay } from '.
 import { lookupAcquisitionRequest, startAcquisitionRun, executeAcquisitionBuild, withAcquisitionTransaction,
   recordAcquisitionTerminal, readCommittedAcquisition, handleAcquisitionFailure, bindAcquisitionSourceProcessing } from './acquisitionRunService.js'
 import crypto from 'node:crypto'
+import { assertOriginalContentReference, originalError, requireOriginal } from './evidenceOriginalContentContract.js'
 import env from '../config/env.js'
 import { PUBLISHED_DISPOSITION_POLICY } from '../constants/publishedDispositionRecoveryPolicy.js'
 import { evidenceDraftQualificationRequestSchema, draftQualificationFactsSchema, evidenceDraftMaterialFingerprint,
@@ -60,6 +61,7 @@ import {
   assertRuntimePermission,
   createRuntimeInstanceError,
   getFeatureForRuntimeType,
+  getRuntimeInstance,
   normalizeToken,
   toIdString,
 } from './runtimeInstanceService.js'
@@ -96,6 +98,8 @@ import {
   buildDiscoverySourceRegistry,
   DISCOVERY_EVIDENCE_REVIEW_STATUSES,
   ingestUploadedDocumentDiscoveryEvidence,
+  readAcquiredDocumentMaterials,
+  hasAcquiredDocumentOriginal,
   normalizeDiscoveryWebsiteUrl,
   normalizeDiscoveryEvidenceObjects,
 } from './discoveryIntelligenceService.js'
@@ -1175,6 +1179,8 @@ const acquireSubmittedWebsiteSources = async ({
   capturedAt,
   websiteSources = [],
   preAcquired,
+  originalAcquisitions,
+  acquisitionExecution,
 } = {}) => {
   if (preAcquired !== undefined && !(preAcquired instanceof Map)) throw new Error('Recorded website material is invalid.')
   const acquisitionResults = {
@@ -1194,7 +1200,11 @@ const acquireSubmittedWebsiteSources = async ({
         acquiredAt: capturedAt,
         websiteUrl,
         recordSourceCapture: true,
+        ...(originalAcquisitions ? { retainOriginalBytes: true } : {}),
+        ...(originalAcquisitions ? { acquisitionIdentity: { runId: acquisitionExecution.runId,
+          attemptId: acquisitionExecution.executionAttemptId, inputIndex: acquisitionResults.itemOutcomes.length } } : {}),
       })
+      if (originalAcquisitions) originalAcquisitions.push(acquiredWebsite)
       result = {
         source: acquiredWebsite.source,
         sourceRegistryEntry: acquiredWebsite.sourceRegistryEntry,
@@ -1275,6 +1285,7 @@ export const buildDiscoveryEvidencePack = async ({
   runtimeInstance,
   controlledContext,
   acquisitionExecution,
+  originalAcquisitions,
 }) => {
   if (controlledContext !== undefined) {
     const controlled = assertResolvedControlledReplay(controlledContext)
@@ -1390,6 +1401,8 @@ export const buildDiscoveryEvidencePack = async ({
       acquisitionProfile: profile,
       capturedAt: refreshedAt,
       websiteSources,
+      originalAcquisitions,
+      acquisitionExecution,
       ...(acquisitionExecution?.publicResearchExecution ? { preAcquired: acquisitionExecution.publicResearchCaptures } : {}),
     })
   }
@@ -1405,7 +1418,10 @@ export const buildDiscoveryEvidencePack = async ({
         capturedAt: refreshedAt,
         documentSources,
         batchOutcomes: true,
+        ...(originalAcquisitions ? { retainOriginalBytes: true, acquisitionIdentity: {
+          runId: acquisitionExecution.runId, attemptId: acquisitionExecution.executionAttemptId } } : {}),
       })
+      if (originalAcquisitions) originalAcquisitions.push(...readAcquiredDocumentMaterials(documentAcquisition))
     } catch (err) {
       throw buildMutationError({
         status: 422,
@@ -3111,6 +3127,8 @@ const rollbackRuntimeStateMutation = async ({
 }
 
 const persistMutationWithAudit = async ({
+  receiptTransaction = null,
+  preparedStateVersion = null,
   acquisitionContext = null,
   actorUserId,
   additionalDiff = {},
@@ -3142,7 +3160,12 @@ const persistMutationWithAudit = async ({
   let nextStateVersion
   try {
     previousStateVersion = requireCanonicalRuntimeStateVersion(runtimeInstance)
-    nextStateVersion = createNextRuntimeStateVersion(previousStateVersion)
+    if (preparedStateVersion !== null && !/^rsv2:[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(preparedStateVersion)) {
+      throw new Error('A server-generated state version is required.')
+    }
+    nextStateVersion = preparedStateVersion === null ? createNextRuntimeStateVersion(previousStateVersion)
+      : requireCanonicalRuntimeStateVersion({ stateVersion: preparedStateVersion })
+    if (nextStateVersion === previousStateVersion) throw new Error('A new state version is required.')
   } catch (error) {
     throw buildMutationError({
       status: error.status || 409,
@@ -3159,7 +3182,12 @@ const persistMutationWithAudit = async ({
     let updatedRuntimeInstance = null
     let graphLifecycle = null
     let sourceRollover = null
+    let replayedReceipt = null
     const persist = async (session) => {
+        if (receiptTransaction) {
+          replayedReceipt = await receiptTransaction.before(session)
+          if (replayedReceipt) return
+        }
         updatedRuntimeInstance = await atomicPersistRuntimeState({
           actorUserId,
           expectedUpdatedAt,
@@ -3234,26 +3262,38 @@ const persistMutationWithAudit = async ({
         })
         if (acquisitionContext) await recordAcquisitionTerminal({ context: acquisitionContext,
           pack: nextValue, outputStateVersion: nextStateVersion, saveAudit, session })
+        if (receiptTransaction) await receiptTransaction.after(session, updatedRuntimeInstance, saveAudit)
     }
     if (acquisitionContext) {
       acquisitionContext.rootPersistenceStarted = true
       await withAcquisitionTransaction(persist, acquisitionContext)
     } else {
       const session = await mongoose.startSession()
-      try { await session.withTransaction(() => persist(session)) }
+      try { await session.withTransaction(() => persist(session), receiptTransaction ? {
+        readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, timeoutMS: 12000, maxCommitTimeMS: 2000,
+      } : undefined) }
       finally { await session.endSession() }
     }
+    if (replayedReceipt) return { replayedReceipt }
     const finalized = await finalizeRuntimeStateGraphSourceMutation({
       actorUserId,
       graph: rebuiltIntelligenceGraph,
       migrationReceiptId: graphLifecycle?.migrationReceiptId,
       runtimeInstance: updatedRuntimeInstance,
     })
+    if (receiptTransaction && finalized.status === 'PROMOTION_FAILED') {
+      throw buildMutationError({ status: 503, code: receiptTransaction.failureCode || 'EVIDENCE_PACKAGE_FINALIZATION_UNVERIFIED',
+        message: receiptTransaction.failureMessage || 'Batch decisions were committed, but graph readback is unavailable. Inspect the original request result before continuing.',
+        details: { sourceMutationCommitted: true, requestKey: receiptTransaction.requestKey,
+          receiptId: receiptTransaction.receiptId?.() ?? null } })
+    }
     return finalized.runtimeInstance
   }
 
   if (acquisitionContext) throw buildMutationError({ status: 503, code: 'SERVICE_UNAVAILABLE',
     message: 'Acquisition transactional storage is unavailable.', reason: 'ACQUISITION_STORAGE_UNAVAILABLE' })
+  if (receiptTransaction) throw buildMutationError({ status: 503, code: 'SERVICE_UNAVAILABLE',
+    message: receiptTransaction.storageMessage || 'Batch review requires transactional storage.' })
 
   const updatedRuntimeInstance = await atomicPersistRuntimeState({
     actorUserId,
@@ -3616,11 +3656,23 @@ export const updateRuntimeDiscoveryInputs = async ({
   payload,
 } = {}) => {
   const expectedUpdatedAt = payload?.expectedUpdatedAt
-  const runtimeInstance = await resolveRuntimeInstanceForMutation({
-    actorUserId,
-    runtimeInstanceId,
-    scopes,
-  })
+  // Existing server-only synthetic policy switch. Request bodies cannot enable retention.
+  const retainWebsiteOriginals = process.env.FS006_ORIGINAL_FIXTURE_ENABLED === 'true'
+  let selectedRuntime
+  if (retainWebsiteOriginals) {
+    requireOriginal(process.env.APP_ENV === 'development' && process.env.NODE_ENV !== 'production', 'FIXTURE_DISABLED', 403)
+    requireOriginal(typeof payload?.requestKey === 'string'
+      && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(payload.requestKey), 'ACQUISITION_IDENTITY_REQUIRED', 422)
+    selectedRuntime = await getRuntimeInstance({ scopes, runtimeInstanceId,
+      customerId: scopes?.customer?._id, tenantId: scopes?.tenant?._id,
+      projection: '_id customerId tenantId', maxTimeMS: 2000, metadataMaxTimeMS: 2000 })
+  }
+  const runtimeInstance = await resolveRuntimeInstanceForMutation({ actorUserId, runtimeInstanceId, scopes })
+  if (retainWebsiteOriginals) {
+    requireOriginal(selectedRuntime && toIdString(selectedRuntime._id || selectedRuntime.id) === toIdString(runtimeInstance._id)
+      && toIdString(selectedRuntime.customerId) === toIdString(runtimeInstance.customerId)
+      && toIdString(selectedRuntime.tenantId) === toIdString(runtimeInstance.tenantId), 'SCOPE_INVALID', 403)
+  }
 
   const acquisitionContext = await lookupAcquisitionRequest({ runtimeInstance, payload, actorUserId,
     actionKey: 'SAVE_DISCOVERY_INPUTS', auditRequest })
@@ -3636,6 +3688,7 @@ export const updateRuntimeDiscoveryInputs = async ({
     ? runtimeInstance.updatedAt.toISOString()
     : runtimeInstance.updatedAt
   let builtEvidencePack
+  const originalAcquisitions = retainWebsiteOriginals ? [] : undefined
   try {
   if (acquisitionContext) await startAcquisitionRun(acquisitionContext, payload?.inputs || {})
   const build = () => buildDiscoveryEvidencePack({
@@ -3646,6 +3699,8 @@ export const updateRuntimeDiscoveryInputs = async ({
     previousEvidencePack,
     reason: 'SAVE_DISCOVERY_INPUTS',
     runtimeInstance,
+    originalAcquisitions,
+    acquisitionExecution: acquisitionContext,
   })
   builtEvidencePack = acquisitionContext ? await executeAcquisitionBuild(acquisitionContext, build) : await build()
   if (acquisitionContext) {
@@ -3690,14 +3745,49 @@ export const updateRuntimeDiscoveryInputs = async ({
     updatedAtBefore,
   })
 
+  const acquisitionRun = acquisitionContext ? await readCommittedAcquisition(acquisitionContext) : undefined
+  let currentRuntime = updatedRuntimeInstance
+  const originalReceipts = []
+  if (originalAcquisitions?.length) {
+    // Acquisition already committed. A retention failure must never turn it into
+    // an apparent rolled-back acquisition or trigger handleAcquisitionFailure.
+    try {
+      requireOriginal(acquisitionRun && ['SUCCEEDED', 'PARTIALLY_SUCCEEDED'].includes(acquisitionRun.status), 'ACQUISITION_UNCONFIRMED', 503)
+      const { captureAcquiredWebsiteOriginalContent, captureAcquiredDocumentOriginalContent } = await import('./evidenceOriginalContentService.js')
+      for (const acquisition of originalAcquisitions) {
+        const sourceId = acquisition.sourceRegistryEntry.sourceId
+        const digest = crypto.createHash('sha256').update(JSON.stringify({ runId: acquisitionContext.runId,
+          requestKey: acquisitionContext.requestKey, sourceId })).digest('hex')
+        const requestKey = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`
+        const captureOriginal = hasAcquiredDocumentOriginal(acquisition) ? captureAcquiredDocumentOriginalContent : captureAcquiredWebsiteOriginalContent
+        const receipt = await captureOriginal({ actorUserId, auditRequest, scopes, runtimeInstanceId,
+          sourceId, acquisition, payload: { requestKey, expectedStateVersion: currentRuntime.stateVersion,
+            expectedUpdatedAt: new Date(currentRuntime.updatedAt).toISOString() } })
+        originalReceipts.push({ sourceId, ...receipt })
+        currentRuntime = await resolveRuntimeInstanceForMutation({ actorUserId, scopes, runtimeInstanceId })
+      }
+    } catch (error) {
+      throw Object.assign(originalError('ADAPTER_UNCONFIRMED', 503), { details: { reason: 'ADAPTER_UNCONFIRMED',
+        sourceMutationCommitted: true, runId: acquisitionContext?.runId,
+        acquisitionOutputStateVersion: updatedRuntimeInstance.stateVersion,
+        originalFailureCode: /^EVIDENCE_ORIGINAL_[A-Z_]+$/.test(error.code || '') ? error.code : 'OWNER_UNAVAILABLE',
+        originalOperationCommitted: error.details?.originalOperationCommitted === true || error.details?.sourceMutationCommitted === true,
+        completedOriginalReceipts: originalReceipts,
+        unconfirmedSourceIds: originalAcquisitions.slice(originalReceipts.length).map(row => row.sourceRegistryEntry.sourceId) } })
+    }
+  }
   const response = buildDiscoveryMutationResponse({
-    runtimeInstance: updatedRuntimeInstance,
-    evidencePack: nextEvidencePack,
+    runtimeInstance: currentRuntime,
+    evidencePack: originalAcquisitions ? currentRuntime.framework_state.evidence_pack : nextEvidencePack,
     previousEvidencePack,
   })
-  if (acquisitionContext) response.acquisitionRun = await readCommittedAcquisition(acquisitionContext)
+  if (acquisitionContext) response.acquisitionRun = acquisitionRun
+  if (originalAcquisitions) response.originalRetention = { status: originalAcquisitions.length ? 'COMPLETE_DEV_TEST_FIXTURE' : (payload?.documentSources !== undefined ? 'NO_NEW_ORIGINALS' : 'NO_NEW_URL_ORIGINALS'),
+    acquisitionOutputStateVersion: updatedRuntimeInstance.stateVersion, currentStateVersion: currentRuntime.stateVersion,
+    receipts: originalReceipts }
   return response
   } catch (error) {
+    if (error.details?.sourceMutationCommitted) throw error
     if (acquisitionContext) return handleAcquisitionFailure(acquisitionContext, error, builtEvidencePack)
     throw error
   }
@@ -4309,17 +4399,22 @@ export const reviewRuntimeDiscoveryEvidence = async ({
   scopes,
   runtimeInstanceId,
   payload,
+  batchContext = null,
 } = {}) => {
   const expectedUpdatedAt = payload?.expectedUpdatedAt
   const reviewStatus = normalizeToken(payload?.reviewStatus)
+  if (reviewStatus === 'REJECTED' && (typeof payload?.rationale !== 'string' || payload.rationale.trim().length < 10))
+    throw buildMutationError({ status: 422, code: 'VALIDATION_FAILED', message: 'Rejection requires a written rationale.' })
   const runtimeInstance = await resolveRuntimeInstanceForMutation({
     actorUserId,
     runtimeInstanceId,
     scopes,
   })
 
-  assertRuntimeEditable(runtimeInstance)
-  assertExpectedUpdatedAt({ runtimeInstance, expectedUpdatedAt })
+  if (!batchContext) {
+    assertRuntimeEditable(runtimeInstance)
+    assertExpectedUpdatedAt({ runtimeInstance, expectedUpdatedAt })
+  }
 
   const previousFrameworkState = cloneValue(runtimeInstance.framework_state || {})
   const previousUpdatedBy = runtimeInstance.updatedBy
@@ -4333,8 +4428,9 @@ export const reviewRuntimeDiscoveryEvidence = async ({
   }
 
   const reviewedAt = new Date().toISOString()
-  const contradictionReviewEpoch = crypto.randomUUID()
-  const previousEvidenceObjects = normalizeDiscoveryEvidenceObjects({
+  const contradictionReviewEpoch = batchContext ? previousEvidencePack.contradictionReviewEpoch : crypto.randomUUID()
+  // Batch eligibility/provenance was reconciled against canonical rows. Preserve absent qualifications verbatim.
+  let previousEvidenceObjects = batchContext ? cloneValue(previousEvidencePack.evidenceObjects) : normalizeDiscoveryEvidenceObjects({
     acquisitionProfile: previousEvidencePack.acquisition?.profile || previousEvidencePack.acquisitionProfile,
     createdAt: previousEvidencePack.refreshedAt || reviewedAt,
     evidenceObjects: previousEvidencePack.evidenceObjects,
@@ -4342,14 +4438,26 @@ export const reviewRuntimeDiscoveryEvidence = async ({
     sourceRegistry: previousEvidencePack.sourceRegistry || previousEvidencePack.acquisition?.sourceRegistry,
     sources: previousEvidencePack.lineage?.sources || [],
   })
-  const reviewResult = applyDiscoveryEvidenceReview({
-    actorUserId,
-    evidenceObjectId,
-    evidenceObjects: previousEvidenceObjects,
-    reviewStatus,
-    reviewedAt,
-    rationale: payload?.rationale,
-  })
+  if (!batchContext && Array.isArray(previousEvidencePack.evidenceObjects)
+    && previousEvidencePack.evidenceObjects.some(row => row.evidenceSupport !== undefined)) {
+    const recorded = previousEvidencePack.evidenceObjects
+    const identities = recorded.map(row => row.evidenceObjectId)
+    if (new Set(identities).size !== identities.length || previousEvidenceObjects.length !== recorded.length
+      || previousEvidenceObjects.some((row, index) => row.evidenceObjectId !== identities[index])) {
+      throw buildMutationError({ status: 409, code: 'SOURCE_EVIDENCE_REVIEW_INVALID',
+        message: 'Recorded source evidence identities cannot be preserved for this review.' })
+    }
+    // Full normalizer guards have passed. A review decision must not persist its legacy qualification defaults.
+    previousEvidenceObjects = previousEvidenceObjects.map((row, index) => recorded[index].evidenceSupport !== undefined
+      ? cloneValue(recorded[index]) : row)
+  }
+  const selectedIds = batchContext?.eligibleIds || [evidenceObjectId]
+  let reviewResult = { found: true, evidenceObjects: previousEvidenceObjects }
+  for (const selectedId of selectedIds) {
+    const result = applyDiscoveryEvidenceReview({ actorUserId, evidenceObjectId: selectedId,
+      evidenceObjects: reviewResult.evidenceObjects, reviewStatus, reviewedAt, rationale: payload?.rationale })
+    reviewResult = { ...result, found: reviewResult.found && result.found }
+  }
 
   if (!reviewResult.found) {
     throw buildMutationError({
@@ -4442,8 +4550,7 @@ export const reviewRuntimeDiscoveryEvidence = async ({
   nextEvidencePack = attachDiscoveryDecisionAuditRef(
     nextEvidencePack,
     auditRequest?.requestId,
-    reviewResult.evidenceObjects.filter((evidence) =>
-      String(evidence?.evidenceObjectId || '').trim() === String(evidenceObjectId || '').trim()),
+    reviewResult.evidenceObjects.filter((evidence) => selectedIds.includes(evidence.evidenceObjectId)),
   )
 
   await assertRuntimeEvidencePackWritable({
@@ -4464,12 +4571,13 @@ export const reviewRuntimeDiscoveryEvidence = async ({
   })
 
   const updatedRuntimeInstance = await persistMutationWithAudit({
+    receiptTransaction: batchContext?.transaction || null,
     actorUserId,
-    additionalDiff: { ...graphRebuild.auditDiff, evidenceDecision: {
+    additionalDiff: { ...graphRebuild.auditDiff, ...(batchContext ? { evidenceBatch: { evidenceObjectIds: selectedIds } } : { evidenceDecision: {
       evidenceObjectId: reviewedEvidence.evidenceObjectId, sourceId: reviewedEvidence.sourceId,
       reviewStatus, rationale: reviewedEvidence.reviewRationale ?? null,
       reviewedBy: toIdString(actorUserId), reviewedAt,
-    } },
+    } }) },
     auditRequest,
     runtimeInstance,
     nextFrameworkState: graphRebuild.nextFrameworkState,
@@ -4482,6 +4590,8 @@ export const reviewRuntimeDiscoveryEvidence = async ({
     expectedUpdatedAt,
     updatedAtBefore,
   })
+
+  if (batchContext) return updatedRuntimeInstance.replayedReceipt || batchContext.receipt
 
   return buildDiscoveryMutationResponse({
     runtimeInstance: updatedRuntimeInstance,
@@ -5875,7 +5985,67 @@ const runtimeStateMutationService = {
   updateRuntimeDiscoveryInputs,
 }
 
+// Qualification is recorded on the existing evidence owner. Keep every source,
+// decision and authored envelope verbatim; rollover validates the native rows.
+export const persistRuntimeEvidenceNeutralQualification = async ({ runtime, evidenceObjectId, qualification,
+  actorUserId, auditRequest, payload, additionalDiff, receiptTransaction, outputStateVersion }) => {
+  assertRuntimeEditable(runtime)
+  const previousFrameworkState = cloneValue(runtime.framework_state || {})
+  const pack = previousFrameworkState.evidence_pack || {}
+  const rows = (pack.evidenceObjects || []).filter(row => row.evidenceObjectId === evidenceObjectId)
+  if (rows.length !== 1) throw buildMutationError({ status: 404, code: 'NOT_FOUND', message: 'A unique evidence object is required.' })
+  const nextFrameworkState = { ...previousFrameworkState, evidence_pack: { ...pack,
+    evidenceObjects: pack.evidenceObjects.map(row => row.evidenceObjectId === evidenceObjectId
+      ? { ...row, neutralQualification: qualification } : row) } }
+  return persistMutationWithAudit({ runtimeInstance: runtime, actorUserId, auditRequest, previousFrameworkState,
+    preparedStateVersion: outputStateVersion,
+    nextFrameworkState, previousUpdatedBy: runtime.updatedBy, additionalDiff, receiptTransaction,
+    runtimePath: `${DISCOVERY_EVIDENCE_PACK_PATH}.evidenceObjects`,
+    previousValue: rows[0].neutralQualification ?? null, nextValue: qualification,
+    expectedUpdatedAt: payload.expectedUpdatedAt, updatedAtBefore: runtime.updatedAt })
+}
+
 export const __testables = Object.freeze({ buildSectionRootWriteValue, resetDiscoveryDependentSections })
+
+// Only the private, server-fixture-gated original-content owner supplies this
+// transaction context. It changes provenance, never evidence review decisions.
+export const attachRuntimeEvidenceOriginalContent = async ({ actorUserId, auditRequest, scopes, runtimeInstanceId,
+  sourceId, payload, originalContext } = {}) => {
+  if (!originalContext?.transaction?.before || !originalContext.transaction.after) throw originalError('CONTEXT_REQUIRED', 403)
+  const runtime = await resolveRuntimeInstanceForMutation({ actorUserId, scopes, runtimeInstanceId })
+  const previousFrameworkState = cloneValue(runtime.framework_state || {})
+  const pack = previousFrameworkState.evidence_pack || {}
+  const sources = Array.isArray(pack.sourceRegistry) ? pack.sourceRegistry : []
+  const matches = sources.filter(source => source.sourceId === sourceId)
+  if (matches.length !== 1) throw originalError('SOURCE_MISSING', 404)
+  const ref = assertOriginalContentReference(originalContext.reference, { source: matches[0], scope: {
+    customerId: runtime.customerId, tenantId: runtime.tenantId, runtimeInstanceId: runtime._id,
+    runtimeInstanceKey: runtime.runtimeInstanceKey, revisionNumber: runtime.revision?.revisionNumber } })
+  const replace = rows => rows.map(source => source.sourceId === sourceId ? { ...source, originalContentRef: ref } : source)
+  const nextPack = { ...pack, sourceRegistry: replace(sources),
+    ...(Array.isArray(pack.acquisition?.sourceRegistry) ? { acquisition: { ...pack.acquisition, sourceRegistry: replace(pack.acquisition.sourceRegistry) } } : {}),
+    ...(Array.isArray(pack.lineage?.sources) ? { lineage: { ...pack.lineage, sources: replace(pack.lineage.sources) } } : {}) }
+  const originalBefore = originalContext.transaction.before
+  originalContext.assertEditable = assertRuntimeEditable
+  const receiptTransaction = { ...originalContext.transaction, storageMessage: 'Original content requires transactional storage.',
+    before: async session => {
+      const replay = await originalBefore(session)
+      if (replay) return replay
+      assertRuntimeEditable(runtime)
+      if ((pack.evidenceObjects || []).some(row => row.sourceId === sourceId && Object.hasOwn(row, 'draftQualification'))) {
+        throw originalError('QUALIFICATION_REVALIDATION_REQUIRED')
+      }
+      await assertRuntimeEvidencePackWritable({ frameworkKey: runtime.frameworkKey, value: nextPack })
+      return null
+    } }
+  return persistMutationWithAudit({ receiptTransaction, actorUserId, auditRequest, runtimeInstance: runtime,
+    previousFrameworkState, previousUpdatedBy: runtime.updatedBy,
+    nextFrameworkState: { ...previousFrameworkState, evidence_pack: nextPack },
+    runtimePath: `${DISCOVERY_EVIDENCE_PACK_PATH}.sourceRegistry`, previousValue: matches[0],
+    nextValue: nextPack.sourceRegistry.find(source => source.sourceId === sourceId),
+    additionalDiff: { originalContent: { originalId: ref.originalId, sourceId, byteHash: ref.byteHash } },
+    expectedUpdatedAt: payload.expectedUpdatedAt, updatedAtBefore: runtime.updatedAt })
+}
 
 export default runtimeStateMutationService
 import { attachNativeControlledReplayIsolation, assertNoControlledReplayIsolation, controlledReplayIsolationCas,

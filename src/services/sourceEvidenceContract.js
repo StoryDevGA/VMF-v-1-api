@@ -87,7 +87,7 @@ export const validateSourceCapture = (value, options = {}) => {
   if (receipt.operation === 'CONTROLLED_HTML_REPLAY_CAPTURE') {
     if (value.adapter !== 'controlled-html-replay-v1' || value.extractionMethod !== 'DECODED_HTML_STRIPPED_TEXT'
       || !UUID.test(receipt.runId) || !UUID.test(receipt.attemptId) || receipt.inputIndex !== 0) fail()
-  } else if (receipt.operation === 'WEBSITE_DECODED_TEXT_CAPTURE') {
+  } else if (['WEBSITE_DECODED_TEXT_CAPTURE', 'DOCUMENT_TEXT_CAPTURE'].includes(receipt.operation)) {
     if (!(receipt.runId === null && receipt.attemptId === null)
       && !(UUID.test(receipt.runId) && UUID.test(receipt.attemptId))) fail()
   } else if (receipt.runId !== null || receipt.attemptId !== null) fail()

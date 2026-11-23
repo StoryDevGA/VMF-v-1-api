@@ -1,0 +1,137 @@
+{
+  "classification": "SYNTHETIC_FIXTURE_USING_RETAINED_PUBLIC_SOURCE_PASSAGES_NOT_NEW_NATIVE_ACQUISITION",
+  "sourceReference": "SS-049 corrected homepage capture 17 November 2026",
+  "captureText": "                          Névé » We make the content. You take the credit.       Boutique creative agency specialising in strategy, creative development and campaign production for ambitious consumer brands.                                                                                                                                                              Projects      Services      Strategy      Production      Channel Creative      Consultancy        Portfolio      About      Our Story & Founders      Our Clients        Team      Careers      Freelancers        Enquire                                                                             BE UNFORGETTABLE.     WE MAKE THE CONTENT. YOU TAKE THE CREDIT.     Boutique creative agency specialising in strategy, creative development & content production across hair & beauty, food & beverage, wellness & technology.       GET STARTED                                        Névé is   the creative engine   behind marketing teams who need high-performance content that   builds brands   &   delivers commercial results.             We exist to   ease the bottleneck   that holds teams back.             From strategy through to final assets,    we produce campaign-ready creative that’s built to    capture attention & drive action.                                                                      Load More                        This is what we’re     pretty damn good at…                       STRATEGY        CONTENT PRODUCTION        CHANNEL CREATIVE        CONSULTANCY           STRATEGY     Most content fails because nobody bothered to make a plan. We start with the commercial objective and work backwards—building a clear strategy, eliminating the noise and front-loading with energy.  We don’t wait for briefs and we certainly don’t fill content calendars for the sake of it. Every asset has a purpose, every campaign has a roadmap and every decision is measured against results. Radical, we know.           CONTENT PRODUCTION     Your internal team is stretched. Your media agency has ideas but expects you to create everything. Your freelancers are inconsistent. We fix that.  Photography, video, animation, design and ad copywriting—all under one roof with a single creative vision. No coordination tax. No disconnect between concept and execution. Just consistent, high-quality creative built to the standard your brand demands.           CHANNEL CREATIVE     Every channel wants something different and it never stops. We get it.  We structure every production to work harder—formatting, versioning and adapting creative for Meta, YouTube, OOH, TikTok, email, POS and owned channels so your team isn’t scrambling to fill gaps. An automated email sequence deserves the same strategic weight as a 40-foot billboard. We treat it that way.           CONSULTANCY     Your expertise shouldn’t live outside your company. We integrate directly with your team to plug knowledge gaps, align goals and build the internal capability to keep growing long after we step back.  From creative strategy through to generative AI, we guide, up-skill and hold your team accountable. In-person or online, one-off or retained—built around what your team actually needs.                            STRATEGY        Content & Campaign Strategy     Multi-Channel Planning     Creative Development     Production Management     Ad Copywriting     Brand Workshops     Consultancy                   PRODUCTION        Photography     Video     Animation & CGI     PDP Assets     Amazon A+     Design & Infographics     High-End UGC                   CHANNEL CREATIVE        Meta     Google PMAX     YouTube Ads     OOH     Reels & TikTok     POS & Press     Owned Channels                    LEARN MORE                       Trusted by       the best.        We’re proud to work with some of the most recognisable consumer brands in the UK and beyond. But our client list isn’t exclusive to global powerhouses. We support startups at every stage with the same care, attention and quality.       LEARN MORE                                                                                                                                                                                                                                                                                                                                                                                                                                                       We don’t do ordinary     .  We do big ideas. We do bold campaigns that hit the mark. We do due diligence, research & strategy. We make data make sense.    We empower our human creatives, & push the limits of our artificial ones.          We do whatever it takes to get results for our clients–because in a world full of noise,   being unforgettable is the only option.                           Névé HQ  Bordon, Hampshire         GET STARTED                                      Careers    Freelancers    Frequently Asked Questions    Terms of Service    Copyright    Privacy            Névé Studios Ltd.  BASE Innovation Centre  60 Barbados Road  Bordon  Hampshire  GU35 0FX   enquiries@neve.studio    02038 247 550   Company No. 11073818  VAT No. 304361245                               Copyright of Névé Studios Ltd 2026. All rights reserved.                                                Projects      Services      Strategy      Production      Channel Creative      Consultancy        Portfolio      About      Our Story & Founders      Our Clients        Team      Careers      Freelancers        Enquire          Projects      Services      Strategy      Production      Channel Creative      Consultancy        Portfolio      About      Our Story & Founders      Our Clients        Team      Careers      Freelancers        Enquire                Start Typing                                                                           Privacy and cookies              We use cookies because, well, because we have to. They make our website better, let us show you relevant bits, and help us keep track of the things you're interested in.          Functional          Functional     Always active                  The technical storage or access is strictly necessary for the legitimate purpose of enabling the use of a specific service explicitly requested by the subscriber or user, or for the sole purpose of carrying out the transmission of a communication over an electronic communications network.       Preferences        Preferences                    The technical storage or access is necessary for the legitimate purpose of storing preferences that are not requested by the subscriber or user.       Statistics        Statistics                    The technical storage or access that is used exclusively for statistical purposes.   The technical storage or access that is used exclusively for anonymous statistical purposes. Without a subpoena, voluntary compliance on the part of your Internet Service Provider, or additional records from a third party, information stored or retrieved for this purpose alone cannot usually be used to identify you.       Marketing        Marketing                    The technical storage or access is required to create user profiles to send advertising, or to track the user on a website or across several websites for similar marketing purposes.          Manage options    Manage services    Manage {vendor_count} vendors    Read more about these purposes         All Good   No Thanks   View preferences   Save preferences   View preferences      {title}    {title}    {title}        Privacy and cookies                                     ",
+  "source": {
+    "sourceId": "website_3d1e7bada489",
+    "sourceType": "WEBSITE",
+    "sourceRef": "https://neve.studio/",
+    "contentHash": "sha256:23fa7b12a4f3270d21fc88cf42a499f2a982b583beb0df1a48c764b9a254e5f4",
+    "sourceCapture": {
+      "contractVersion": "source-capture.v1",
+      "sourceId": "website_3d1e7bada489",
+      "originalContentHash": "sha256:23fa7b12a4f3270d21fc88cf42a499f2a982b583beb0df1a48c764b9a254e5f4",
+      "captureTextHash": "sha256:3a033be230db12ce0a30b9ec3c8ee01838b80bc7826c559c11e38338eeeaa695",
+      "textLength": 7698,
+      "coordinateSystem": "UTF16_CODE_UNIT",
+      "captureScope": "NORMALIZED_EXTRACTED_TEXT_ONLY",
+      "adapter": "website-html-fetch-v1",
+      "extractionMethod": "DECODED_HTML_STRIPPED_TEXT",
+      "capturedAt": "2026-11-17T12:35:35.534Z",
+      "captureReceipt": {
+        "contractVersion": "source-capture-receipt.v1",
+        "operation": "WEBSITE_DECODED_TEXT_CAPTURE",
+        "status": "SUCCEEDED",
+        "runId": "1f630e58-6b07-4c27-985a-48795b07aea1",
+        "attemptId": "dc042b79-799e-4f36-affb-c35c56a30429",
+        "inputIndex": 0
+      }
+    }
+  },
+  "evidence": [
+    {
+      "evidenceObjectId": "evidence_website_023c707f9d32",
+      "sourceId": "website_3d1e7bada489",
+      "sourceType": "WEBSITE",
+      "extractedFact": "Website body: Your expertise shouldn’t live outside your company. We integrate directly with your team to plug knowledge gaps, align goals and build the internal capability to keep growing long after we step back. From creative strategy through to generative AI, we guide, up-skill and hold your team accountable. In-person or online, one-off or retained—built around what your team actually needs.",
+      "reviewStatus": "PENDING",
+      "evidenceSupport": {
+        "contractVersion": "evidence-support.v1",
+        "sourceId": "website_3d1e7bada489",
+        "originalContentHash": "sha256:23fa7b12a4f3270d21fc88cf42a499f2a982b583beb0df1a48c764b9a254e5f4",
+        "captureTextHash": "sha256:3a033be230db12ce0a30b9ec3c8ee01838b80bc7826c559c11e38338eeeaa695",
+        "coordinateSystem": "UTF16_CODE_UNIT",
+        "start": 2848,
+        "end": 3233,
+        "excerptHash": "sha256:091ede56e7ddc6983b4273834f493d07fa759c4291e644fb2d2497897369a6cf",
+        "statementOrigin": "DETERMINISTIC_EXTRACTOR_NORMALIZATION",
+        "epistemicType": "SOURCE_ASSERTION",
+        "supportStatus": "EXACT_CAPTURE_SPAN_VERIFIED",
+        "restrictions": [
+          "EXTRACTED_TEXT_COORDINATES_ONLY",
+          "SOURCE_ASSERTION_NOT_INDEPENDENTLY_VERIFIED"
+        ],
+        "exactExcerpt": "Your expertise shouldn’t live outside your company. We integrate directly with your team to plug knowledge gaps, align goals and build the internal capability to keep growing long after we step back.  From creative strategy through to generative AI, we guide, up-skill and hold your team accountable. In-person or online, one-off or retained—built around what your team actually needs."
+      },
+      "lineageRef": "fixture:retained-neve-public-homepage"
+    },
+    {
+      "evidenceObjectId": "evidence_website_0a859b157339",
+      "sourceId": "website_3d1e7bada489",
+      "sourceType": "WEBSITE",
+      "extractedFact": "Website body: Most content fails because nobody bothered to make a plan. We start with the commercial objective and work backwards—building a clear strategy, eliminating the noise and front-loading with energy. We don’t wait for briefs and we certainly don’t fill content calendars for the sake of it. Every asset has a purpose, every campaign has a roadmap and every decision is measured against results. Radical, we know.",
+      "reviewStatus": "PENDING",
+      "evidenceSupport": {
+        "contractVersion": "evidence-support.v1",
+        "sourceId": "website_3d1e7bada489",
+        "originalContentHash": "sha256:23fa7b12a4f3270d21fc88cf42a499f2a982b583beb0df1a48c764b9a254e5f4",
+        "captureTextHash": "sha256:3a033be230db12ce0a30b9ec3c8ee01838b80bc7826c559c11e38338eeeaa695",
+        "coordinateSystem": "UTF16_CODE_UNIT",
+        "start": 1568,
+        "end": 1978,
+        "excerptHash": "sha256:61a417c0532047243bdace65b4398019a53f6970d93f42539a0b07130590a42c",
+        "statementOrigin": "DETERMINISTIC_EXTRACTOR_NORMALIZATION",
+        "epistemicType": "SOURCE_ASSERTION",
+        "supportStatus": "EXACT_CAPTURE_SPAN_VERIFIED",
+        "restrictions": [
+          "EXTRACTED_TEXT_COORDINATES_ONLY",
+          "SOURCE_ASSERTION_NOT_INDEPENDENTLY_VERIFIED"
+        ],
+        "exactExcerpt": "Most content fails because nobody bothered to make a plan. We start with the commercial objective and work backwards—building a clear strategy, eliminating the noise and front-loading with energy.  We don’t wait for briefs and we certainly don’t fill content calendars for the sake of it. Every asset has a purpose, every campaign has a roadmap and every decision is measured against results. Radical, we know."
+      },
+      "lineageRef": "fixture:retained-neve-public-homepage"
+    },
+    {
+      "evidenceObjectId": "evidence_website_91aecd0af604",
+      "sourceId": "website_3d1e7bada489",
+      "sourceType": "WEBSITE",
+      "extractedFact": "Website body: Every channel wants something different and it never stops. We get it. We structure every production to work harder—formatting, versioning and adapting creative for Meta, YouTube, OOH, TikTok, email, POS and owned channels so your team isn’t scrambling to fill gaps. An automated email sequence deserves the same strategic weight as a 40-foot billboard. We treat it that way.",
+      "reviewStatus": "PENDING",
+      "evidenceSupport": {
+        "contractVersion": "evidence-support.v1",
+        "sourceId": "website_3d1e7bada489",
+        "originalContentHash": "sha256:23fa7b12a4f3270d21fc88cf42a499f2a982b583beb0df1a48c764b9a254e5f4",
+        "captureTextHash": "sha256:3a033be230db12ce0a30b9ec3c8ee01838b80bc7826c559c11e38338eeeaa695",
+        "coordinateSystem": "UTF16_CODE_UNIT",
+        "start": 2445,
+        "end": 2821,
+        "excerptHash": "sha256:2d58d223bb2f98754bd33ae17390beb31f6d378df78ffce20d978afb45e3e0e7",
+        "statementOrigin": "DETERMINISTIC_EXTRACTOR_NORMALIZATION",
+        "epistemicType": "SOURCE_ASSERTION",
+        "supportStatus": "EXACT_CAPTURE_SPAN_VERIFIED",
+        "restrictions": [
+          "EXTRACTED_TEXT_COORDINATES_ONLY",
+          "SOURCE_ASSERTION_NOT_INDEPENDENTLY_VERIFIED"
+        ],
+        "exactExcerpt": "Every channel wants something different and it never stops. We get it.  We structure every production to work harder—formatting, versioning and adapting creative for Meta, YouTube, OOH, TikTok, email, POS and owned channels so your team isn’t scrambling to fill gaps. An automated email sequence deserves the same strategic weight as a 40-foot billboard. We treat it that way."
+      },
+      "lineageRef": "fixture:retained-neve-public-homepage"
+    },
+    {
+      "evidenceObjectId": "evidence_website_b2b9af9afd06",
+      "sourceId": "website_3d1e7bada489",
+      "sourceType": "WEBSITE",
+      "extractedFact": "Website body: Your internal team is stretched. Your media agency has ideas but expects you to create everything. Your freelancers are inconsistent. We fix that. Photography, video, animation, design and ad copywriting—all under one roof with a single creative vision. No coordination tax. No disconnect between concept and execution. Just consistent, high-quality creative built to the standard your brand demands.",
+      "reviewStatus": "PENDING",
+      "evidenceSupport": {
+        "contractVersion": "evidence-support.v1",
+        "sourceId": "website_3d1e7bada489",
+        "originalContentHash": "sha256:23fa7b12a4f3270d21fc88cf42a499f2a982b583beb0df1a48c764b9a254e5f4",
+        "captureTextHash": "sha256:3a033be230db12ce0a30b9ec3c8ee01838b80bc7826c559c11e38338eeeaa695",
+        "coordinateSystem": "UTF16_CODE_UNIT",
+        "start": 2012,
+        "end": 2413,
+        "excerptHash": "sha256:db600dcc35c02cc744358b5694e961be1a05d479f439cdce91a9b9c23269f667",
+        "statementOrigin": "DETERMINISTIC_EXTRACTOR_NORMALIZATION",
+        "epistemicType": "SOURCE_ASSERTION",
+        "supportStatus": "EXACT_CAPTURE_SPAN_VERIFIED",
+        "restrictions": [
+          "EXTRACTED_TEXT_COORDINATES_ONLY",
+          "SOURCE_ASSERTION_NOT_INDEPENDENTLY_VERIFIED"
+        ],
+        "exactExcerpt": "Your internal team is stretched. Your media agency has ideas but expects you to create everything. Your freelancers are inconsistent. We fix that.  Photography, video, animation, design and ad copywriting—all under one roof with a single creative vision. No coordination tax. No disconnect between concept and execution. Just consistent, high-quality creative built to the standard your brand demands."
+      },
+      "lineageRef": "fixture:retained-neve-public-homepage"
+    }
+  ]
+}

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { validatePublishedPackageCapsule } from './publishedEvidencePackageHandoffContract.js'
+import { packageHash as qualifiedPackageHash, requirePackage } from './evidencePackageContract.js'
 import { evaluateRuntimeManagedSections, isRuntimeManagedSection } from './runtimeManagedSectionService.js'
 
 import { FrameworkPackage } from '../models/index.js'
@@ -802,6 +804,7 @@ const buildBlockedHandoff = ({
   intermediateReasoning = null,
   reasoningArtefactDeclarations = [],
   outputContractState = 'CANDIDATE',
+  qualifiedEvidencePackage = null,
 } = {}) => {
   const normalizedBlockers = blockers.filter(Boolean)
   const blockingWarnings = warnings.filter((warning) => !NON_BLOCKING_HANDOFF_WARNING_CODES.has(
@@ -825,6 +828,7 @@ const buildBlockedHandoff = ({
     internalCompletion,
     evidenceRefs,
     status,
+    ...(qualifiedEvidencePackage ? { qualifiedEvidencePackage } : {}),
   })
   const nextAction = normalizedBlockers.length > 0
     ? 'Resolve the governed Framework-to-Outcome handoff boundary before starting Outcome Studio.'
@@ -916,6 +920,7 @@ const buildBlockedHandoff = ({
     sectionTruth,
     internalCompletion,
     evidenceRefs,
+    ...(qualifiedEvidencePackage ? { qualifiedEvidencePackage } : {}),
     knowledgeResolution,
     claimBoundaries: buildClaimBoundaries(),
     ...(intermediateReasoning ? { intermediateReasoning } : {}),
@@ -1059,6 +1064,7 @@ export const buildFrameworkOutcomeStudioHandoff = ({
   knowledgeContext = null,
   requestedOutputTypeKey = '',
   outputContractState = 'CANDIDATE',
+  qualifiedEvidencePackage = null,
 } = {}) => {
   const blockers = []
   const warnings = []
@@ -1239,6 +1245,12 @@ export const buildFrameworkOutcomeStudioHandoff = ({
       message: 'Runtime package identity does not match the resolved Framework Package.',
     })
 
+  let consumedPackage = null
+  if (qualifiedEvidencePackage) {
+    requirePackage(blockers.length === 0, 'HANDOFF_GATES_REQUIRED')
+    consumedPackage = validatePublishedPackageCapsule({ capsule: qualifiedEvidencePackage, runtime,
+      sectionTruth: resolvedSectionTruth })
+  }
   const currentness = {
     status: 'CURRENT',
     runtimeIdentityHash: sha256(runtimeIdentity),
@@ -1249,6 +1261,7 @@ export const buildFrameworkOutcomeStudioHandoff = ({
     projectionHash: sha256(sectionTruth.map((section) => section.projectionReceipt?.receiptHash || '')),
     evidenceHash: sha256(evidenceRefs),
     knowledgeResolutionHash: knowledgeResolution.resolutionHash,
+    ...(consumedPackage ? { qualifiedEvidencePackageHash: qualifiedPackageHash(consumedPackage) } : {}),
   }
   const integrityFailures = []
   if (!runtimeIdentity.runtimeInstanceId && !runtimeIdentity.runtimeInstanceKey) integrityFailures.push('RUNTIME_IDENTITY_MISSING')
@@ -1275,6 +1288,7 @@ export const buildFrameworkOutcomeStudioHandoff = ({
     reasoningArtefactDeclarations,
     outputContractState,
     internalCompletion: runtimeManaged.receipts,
+    qualifiedEvidencePackage: consumedPackage,
   })
 }
 
@@ -1288,6 +1302,21 @@ export const validateFrameworkOutcomeStudioHandoff = (handoff = {}) => {
   if (!Array.isArray(handoff.sectionTruth)) failures.push('SECTION_TRUTH_NOT_ARRAY')
   if (!Array.isArray(handoff.claimBoundaries)
     || !FRAMEWORK_OUTCOME_CLAIM_TYPES.every((claimType) => handoff.claimBoundaries.some((boundary) => boundary.claimType === claimType))) failures.push('CLAIM_BOUNDARY_POLICY_INCOMPLETE')
+  if (Object.hasOwn(handoff, 'qualifiedEvidencePackage')
+    || Object.hasOwn(handoff.currentness || {}, 'qualifiedEvidencePackageHash')) {
+    try {
+      const { capsuleHash, ...capsule } = handoff.qualifiedEvidencePackage.capsule
+      const { handoffHash, ...currentness } = handoff.currentness
+      if (qualifiedPackageHash(capsule) !== capsuleHash
+        || qualifiedPackageHash(handoff.qualifiedEvidencePackage) !== currentness.qualifiedEvidencePackageHash
+        || sha256({ contractVersion: handoff.contractVersion, policyVersion: handoff.policyVersion,
+          runtimeIdentity: handoff.runtime, packageIdentity: handoff.package, canonicalEligibility: handoff.canonicalEligibility,
+          currentness, knowledgeResolution: handoff.knowledgeResolution, sectionTruth: handoff.sectionTruth,
+          internalCompletion: handoff.internalCompletion, evidenceRefs: handoff.evidenceRefs, status: handoff.status,
+          qualifiedEvidencePackage: handoff.qualifiedEvidencePackage }) !== handoffHash)
+        failures.push('QUALIFIED_PACKAGE_INTEGRITY_INVALID')
+    } catch { failures.push('QUALIFIED_PACKAGE_INTEGRITY_INVALID') }
+  }
   return { valid: failures.length === 0, failures }
 }
 
@@ -1314,6 +1343,7 @@ export const resolveFrameworkOutcomeStudioHandoff = async ({
   knowledgeContextResult = null,
   requestedOutputTypeKey = '',
   outputContractState = 'CANDIDATE',
+  qualifiedEvidencePackage = null,
   boundedDependencyPolicy = null,
   boundedStateParityReceipt = null,
   loadRuntime = getRuntimeInstance,
@@ -1419,6 +1449,7 @@ export const resolveFrameworkOutcomeStudioHandoff = async ({
     knowledgeContext: resolvedContext,
     requestedOutputTypeKey,
     outputContractState,
+    qualifiedEvidencePackage,
   })
     if (boundedPolicy
       && handoff.status !== FRAMEWORK_OUTCOME_HANDOFF_STATUSES.BLOCKED

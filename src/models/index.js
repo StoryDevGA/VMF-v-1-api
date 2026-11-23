@@ -6,6 +6,10 @@ import VMF from './VMF.js'
 import Deal from './Deal.js'
 import Role from './Role.js'
 import AuditLog from './AuditLog.js'
+import EvidenceOriginalContent from './EvidenceOriginalContent.js'
+import EvidenceOriginalChunk from './EvidenceOriginalChunk.js'
+import EvidenceOriginalRequestReceipt from './EvidenceOriginalRequestReceipt.js'
+import RuntimeEvidenceQualificationReceipt from './RuntimeEvidenceQualificationReceipt.js'
 import DataDeletionRequest from './DataDeletionRequest.js'
 import Invitation from './Invitation.js'
 import SystemVersioningPolicy from './SystemVersioningPolicy.js'
@@ -116,6 +120,10 @@ export {
   OutcomeStudioTestReferenceObject,
   OutcomeStudioTestReferenceRevision,
   OutcomeStudioTestReferencePointer,
+  EvidenceOriginalContent,
+  EvidenceOriginalChunk,
+  EvidenceOriginalRequestReceipt,
+  RuntimeEvidenceQualificationReceipt,
 }
 
 // Default export with all models
@@ -127,6 +135,7 @@ export default {
   Deal,
   Role,
   AuditLog,
+  RuntimeEvidenceQualificationReceipt,
   DataDeletionRequest,
   Invitation,
   SystemVersioningPolicy,

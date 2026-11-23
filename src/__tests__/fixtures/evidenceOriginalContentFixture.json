@@ -1,0 +1,19 @@
+{
+  "contractVersion": "fs006-original-content-fixture.v1",
+  "classification": "SELF_AUTHORED_SYNTHETIC_QA_FIXTURE",
+  "policy": {
+    "contractVersion": "fs006-original-dev-test-policy.v1",
+    "policyId": "FS-006",
+    "policyVersion": "0.2",
+    "effectiveEnvironment": "DEVELOPMENT_TEST",
+    "effectiveDate": "2026-11-19",
+    "retentionDays": 30,
+    "productPolicy": { "licensing": "OPEN", "access": "OPEN", "audit": "OPEN", "deletion": "OPEN", "hold": "OPEN" }
+  },
+  "inputs": [
+    { "key": "url", "kind": "PUBLIC_URL", "sourceType": "WEBSITE", "locator": "https://original-fixture.invalid/response", "text": "<html>\r\n<body>Self-authored synthetic supplied response.</body></html>\r\n" },
+    { "key": "upload", "kind": "UPLOADED_FILE", "sourceType": "UPLOADED_DOCUMENT", "locator": "original-fixture.txt", "text": "Self-authored uploaded fixture.\r\n  Original spacing remains exact.\r\n", "repeatCount": 6000 },
+    { "key": "email", "kind": "EMAIL_TEXT", "sourceType": "EMAIL_TEXT", "locator": "fixture://message/body", "text": "\ufeffFrom: synthetic@fixture.invalid\r\nSubject: Self-authored fixture\r\n\r\n  Preserve café and 🌲 exactly.\r\n" },
+    { "key": "attachment", "kind": "EMAIL_ATTACHMENT", "sourceType": "EMAIL_ATTACHMENT", "locator": "fixture://message/attachment.bin", "contentBase64": "AP8KDSo=", "parentKey": "email" }
+  ]
+}

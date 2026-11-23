@@ -675,7 +675,10 @@ const reviewRuntimeDiscoveryEvidenceSchema = z.object({
     .refine((value) => ['PENDING', 'ACCEPTED', 'REJECTED'].includes(value), {
       message: 'reviewStatus must be PENDING, ACCEPTED, or REJECTED',
     }),
-}).strict()
+}).strict().superRefine((value, context) => {
+  if (value.reviewStatus === 'REJECTED' && !value.rationale)
+    context.addIssue({ code: 'custom', path: ['rationale'], message: 'Rejection requires a written rationale.' })
+})
 
 export const validateRecordSourceVerification = createBodyValidator(z.object({
   expectedUpdatedAt: expectedUpdatedAtSchema,

@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { createHash } from 'node:crypto'
 import { serializeRuntimeStateLegacyDomains } from './runtimeStateCanonicalSerializer.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
@@ -8,6 +9,7 @@ import AuditLog from '../models/AuditLog.js'
 import { readPostLockEvidenceIntakeCapability } from './postLockEvidenceIntakeCapabilityService.js'
 import { isValidEvidenceSourceLocation } from '../models/RuntimeEvidenceObject.js'
 import { sourceMaterialFingerprint, sourceVerificationContextSchema } from './sourceVerificationContext.js'
+import { projectNeutralQualification } from './evidenceNeutralQualificationContract.js'
 import { graphNeighbourhoodSelectionSchema } from '../validators/graphNeighbourhood.validator.js'
 import { RUNTIME_INTELLIGENCE_GRAPH_NODE_TYPES } from './runtimeIntelligenceGraphService.js'
 import { readSourceProcessingSummary } from './sourceProcessingSummary.js'
@@ -202,6 +204,8 @@ const RUNTIME_STATE_V2_CHILD_PROJECTION = Object.freeze({
 // Public evidence reads retain incompatible origin metadata only for validation.
 const RUNTIME_STATE_V2_PUBLIC_EVIDENCE_PROJECTION = Object.freeze({
   ...RUNTIME_STATE_V2_CHILD_PROJECTION,
+  draftQualification: 1,
+  neutralQualification: 1,
   reviewRationale: 1, acceptedBy: 1, acceptanceTimestamp: 1, rejectedBy: 1, rejectionTimestamp: 1,
   migrationReceiptId: 1,
   postLockOrigin: 1,
@@ -263,6 +267,7 @@ const RUNTIME_STATE_V2_EVIDENCE_SOURCE_PROJECTION = Object.freeze({
   contentHash: 1,
   processingReceipt: 1,
   sourceCapture: 1,
+  originalContentRef: 1,
   controlledReplayProvenance: 1,
   verificationContext: 1,
   acquisitionStatus: 1,
@@ -1188,6 +1193,7 @@ const serializeEvidenceObject = (row, stateVersion) => {
   sourceType: normalizeText(row.sourceType),
   extractedFact: origin.postLockOrigin ? row.extractedFact : truncateSummary(row.extractedFact, 8000),
   ...(draftQualification ? { draftQualification } : {}),
+  ...projectNeutralQualification(row),
   ...(row.sourceLocation !== undefined ? { sourceLocation: row.sourceLocation } : {}),
   evidenceSupport: row.evidenceSupport !== undefined ? validateEvidenceSupport(row.evidenceSupport,
     { sourceId: row.sourceId }) : null,
@@ -1243,6 +1249,7 @@ const serializeEvidenceSource = (row, stateVersion) => {
     type: sourceType,
     label: truncateSummary(row.title, 1000),
     sourceRef,
+    ...projectOriginalContentReference(row, row),
     ...(sourceType === 'WEBSITE' && sourceRef ? { url: sourceRef } : {}),
     ...(sourceType === 'UPLOADED_DOCUMENT' && sourceRef ? { fileName: sourceRef } : {}),
     contentHash: normalizeText(row.contentHash),

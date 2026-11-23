@@ -2,6 +2,7 @@ import mongoose from 'mongoose'
 import { validPostLockRow } from '../services/postLockEvidenceIntakeContract.js'
 import { projectPostLockOrigin } from '../services/postLockSuccessorAdmissionContract.js'
 import { sourceVerificationContextSchema } from '../services/sourceVerificationContext.js'
+import { assertOriginalContentReference } from '../services/evidenceOriginalContentContract.js'
 import { validateSourceCapture } from '../services/sourceEvidenceContract.js'
 import { createControlledReplayProvenanceSchema, validateStoredControlledReplayProvenance,
   controlledReplayProvenanceForRow } from '../services/controlledReplayContract.js'
@@ -33,6 +34,16 @@ const runtimeEvidenceSourceSchema = createRuntimeStateSchema({
   collection: 'runtime_evidence_sources',
   validatePostLockAssociation: row => validPostLockRow(row, 'source'),
   fields: {
+    originalContentRef: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true, validate: {
+      validator: function (value) {
+        if (value === undefined) return true
+        try {
+          const source = this.toObject({ depopulate: true })
+          assertOriginalContentReference(value, { source, scope: source })
+          return true
+        } catch { return false }
+      }, message: 'Invalid original content reference.' },
+    },
     postLockOrigin: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true, validate: {
       validator: function (value) {
         if (value === undefined) return true

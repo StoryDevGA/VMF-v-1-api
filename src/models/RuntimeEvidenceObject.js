@@ -6,6 +6,7 @@ import { validateEvidenceSupport } from '../services/sourceEvidenceContract.js'
 import { createControlledReplayProvenanceSchema, validateStoredControlledReplayProvenance,
   controlledReplayProvenanceForRow } from '../services/controlledReplayContract.js'
 import { assertEvidenceDraftQualification } from '../services/evidenceDraftQualification.js'
+import { assertNeutralQualification } from '../services/evidenceNeutralQualificationContract.js'
 
 import {
   createRuntimeStateSchema,
@@ -87,6 +88,12 @@ const runtimeEvidenceObjectSchema = createRuntimeStateSchema({
       trim: true,
       maxlength: 240,
     },
+    neutralQualification: { type: mongoose.Schema.Types.Mixed, default: undefined, validate: {
+      validator: function (value) {
+        if (value === undefined) return true
+        try { assertNeutralQualification(this.toObject({ depopulate: true })); return true } catch { return false }
+      }, message: 'Invalid neutral evidence qualification.',
+    } },
     draftQualification: { type: mongoose.Schema.Types.Mixed, default: undefined, validate: {
       validator: function (value) {
         if (value === undefined) return true

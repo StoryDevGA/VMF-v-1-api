@@ -1,6 +1,6 @@
 import { jest } from '@jest/globals'
 import { createHash } from 'node:crypto'
-import { acquireWebsiteDiscoveryEvidence } from '../services/discoveryIntelligenceService.js'
+import { acquireWebsiteDiscoveryEvidence, readAcquiredWebsiteOriginal } from '../services/discoveryIntelligenceService.js'
 
 const originalFetch = globalThis.fetch
 const originalDns = globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__
@@ -184,3 +184,79 @@ test.each(['HTTP', 'DNS'])('early %s failure preserves its reason and clears the
   if (failure === 'HTTP') expect(result.error.message).toBe('Website acquisition failed with HTTP 503.')
   expect(jest.getTimerCount()).toBe(0)
 })
+
+// This seam consumes supplied Fetch Response streams; no external network is used.
+const acquireOriginal = (extra = {}) => acquireWebsiteDiscoveryEvidence({ websiteUrl: 'https://deadline.example/',
+  acquisitionProfile: 'STANDARD', acquiredAt: '2026-11-19T10:00:00.000Z', recordSourceCapture: true,
+  retainOriginalBytes: true, ...extra })
+
+test('original bridge preserves exact BOM and split multibyte bytes privately, not reconstructed HTML', async () => {
+  const bytes = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(html.replace('company', 'café company'))])
+  const split = bytes.indexOf(Buffer.from('é')) + 1
+  globalThis.fetch.mockResolvedValue(new Response(new ReadableStream({ start(c) {
+    c.enqueue(bytes.subarray(0, split)); c.enqueue(bytes.subarray(split)); c.close()
+  } }), { headers: { 'content-type': 'text/html' } }))
+  const material = await acquireOriginal()
+  const original = readAcquiredWebsiteOriginal(material)
+  expect(original.bytes).toEqual(bytes)
+  const rawHash = 'sha256:' + createHash('sha256').update(bytes).digest('hex')
+  expect(original.binding.contentHash).not.toBe(rawHash)
+  expect(JSON.stringify(material)).not.toContain(bytes.toString('base64'))
+  expect(material.originalBytes).toBeUndefined()
+  original.bytes.fill(0)
+  expect(readAcquiredWebsiteOriginal(material).bytes).toEqual(bytes)
+  expect(() => readAcquiredWebsiteOriginal({ ...material })).toThrow()
+  material.sourceRegistryEntry.contentHash = rawHash
+  expect(() => readAcquiredWebsiteOriginal(material)).toThrow()
+})
+
+test('original capture identity binds the existing Run and Attempt before the immutable capture', async () => {
+  globalThis.fetch.mockResolvedValue(new Response(html, { headers: { 'content-type': 'text/html' } }))
+  const acquisitionIdentity = { runId: '11111111-1111-4111-8111-111111111111',
+    attemptId: '22222222-2222-4222-8222-222222222222', inputIndex: 0 }
+  const material = await acquireOriginal({ acquisitionIdentity })
+  expect(readAcquiredWebsiteOriginal(material).binding.sourceCapture.captureReceipt).toMatchObject(acquisitionIdentity)
+})
+
+test.each([206, 404])('HTTP%i never produces a complete original', async status => {
+  globalThis.fetch.mockResolvedValue(new Response(html, { status, headers: { 'content-type': 'text/html' } }))
+  await expect(acquireOriginal()).rejects.toThrow()
+})
+
+test('text-only response mocks cannot pretend to supply original bytes', async () => {
+  await expect(acquireOriginal()).rejects.toThrow('streamed website byte response')
+})
+
+test.each([320000, 320001])('complete original byte ceiling handles %i bytes without inventing truncation', async size => {
+  const wrapper = '<script></script>'
+  const bytes = Buffer.from(html + '<script>' + ' '.repeat(size - Buffer.byteLength(html + wrapper)) + '</script>')
+  expect(bytes.length).toBe(size)
+  globalThis.fetch.mockResolvedValue(new Response(bytes, { headers: { 'content-type': 'text/html' } }))
+  if (size === 320000) {
+    const material = await acquireOriginal()
+    expect(material.source.sourceCapture.textLength).toBeGreaterThan(0)
+    expect(material.source.sourceCapture.textLength).toBeLessThan(80000)
+    expect(readAcquiredWebsiteOriginal(material).bytes).toEqual(bytes)
+  }
+  else await expect(acquireOriginal()).rejects.toThrow('byte limit')
+})
+
+test('original byte retention preserves the existing extracted-text ceiling', async () => {
+  globalThis.fetch.mockResolvedValue(new Response(html + ' '.repeat(80001), { headers: { 'content-type': 'text/html' } }))
+  await expect(acquireOriginal()).rejects.toMatchObject({ code: 'SOURCE_EVIDENCE_CONTRACT_INVALID' })
+})
+
+test('aborted original byte acquisition never yields a usable handle', async () => {
+  globalThis.fetch.mockResolvedValue(new Response(new ReadableStream({ start(c) { c.enqueue(Buffer.from(html)) } }),
+    { headers: { 'content-type': 'text/html' } }))
+  const pending = observe(acquireOriginal())
+  await jest.advanceTimersByTimeAsync(6000)
+  expect((await pending).error.message).toBe('Website acquisition timed out.')
+})
+
+test.each([{ retainOriginalBytes: 'true' }, { recordSourceCapture: false }, { acquisitionIdentity: {} }])(
+  'invalid original capture settings refuse before DNS or HTTP', async options => {
+    await expect(acquireOriginal(options)).rejects.toThrow()
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
+  })

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { originalSourceLocator, projectOriginalContentReference, originalHash, requireOriginal, decodeOriginalInput } from './evidenceOriginalContentContract.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
 import { lookup } from 'node:dns/promises'
 import { createRequire } from 'node:module'
@@ -1075,10 +1076,38 @@ const assertWebsiteAcquisitionActive = (signal) => {
 }
 
 const researchWebsiteObservations = new WeakMap()
-const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onProgress } = {}) => {
+const acquiredWebsiteOriginals = new WeakMap()
+const acquiredDocumentOriginals = new WeakMap()
+const acquiredDocumentBatches = new WeakMap()
+export const hasAcquiredDocumentOriginal = material => acquiredDocumentOriginals.has(material)
+export const readAcquiredDocumentOriginal = material => {
+  const record = acquiredDocumentOriginals.get(material)
+  requireOriginal(record && record.materialHash === originalHash(material), 'ACQUISITION_BINDING_INVALID')
+  return { bytes: Buffer.from(record.bytes), binding: JSON.parse(record.binding) }
+}
+export const readAcquiredDocumentMaterials = batch => {
+  const record = acquiredDocumentBatches.get(batch)
+  requireOriginal(record && record.materialHash === originalHash(batch), 'ACQUISITION_BINDING_INVALID')
+  for (const material of record.materials) readAcquiredDocumentOriginal(material)
+  return [...record.materials]
+}
+
+const websiteOriginalBinding = material => ({ sourceId: material.sourceRegistryEntry.sourceId,
+  contentHash: material.sourceRegistryEntry.contentHash, locator: originalSourceLocator(material.sourceRegistryEntry),
+  sourceCapture: material.sourceRegistryEntry.sourceCapture })
+
+// Exact Fetch Response.body bytes (after HTTP content decoding), never a DTO field.
+export const readAcquiredWebsiteOriginal = material => {
+  const record = acquiredWebsiteOriginals.get(material)
+  requireOriginal(record && record.materialHash === originalHash(material), 'ACQUISITION_BINDING_INVALID')
+  return { bytes: Buffer.from(record.bytes), binding: JSON.parse(record.binding) }
+}
+
+const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onProgress, retainOriginalBytes = false } = {}) => {
   assertWebsiteAcquisitionActive(signal)
   const maxCharacters = WEBSITE_ACQUISITION_LIMITS.maxContentCharacters
   if (!response?.body?.getReader) {
+    if (retainOriginalBytes) throw new Error('Original retention requires a streamed website byte response.')
     if (maxResponseBytes !== undefined) throw new Error('Bounded research requires a streamed website response.')
     const contentLength = Number(response?.headers?.get?.('content-length'))
     if (!Number.isFinite(contentLength) || contentLength > maxCharacters) {
@@ -1099,6 +1128,8 @@ const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onP
   let text = ''
   let truncated = false
   let bytesRead = 0
+  const originalChunks = []
+  let originalByteLength = 0
   const cancelOnAbort = () => {
     try {
       Promise.resolve(reader.cancel?.()).catch(() => {})
@@ -1114,6 +1145,15 @@ const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onP
       const { done, value } = await reader.read()
       assertWebsiteAcquisitionActive(signal)
       if (done) break
+      if (retainOriginalBytes) {
+        if (!(value instanceof Uint8Array)) throw new Error('Website response is not a byte stream.')
+        originalByteLength += value.byteLength
+        if (originalByteLength > 320000) {
+          cancelOnAbort()
+          throw new Error('Website original exceeds its supported byte limit.')
+        }
+        originalChunks.push(Buffer.from(value))
+      }
       if (maxResponseBytes !== undefined) {
         if (!(value instanceof Uint8Array)) throw new Error('Website response is not a byte stream.')
         bytesRead += value.byteLength
@@ -1134,7 +1174,7 @@ const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onP
       }
       text += decodedChunk
       onProgress?.({ responseText: text, bytesRead })
-      if (text.length >= maxCharacters) {
+      if (text.length >= maxCharacters && !retainOriginalBytes) {
         truncated = true
         await reader.cancel?.()
         break
@@ -1156,6 +1196,7 @@ const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onP
       characterLimit: maxCharacters,
       charactersRead: text.length,
       ...(maxResponseBytes !== undefined ? { bytesRead } : {}),
+      ...(retainOriginalBytes && !truncated ? { originalBytes: Buffer.concat(originalChunks) } : {}),
     }
   } catch (error) {
     if (maxResponseBytes === undefined) throw error
@@ -1384,28 +1425,28 @@ const extractDocumentSegments = (text, { documentType = '', prioritizeQuality = 
 
   const sentenceSegments = sourceText
     .split(/(?<=[.!?])\s+|[\n\r]+/)
-    .map(sanitizeFact)
-    .filter((segment) => segment.length >= 18 && segment.length <= 320)
+    .map((raw) => ({ raw: raw.trim(), display: sanitizeFact(raw) }))
+    .filter(({ display }) => display.length >= 18 && display.length <= 320)
 
   const fallbackSegments = sourceText
     .split(/\s{2,}|[;|•]+/)
-    .map(sanitizeFact)
-    .filter((segment) => segment.length >= 18 && segment.length <= 320)
+    .map((raw) => ({ raw: raw.trim(), display: sanitizeFact(raw) }))
+    .filter(({ display }) => display.length >= 18 && display.length <= 320)
 
   const segments = [...sentenceSegments, ...fallbackSegments]
   const seen = new Set()
 
   const candidates = segments
     .filter((segment) => {
-      const key = segment.toLowerCase()
+      const key = segment.display.toLowerCase()
       if (seen.has(key)) return false
       seen.add(key)
       return true
     })
     .map((segment, index) => ({
       index,
-      exactSegment: segment,
-      quality: getDocumentEvidenceSegmentQuality(segment),
+      exactSegment: segment.raw,
+      quality: getDocumentEvidenceSegmentQuality(segment.display),
     }))
     .filter((segment) => segment.quality.reviewable)
     .filter((segment) => !isPresentationText || !isWeakPresentationEvidenceSegment(segment.quality.text))
@@ -2386,6 +2427,8 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   acquiredAt,
   websiteUrl,
   recordSourceCapture = false,
+  retainOriginalBytes = false,
+  acquisitionIdentity,
   researchTransport,
   observeResearchTransport,
   signal,
@@ -2428,7 +2471,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   }
 
   let read
-  try { read = await readWebsiteResponseText(response, { signal, ...(researchTransport
+  try { read = await readWebsiteResponseText(response, { signal, retainOriginalBytes, ...(researchTransport
     ? { maxResponseBytes: researchTransport.maxResponseBytes, onProgress: observeResearchTransport } : {}) }) }
   catch (error) {
     if (!researchTransport) throw error
@@ -2449,6 +2492,9 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
     bytesRead,
   } = read
   assertWebsiteAcquisitionActive(signal)
+  if (retainOriginalBytes && (contentTruncated || !read.originalBytes?.length)) {
+    throw new Error('Original retention requires a complete nonempty website response.')
+  }
   const transportReceipt = researchTransport ? { httpStatus: response.status, transportOutcome: 'COMPLETE',
     responseText: html, responseTextHash: sourceEvidenceHash(html), bytesRead, requestedUrl: normalizedUrl, finalUrl, bodyComplete: true } : undefined
   try {
@@ -2458,7 +2504,16 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
       html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt, recordSourceCapture,
       contentTruncated, charactersRead, characterLimit,
     })
-    return { ...material, ...(transportReceipt ? { transportReceipt } : {}) }
+    if (acquisitionIdentity) {
+      for (const source of [material.source, material.sourceRegistryEntry]) {
+        source.sourceCapture = validateSourceCapture({ ...source.sourceCapture,
+          captureReceipt: { ...source.sourceCapture.captureReceipt, ...acquisitionIdentity } })
+      }
+    }
+    const result = { ...material, ...(transportReceipt ? { transportReceipt } : {}) }
+    if (retainOriginalBytes) acquiredWebsiteOriginals.set(result, { bytes: read.originalBytes,
+      materialHash: originalHash(result), binding: JSON.stringify(websiteOriginalBinding(material)) })
+    return result
   } catch (error) {
     if (!researchTransport) throw error
     throw Object.assign(new Error('Website research extraction could not produce complete evidence.'), { transportReceipt })
@@ -2466,6 +2521,19 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
 }
 
 export const acquireWebsiteDiscoveryEvidence = async (options = {}) => {
+  if (options.acquisitionIdentity !== undefined) {
+    const identity = options.acquisitionIdentity
+    const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
+    if (!identity || Object.keys(identity).some(key => !['runId', 'attemptId', 'inputIndex'].includes(key))
+      || !uuid.test(identity.runId) || !uuid.test(identity.attemptId)
+      || !Number.isSafeInteger(identity.inputIndex) || identity.inputIndex < 0 || options.recordSourceCapture !== true) {
+      throw new Error('Website acquisition identity is invalid.')
+    }
+  }
+  if (options.retainOriginalBytes !== undefined && (typeof options.retainOriginalBytes !== 'boolean'
+    || options.retainOriginalBytes && options.recordSourceCapture !== true)) {
+    throw new Error('Website original capture options are invalid.')
+  }
   const research = options.researchTransport
   if (research !== undefined && (!research || typeof research !== 'object'
     || Object.keys(research).some(key => !['maxResponseBytes', 'timeoutMs'].includes(key))
@@ -2490,12 +2558,32 @@ export const acquireWebsiteDiscoveryEvidence = async (options = {}) => {
   }
 }
 
+// A Data URL is the existing FileReader transport envelope, not original file bytes.
+const decodeRetainedDocumentBytes = documentSource => {
+  let contentBase64 = documentSource?.contentBase64
+  if (typeof contentBase64 === 'string' && contentBase64.startsWith('data:')) {
+    const envelope = /^data:([^,]*);base64,([A-Za-z0-9+/]*={0,2})$/.exec(contentBase64)
+    requireOriginal(envelope && envelope[0] === contentBase64 && Array.from(envelope[1]).every(c => c.charCodeAt(0) > 32 && c.charCodeAt(0) < 127)
+      && !envelope[1].split(';').some(value => value.toLowerCase() === 'base64'), 'INPUT_INVALID', 422)
+    contentBase64 = envelope[2]
+  }
+  return decodeOriginalInput({ kind: 'UPLOADED_FILE', contentBase64 }).bytes
+}
+
 export const ingestUploadedDocumentDiscoveryEvidence = async ({
   acquisitionProfile,
   capturedAt,
   documentSources = [],
   batchOutcomes = false,
+  retainOriginalBytes = false,
+  acquisitionIdentity,
 } = {}) => {
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
+  if (typeof retainOriginalBytes !== 'boolean' || retainOriginalBytes && (!batchOutcomes
+    || !acquisitionIdentity || Object.keys(acquisitionIdentity).sort().join() !== 'attemptId,runId'
+    || !uuid.test(acquisitionIdentity.runId) || !uuid.test(acquisitionIdentity.attemptId))
+    || !retainOriginalBytes && acquisitionIdentity !== undefined) throw new Error('Document original capture options are invalid.')
+  const originalMaterials = []
   if (batchOutcomes && (!Array.isArray(documentSources)
     || documentSources.length > DOCUMENT_ACQUISITION_LIMITS.maxDocuments)) {
     throw new Error('Document acquisition requires at most five inputs.')
@@ -2505,11 +2593,9 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     : []
 
   if (candidateDocuments.length === 0) {
-    return {
-      sources: [],
-      sourceRegistry: [],
-      evidenceObjects: [],
-    }
+    const empty = { sources: [], sourceRegistry: [], evidenceObjects: [] }
+    if (retainOriginalBytes) acquiredDocumentBatches.set(empty, { materialHash: originalHash(empty), materials: [] })
+    return empty
   }
 
   const result = {
@@ -2524,7 +2610,10 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     const mimeType = String(documentSource?.mimeType || '').trim().toLowerCase().split(';')[0]
     const assetType = normalizeDocumentAssetType(documentSource?.assetType)
     const documentType = getDocumentType({ fileName, mimeType })
-    const buffer = decodeDocumentBuffer(documentSource)
+    if (retainOriginalBytes && (!['TXT', 'DOCX', 'PDF', 'PPTX'].includes(documentType) || Object.hasOwn(documentSource, 'textContent'))) {
+      throw new Error('Original retention requires a supported exact file byte input.')
+    }
+    const buffer = retainOriginalBytes ? decodeRetainedDocumentBytes(documentSource) : decodeDocumentBuffer(documentSource)
     const reportedSizeBytes = Number(documentSource?.sizeBytes || buffer.length)
 
     if (!fileName) {
@@ -2553,7 +2642,7 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     if (batchOutcomes && !String(extraction.text || '').trim()) {
       throw new Error('Document extraction did not return readable text.')
     }
-    const recordsSourceCapture = batchOutcomes && ['TXT', 'DOCX'].includes(documentType)
+    const recordsSourceCapture = batchOutcomes && (retainOriginalBytes || ['TXT', 'DOCX'].includes(documentType))
     const segments = extractDocumentSegments(extraction.text, {
       documentType,
       prioritizeQuality: extraction.extractionMethod === 'PDF_OCR',
@@ -2573,7 +2662,8 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     const captureText = normalizeDocumentExtractionText(extraction.text)
     const sourceCapture = recordsSourceCapture ? buildSourceCapture({ sourceId,
       originalContentHash: documentHash, captureText, adapter: extraction.adapter,
-      extractionMethod: extraction.extractionMethod, capturedAt, inputIndex: index }) : undefined
+      extractionMethod: extraction.extractionMethod, capturedAt, inputIndex: index,
+      ...(retainOriginalBytes ? { runId: acquisitionIdentity.runId, attemptId: acquisitionIdentity.attemptId } : {}) }) : undefined
     const evidenceObjects = buildDocumentEvidenceObjects({
       acquisitionProfile,
       assetType,
@@ -2653,6 +2743,12 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
       ...buildAdditionalExtractionMetadata(extraction),
     }
 
+    if (retainOriginalBytes) {
+      const material = { source, sourceRegistryEntry, evidenceObjects }
+      acquiredDocumentOriginals.set(material, { bytes: Buffer.from(buffer), materialHash: originalHash(material),
+        binding: JSON.stringify(websiteOriginalBinding(material)) })
+      originalMaterials.push(material)
+    }
     result.sources.push(source)
     result.sourceRegistry.push(sourceRegistryEntry)
     result.evidenceObjects.push(...evidenceObjects)
@@ -2672,6 +2768,7 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     }
   }
 
+  if (retainOriginalBytes) acquiredDocumentBatches.set(result, { materialHash: originalHash(result), materials: originalMaterials })
   return result
 }
 
@@ -2690,10 +2787,14 @@ const buildSourceRegistryEntryFromLineage = ({
   )
   const firstEvidenceObject = sourceEvidenceObjects[0] || {}
   const postLock = projectPostLockOrigin(source, 'source')
+  const original = projectOriginalContentReference(source)
 
   return {
     sourceId,
     sourceType: inputConfig.sourceType || source.sourceType || source.type || 'DISCOVERY_NOTES',
+    ...original,
+    ...(Object.hasOwn(original, 'originalContentRef') ? { sourceRef: originalSourceLocator(source),
+      ...(source.contentHash != null ? { contentHash: source.contentHash } : {}) } : {}),
     ...projectControlledReplayProvenance(source),
     label: inputConfig.label || source.label || fieldKey || sourceId,
     status: 'AVAILABLE',
@@ -2874,7 +2975,8 @@ export const normalizeDiscoveryEvidenceObjects = ({
         ...(evidenceObject.evidenceSupport !== undefined ? { evidenceSupport: validateEvidenceSupport(
           evidenceObject.evidenceSupport, { sourceId }) } : {}),
       }
-      const normalized = preserveEvidenceDraftQualification(evidenceObject, withGraphReadyEvidenceMetadata(normalizedEvidenceObject))
+      const normalized = preserveNeutralQualification(evidenceObject,
+        preserveEvidenceDraftQualification(evidenceObject, withGraphReadyEvidenceMetadata(normalizedEvidenceObject)))
       if (Object.hasOwn(evidenceObject, 'draftQualification')) {
         const matches = Array.isArray(sourceRegistry) ? sourceRegistry.filter(row => row.sourceId === normalized.sourceId) : []
         assertEvidenceDraftQualification({ evidence: normalized, source: matches.length === 1 ? matches[0] : null })
@@ -2952,6 +3054,7 @@ export const buildDiscoverySourceRegistry = ({
     return {
       sourceId,
       sourceType: String(source?.sourceType || source?.type || 'DISCOVERY_NOTES').trim(),
+      ...projectOriginalContentReference(source),
       ...projectControlledReplayProvenance(source),
       ...postLock,
       label: String(source?.label || sourceId || '').trim(),
@@ -3583,5 +3686,6 @@ export const summarizeDiscoveryIntelligence = ({
   }),
 })
 import { preserveEvidenceDraftQualification, assertEvidenceDraftQualification } from './evidenceDraftQualification.js'
+import { preserveNeutralQualification } from './evidenceNeutralQualificationContract.js'
 import { projectControlledReplayProvenance, assertControlledReplayProvenancePairs,
   validateStoredControlledReplayProvenance } from './controlledReplayContract.js'

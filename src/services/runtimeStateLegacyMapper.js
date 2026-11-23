@@ -1,7 +1,9 @@
 import mongoose from 'mongoose'
+import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
 import { validateSourceCapture, validateEvidenceSupport } from './sourceEvidenceContract.js'
 import { assertEvidenceDraftQualification, preserveEvidenceDraftQualification } from './evidenceDraftQualification.js'
+import { preserveNeutralQualification } from './evidenceNeutralQualificationContract.js'
 
 import RuntimeEvidenceObject from '../models/RuntimeEvidenceObject.js'
 import RuntimeEvidenceSource from '../models/RuntimeEvidenceSource.js'
@@ -276,6 +278,7 @@ const mapSources = ({ manifest, common }) => {
       ...projectPostLockOrigin(value, 'source'),
       sourceRef,
       contentHash,
+      ...projectOriginalContentReference({ ...value, sourceId, sourceType, sourceRef, contentHash }, common),
       ...(hasOwn(value, 'sourceCapture') ? { sourceCapture: validateSourceCapture(value.sourceCapture,
         { sourceId, contentHash }) } : {}),
       ...(processingReceipt !== undefined ? { processingReceipt: structuredClone(processingReceipt) } : {}),
@@ -394,7 +397,7 @@ const mapEvidence = ({ manifest, common, sourceIds, sources }) => {
       if (recorded === null) inputFailure('Evidence decision metadata is invalid.')
       row[field] = recorded
     }
-    const qualified = preserveEvidenceDraftQualification(value, row)
+    const qualified = preserveNeutralQualification(value, preserveEvidenceDraftQualification(value, row))
     assertControlledReplayProvenancePairs({ sources: [sources.get(sourceId)], evidenceObjects: [qualified], native: common })
     assertEvidenceDraftQualification({ evidence: qualified, source: sources.get(sourceId) })
     validateDto(RuntimeEvidenceObject, qualified, 'evidence')

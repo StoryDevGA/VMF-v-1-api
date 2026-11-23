@@ -93,6 +93,8 @@ export const AUDIT_ACTIONS = Object.freeze({
   RUNTIME_REVISION_CREATED: 'RUNTIME_REVISION_CREATED',
   RUNTIME_ACTION_EXECUTED: 'RUNTIME_ACTION_EXECUTED',
   RUNTIME_ACQUISITION_RECORDED: 'RUNTIME_ACQUISITION_RECORDED',
+  EVIDENCE_ORIGINAL_CAPTURED: 'EVIDENCE_ORIGINAL_CAPTURED',
+  EVIDENCE_ORIGINAL_READ: 'EVIDENCE_ORIGINAL_READ',
   RUNTIME_RESEARCH_CONFIGURATION_SAVED: 'RUNTIME_RESEARCH_CONFIGURATION_SAVED',
   POST_LOCK_EVIDENCE_SUBMITTED: 'POST_LOCK_EVIDENCE_SUBMITTED',
   POST_LOCK_IMPACT_DECISION_RECORDED: 'POST_LOCK_IMPACT_DECISION_RECORDED',
@@ -551,6 +553,10 @@ const buildAuditSummary = ({ action, resourceType, resourceId, diff, display }) 
       return clampSummary(`${actorLabel} executed runtime action for ${targetLabel}`)
     case AUDIT_ACTIONS.RUNTIME_ACQUISITION_RECORDED:
       return clampSummary(`${actorLabel} recorded acquisition execution for ${targetLabel}`)
+    case AUDIT_ACTIONS.EVIDENCE_ORIGINAL_CAPTURED:
+      return clampSummary(`${actorLabel} recorded a synthetic evidence original for ${targetLabel}`)
+    case AUDIT_ACTIONS.EVIDENCE_ORIGINAL_READ:
+      return clampSummary(`${actorLabel} accessed a synthetic evidence original for ${targetLabel}`)
     case AUDIT_ACTIONS.POST_LOCK_EVIDENCE_SUBMITTED:
       return clampSummary(`${actorLabel} submitted pending post-lock evidence for ${targetLabel}`)
     case AUDIT_ACTIONS.POST_LOCK_IMPACT_DECISION_RECORDED:

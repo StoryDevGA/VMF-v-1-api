@@ -20,9 +20,20 @@ import { validateOutcomeSuccessorQuery, validateOutcomeSuccessorPreflightQuery, 
   validateOutcomeSuccessorVersionParams } from '../validators/runtimeInstance.validator.js'
 import { recordRuntimeSourceVerification } from '../controllers/runtimeInstance.controller.js'
 import { recordRuntimeEvidenceDraftQualification } from '../controllers/runtimeInstance.controller.js'
+import { inspectEvidenceNeutralQualification, recordEvidenceNeutralQualification,
+  inspectEvidenceNeutralQualificationReceipt, inspectEvidenceNeutralQualificationHistory } from '../controllers/evidenceNeutralQualification.controller.js'
+import { validateNeutralParams, validateNeutralReceiptParams, validateNeutralRequestParams, validateNeutralScope,
+  validateNeutralHistoryScope, validateNeutralSave } from '../validators/evidenceNeutralQualification.validator.js'
 import { validateEvidenceDraftQualification } from '../validators/runtimeInstance.validator.js'
 import { validateRecordSourceVerification, validateSourceVerificationParams } from '../validators/runtimeInstance.validator.js'
 import authJwt from '../middleware/authJwt.js'
+import { recordEvidenceOriginal, readEvidenceOriginal, readEvidenceOriginalBytes, readEvidenceOriginalCommand } from '../controllers/evidenceOriginalContent.controller.js'
+import { validateOriginalSourceParams, validateOriginalReadParams, validateOriginalRequestParams,
+  validateOriginalCaptureScope, validateOriginalReadScope, validateOriginalCapture } from '../validators/evidenceOriginalContent.validator.js'
+import { readEvidencePackage, recordBatchEvidenceReview, recordEvidencePackageFreeze, recordEvidencePackage,
+  readEvidencePackageReceipt, readEvidencePackageHandoff } from '../controllers/evidencePackage.controller.js'
+import { validateBatchEvidenceReview, validateFreezeEvidencePackage, validateSaveEvidencePackage,
+  validateEvidencePackageReceiptParams } from '../validators/evidencePackage.validator.js'
 import loadScopes from '../middleware/loadScopes.js'
 import { createPrivateDocxCandidateEndpoint, readPrivateDocxCandidateEndpoint, readPrivateDocxCandidateFileEndpoint, listCurrentPrivateDocxCandidatesEndpoint } from '../controllers/outcomeDocxCandidate.controller.js'
 import { validatePrivateDocxCandidateCreate, validatePrivateDocxCandidateParams } from '../validators/outcomeDocxCandidate.validator.js'
@@ -186,6 +197,7 @@ const isDocumentIngestionMutation = (req) => {
   if (!['POST', 'PATCH', 'PUT'].includes(req.method)) return false
   const routePath = String(req.path || '')
   return /^\/[^/]+\/section-evidence\/?$/.test(routePath)
+    || /^\/[^/]+\/discovery-sources\/[^/]+\/originals\/?$/.test(routePath)
     || /^\/[^/]+\/discovery-inputs\/?$/.test(routePath)
     || /^\/[^/]+\/actions\/[^/]+\/?$/.test(routePath)
 }
@@ -256,6 +268,16 @@ router.put('/:runtimeInstanceId/research-configuration', validateRuntimeInstance
 router.post('/:runtimeInstanceId/acquisition-runs/:runId/cancel', validateAcquisitionRunParams, validateResearchConfigurationScope, validateAcquisitionCancellation, cancelRecordedAcquisitionRun)
 router.get('/:runtimeInstanceId/acquisition-runs/:runId', validateAcquisitionRunParams, validateAcquisitionRunScope, readAcquisitionRun)
 router.post('/:runtimeInstanceId/review-completion', validateRuntimeInstanceId, validateReviewCompletionScope, validateReviewCompletionBody, recordReviewCompletion)
+router.get('/:runtimeInstanceId/evidence-package', validateRuntimeInstanceId, validateReviewCompletionScope, readEvidencePackage)
+router.post('/:runtimeInstanceId/discovery-sources/:sourceId/originals', validateOriginalSourceParams, validateOriginalCaptureScope, validateOriginalCapture, recordEvidenceOriginal)
+router.get('/:runtimeInstanceId/discovery-sources/:sourceId/originals/requests/:requestKey', validateOriginalRequestParams, validateOriginalReadScope, readEvidenceOriginalCommand)
+router.get('/:runtimeInstanceId/discovery-sources/:sourceId/originals/:originalId/content', validateOriginalReadParams, validateOriginalReadScope, readEvidenceOriginalBytes)
+router.get('/:runtimeInstanceId/discovery-sources/:sourceId/originals/:originalId', validateOriginalReadParams, validateOriginalReadScope, readEvidenceOriginal)
+router.post('/:runtimeInstanceId/discovery-evidence/batch-review', validateRuntimeInstanceId, validateReviewCompletionScope, validateBatchEvidenceReview, recordBatchEvidenceReview)
+router.post('/:runtimeInstanceId/evidence-package/freeze', validateRuntimeInstanceId, validateReviewCompletionScope, validateFreezeEvidencePackage, recordEvidencePackageFreeze)
+router.post('/:runtimeInstanceId/evidence-package', validateRuntimeInstanceId, validateReviewCompletionScope, validateSaveEvidencePackage, recordEvidencePackage)
+router.get('/:runtimeInstanceId/evidence-package/:receiptId', validateEvidencePackageReceiptParams, validateReviewCompletionScope, readEvidencePackageReceipt)
+router.get('/:runtimeInstanceId/evidence-package/:receiptId/handoff', validateEvidencePackageReceiptParams, validateReviewCompletionScope, readEvidencePackageHandoff)
 router.get('/:runtimeInstanceId/published-disposition-recovery', validateRuntimeInstanceId, validateReviewCompletionScope, readPublishedDispositionRecovery)
 router.post('/:runtimeInstanceId/published-disposition-recovery', validateRuntimeInstanceId, validateReviewCompletionScope, validatePublishedDispositionBody, recordSupplementalPublishedDisposition)
 router.get('/:runtimeInstanceId/supplemental-finding-review', validateRuntimeInstanceId, validateReviewCompletionScope, readSupplementalFindingReview)
@@ -287,6 +309,16 @@ router.patch(
   reviewRuntimeDiscoveryEvidence,
 )
 router.patch('/:runtimeInstanceId/discovery-reset', validateRuntimeInstanceId, validateResetRuntimeDiscovery, resetRuntimeDiscovery)
+router.get('/:runtimeInstanceId/discovery-evidence/:evidenceObjectId/neutral-qualification',
+  validateNeutralParams, validateNeutralScope, inspectEvidenceNeutralQualification)
+router.patch('/:runtimeInstanceId/discovery-evidence/:evidenceObjectId/neutral-qualification',
+  validateNeutralParams, validateNeutralScope, validateNeutralSave, recordEvidenceNeutralQualification)
+router.get('/:runtimeInstanceId/discovery-evidence/:evidenceObjectId/neutral-qualification/history',
+  validateNeutralParams, validateNeutralHistoryScope, inspectEvidenceNeutralQualificationHistory)
+router.get('/:runtimeInstanceId/discovery-evidence/:evidenceObjectId/neutral-qualification/receipts/:receiptId',
+  validateNeutralReceiptParams, validateNeutralScope, inspectEvidenceNeutralQualificationReceipt)
+router.get('/:runtimeInstanceId/discovery-evidence/:evidenceObjectId/neutral-qualification/requests/:requestKey',
+  validateNeutralRequestParams, validateNeutralScope, inspectEvidenceNeutralQualificationReceipt)
 router.patch('/:runtimeInstanceId/discovery-evidence/:evidenceObjectId/draft-qualification',
   validateRuntimeDiscoveryEvidenceParams, validateEvidenceDraftQualification, recordRuntimeEvidenceDraftQualification)
 router.patch('/:runtimeInstanceId/discovery-sources/:sourceId/verification',

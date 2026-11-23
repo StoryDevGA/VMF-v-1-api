@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { readContradictionReviewBasis, reconcileContradictionReviewBasis } from './contradictionReviewBasis.js'
 import mongoose from 'mongoose'
 import RuntimeInstance from '../models/RuntimeInstance.js'
@@ -14,6 +15,7 @@ import { getDiscoveryContradictionReview, isBoundedContradictionReviewHistory } 
 import auditService from './auditService.js'
 import { assembleOutcomeEvidenceInventory, snapshotHash } from '../utils/outcomeEvidenceSnapshot.js'
 import { validateEvidenceSupport, validateSourceCapture } from './sourceEvidenceContract.js'
+import { projectNeutralQualification } from './evidenceNeutralQualificationContract.js'
 
 const MAX_BYTES = 512 * 1024
 const fail = (code, message, status = 409) => { throw Object.assign(new Error(message), { code, status }) }
@@ -41,12 +43,12 @@ const load = async (args, session, deadline, readBudget) => {
 const currentFilter = (scope) => ({ ...scope, $or: [
   { current: true }, { isCurrent: true }, { stateStatus: 'CURRENT' }, { status: 'CURRENT' },
 ] })
-const semanticEvidence = (row) => Object.fromEntries(['evidenceObjectId', 'sourceId', 'sourceType', 'lineageRef',
+const semanticEvidence = (row) => ({ ...Object.fromEntries(['evidenceObjectId', 'sourceId', 'sourceType', 'lineageRef',
   'extractedFact', 'reviewStatus', 'acceptanceState', 'validationStatus', 'contentHash', 'truthHash', 'lineageHash',
   'evidenceSupport', 'reviewRationale']
-  .map((field) => [field, row[field] ?? null]))
-const semanticSource = (row) => Object.fromEntries(['sourceId', 'sourceType', 'sourceRef', 'lineageRef', 'contentHash', 'sourceCapture']
-  .map((field) => [field, row[field] ?? null]))
+  .map((field) => [field, row[field] ?? null])), ...projectNeutralQualification(row) })
+const semanticSource = (row) => ({ ...Object.fromEntries(['sourceId', 'sourceType', 'sourceRef', 'lineageRef', 'contentHash', 'sourceCapture']
+  .map((field) => [field, row[field] ?? null])), ...projectOriginalContentReference(row) })
 
 // Server-only minimal projections reuse the complete SS-040 inventory scan. UI filters never enter this read.
 const compile = async (runtime, session, deadline, readBudget) => {
@@ -113,8 +115,8 @@ const compile = async (runtime, session, deadline, readBudget) => {
     },
     readPage: async (kind, after, limit) => {
       const rows = await models[kind].find({ ...filter, ...(after ? { _id: { $gt: after } } : {}) })
-        .select(kind === 'evidence' ? 'customerId tenantId runtimeInstanceId runtimeInstanceKey stateVersion sourceStateVersion sourceHash migrationReceiptId current isCurrent status stateStatus evidenceObjectId sourceId sourceType lineageRef extractedFact reviewStatus acceptanceState validationStatus contentHash truthHash lineageHash evidenceSupport reviewRationale acceptedBy acceptanceTimestamp rejectedBy rejectionTimestamp'
-          : 'customerId tenantId runtimeInstanceId runtimeInstanceKey stateVersion sourceStateVersion sourceHash migrationReceiptId current isCurrent status stateStatus sourceId sourceType sourceRef lineageRef contentHash sourceCapture')
+        .select(kind === 'evidence' ? 'customerId tenantId runtimeInstanceId runtimeInstanceKey stateVersion sourceStateVersion sourceHash migrationReceiptId current isCurrent status stateStatus evidenceObjectId sourceId sourceType lineageRef extractedFact reviewStatus acceptanceState validationStatus contentHash truthHash lineageHash evidenceSupport reviewRationale acceptedBy acceptanceTimestamp rejectedBy rejectionTimestamp neutralQualification'
+          : 'customerId tenantId runtimeInstanceId runtimeInstanceKey stateVersion sourceStateVersion sourceHash migrationReceiptId current isCurrent status stateStatus sourceId sourceType sourceRef lineageRef contentHash sourceCapture originalContentRef')
         .sort({ _id: 1 }).limit(limit).batchSize(limit).session(session).setOptions(readOptions(deadline, readBudget)).lean()
       bound(rows)
       return rows.map((row) => {
@@ -150,7 +152,9 @@ const compile = async (runtime, session, deadline, readBudget) => {
               reviewerId: row.reviewStatus === 'ACCEPTED' ? decision.acceptedBy ?? null : decision.rejectedBy ?? null,
               reviewedAt: row.reviewStatus === 'ACCEPTED' ? decision.acceptanceTimestamp ?? null : decision.rejectionTimestamp ?? null,
               rationale: decision.reviewRationale ?? null }, ...(support ? { support } : {}) }
-            : { sourceRef: row.sourceRef ?? null, contentHash: row.contentHash ?? null, ...(capture ? { capture } : {}) }) })
+            : { sourceRef: row.sourceRef ?? null, contentHash: row.contentHash ?? null, ...(capture ? { capture } : {}),
+              ...projectOriginalContentReference(row, { ...scope, runtimeInstanceKey: runtime.runtimeInstanceKey,
+                revisionNumber: runtime.revision?.revisionNumber }) }) })
         if (kind === 'evidence' && candidateIds.has(id)) facts.set(id, row)
         const { extractedFact, ...compact } = row
         return { ...compact, semanticHash }

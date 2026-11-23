@@ -778,6 +778,21 @@ export const bindAcquisitionSourceProcessing = (context, pack) => {
         runId: context.runId, attemptId: context.executionAttemptId, inputIndex: item.inputIndex } })
       contentHash = capture.originalContentHash
     }
+    if (item.kind === 'DOCUMENT' && matches[0].sourceCapture !== undefined) {
+      const capture = validateSourceCapture(matches[0].sourceCapture, { sourceId: item.sourceId,
+        contentHash: outcomeContentHash })
+      const receipt = capture.captureReceipt
+      if (receipt.runId !== null) {
+        const lineages = pack.lineage?.sources?.filter(source => source.sourceId === item.sourceId)
+        if (lineages?.length !== 1 || receipt.operation !== 'DOCUMENT_TEXT_CAPTURE'
+          || receipt.runId !== context.runId || receipt.attemptId !== context.executionAttemptId
+          || receipt.inputIndex !== item.inputIndex || snapshotHash(lineages[0].sourceCapture) !== snapshotHash(capture))
+          fail('ACQUISITION_OUTCOME_INVALID', 'Document capture does not match its acquisition owner.', 409, context.runId)
+        assertSourceEvidenceMetadataPairs({ sources: [matches[0]],
+          evidenceObjects: pack.evidenceObjects.filter(row => row.sourceId === item.sourceId) })
+        acquiredSource = lineages[0]; sourceCapture = capture
+      }
+    }
     return { source: matches[0], item, contentHash, sourceCapture, acquiredSource }
   })
   for (const { source, item, contentHash, sourceCapture, acquiredSource } of updates) {
