@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { isAbsolute, resolve, relative, sep } from 'node:path'
 import mongoose from 'mongoose'
+import capabilityMatrix from '../runtime-contracts/public-research-capability-matrix.v1.json' with { type: 'json' }
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import express from 'express'
 import request from 'supertest'
@@ -237,6 +238,33 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     return { record, payload: { ...body(), researchConfiguration: { configurationVersion: record.configurationVersion,
       configurationHash: record.configurationHash, basisStateVersion: record.basisStateVersion } } }
   }
+  test('category capability metadata reads preserve native state and fail closed on an unverified configuration audit', async () => {
+    const snapshot = async () => ({ material: await snapshotMaterial(),
+      receipts: Object.fromEntries(await Promise.all([Run, AuditLog].map(async model => [model.collection.name,
+        (await model.collection.find({}).sort({ _id: 1 }).toArray()).map(row => [String(row._id), digest(row)])]))) })
+    const emptyBefore = await snapshot(), empty = await readConfiguration()
+    expect(empty.status).toBe(200)
+    expect(empty.body.data.availability.capabilityMatrix).toEqual(capabilityMatrix)
+    expect(await snapshot()).toEqual(emptyBefore)
+    const { record } = await prepareResearchDispatch()
+    const before = await snapshot(), current = await readConfiguration()
+    expect(current.status).toBe(200)
+    expect(current.body.data.availability.capabilityMatrix).toEqual(capabilityMatrix)
+    expect(await snapshot()).toEqual(before)
+    assertOwned()
+    await AuditLog.collection.updateOne({ _id: new mongoose.Types.ObjectId(record.saveAuditId) },
+      { $set: { 'diff.configurationHash': `sha256:${'f'.repeat(64)}` } })
+    const tampered = await snapshot(), held = await readConfiguration()
+    expect(held.status).toBe(503)
+    expect(held.body.error.details.reason).toBe('RESEARCH_CONFIGURATION_AUDIT_UNVERIFIED')
+    expect(held.body.data).toBeUndefined()
+    expect(await snapshot()).toEqual(tampered)
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
+    console.info(JSON.stringify({ proof: 'CATEGORY_CAPABILITY_METADATA_READ', categories: capabilityMatrix.categories.length,
+      statuses: [empty.status, current.status, held.status], readsMutatedDatabase: false, providerRequests: 0,
+      actor: 'INJECTED_ISOLATED_TEST_ACTOR_NOT_JWT_PROOF' }))
+  })
   const prepareNativeLocalRegistration = async () => {
     const entry = shippedCatalogue.CONTROLLED_REPLAY_BINDINGS[0], local = entry.local
     catalogue.splice(0, catalogue.length, entry)

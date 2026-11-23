@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import { generateChecksum } from './governanceAudit/checksumService.js'
 import { PUBLIC_RESEARCH_RUN_VERSION, publicResearchSelectorSchema } from './publicResearchContract.js'
+import capabilityMatrix from '../runtime-contracts/public-research-capability-matrix.v1.json' with { type: 'json' }
 
 const text = limit => z.string().trim().max(limit)
 const id = z.string().regex(/^[a-f0-9]{24}$/)
@@ -90,6 +91,7 @@ export const researchAvailability = ({ configuration, basis, editable, currency 
     acquisitionProfile: configuration.coverage, settings: configuration.settings,
   } : null
   return { contractVersion: 'public-research-availability.v1', canStart: false, executionEnabled: false, reason,
+    capabilityMatrix: structuredClone(capabilityMatrix),
     configurationVersion: configuration?.configurationVersion || null, configurationHash: configuration?.configurationHash || null,
     categories, requestMapping }
 }

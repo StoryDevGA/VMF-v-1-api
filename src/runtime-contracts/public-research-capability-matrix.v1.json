@@ -1,0 +1,59 @@
+{
+  "contractVersion": "public-research-capability-matrix.v1",
+  "categories": [
+    {
+      "key": "WEBSITE",
+      "implementation": "NATIVE_GATED",
+      "method": "Approved website URLs",
+      "limitation": "Captures permitted pages from an approved URL list. Linked-page collection is still internal. A current operating release is required."
+    },
+    {
+      "key": "SEARCH",
+      "implementation": "NATIVE_GATED",
+      "method": "Public web search discovery",
+      "limitation": "Search results identify possible sources. Snippets, summaries and identity matches are not captured originals. A current operating release is required."
+    },
+    {
+      "key": "REGISTRY",
+      "implementation": "SEPARATE_SPRINT",
+      "method": "Registry identity and filings",
+      "limitation": "Companies House and other registry lookups are separate from broader public-source research. A dedicated operating release is required."
+    },
+    {
+      "key": "GITHUB",
+      "implementation": "INTERNAL_FIXTURE_ONLY",
+      "method": "Public repository originals",
+      "limitation": "Original capture has been tested with synthetic material. GitHub retrieval cannot yet run from Configure and Start."
+    },
+    {
+      "key": "LINKEDIN",
+      "implementation": "UNAVAILABLE",
+      "method": "Public professional profiles",
+      "limitation": "No permitted public-profile retrieval method is connected. Private or authenticated profiles stay blocked."
+    },
+    {
+      "key": "SOCIAL",
+      "implementation": "UNAVAILABLE",
+      "method": "Public X and Instagram posts",
+      "limitation": "No permitted public-post retrieval method is connected. Private, authenticated or prohibited access stays blocked."
+    },
+    {
+      "key": "NEWS",
+      "implementation": "INTERNAL_FIXTURE_ONLY",
+      "method": "News originals",
+      "limitation": "Original capture has been tested with synthetic material. News retrieval cannot yet run from Configure and Start."
+    },
+    {
+      "key": "REVIEWS",
+      "implementation": "UNAVAILABLE",
+      "method": "Attributed public reviews",
+      "limitation": "Review capture is not connected. Reviewer statements are attributed claims, not independently verified customer outcomes."
+    },
+    {
+      "key": "INDUSTRY",
+      "implementation": "UNAVAILABLE",
+      "method": "Public industry sources",
+      "limitation": "Industry-source capture is not connected. Market context cannot establish company facts on its own."
+    }
+  ]
+}
