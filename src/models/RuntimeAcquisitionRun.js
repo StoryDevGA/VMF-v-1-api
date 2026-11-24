@@ -1,7 +1,8 @@
 import { validateResearchRunConfiguration, validateProviderFreeSearchRun,
   PROVIDER_FREE_SEARCH_RUN_VERSION, PROVIDER_FREE_SEARCH_PLANNER_VERSION } from '../services/researchConfigurationContract.js'
 import mongoose from 'mongoose'
-import { PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_RUN_V2, PUBLIC_RESEARCH_PLANNER_V2, isPublicResearchRunVersion, validatePublicResearchRun } from '../services/publicResearchContract.js'
+import { PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_RUN_V2, PUBLIC_RESEARCH_PLANNER_V2,
+  PUBLIC_RESEARCH_RUN_V3, PUBLIC_RESEARCH_PLANNER_V3, isPublicResearchRunVersion, validatePublicResearchRun } from '../services/publicResearchContract.js'
 import { createControlledReplayProvenanceSchema, validateStoredControlledReplayProvenance } from '../services/controlledReplayContract.js'
 
 export const ACQUISITION_RUN_VERSION = 'acquisition-run.v1'
@@ -37,8 +38,8 @@ const schema = new mongoose.Schema({
   providerFreeSearch: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true, select: false },
   publicResearch: { type: mongoose.Schema.Types.Mixed, default: undefined, select: false },
   receiptRecorded: { type: Boolean, default: undefined },
-  contractVersion: { ...text(80), enum: [ACQUISITION_RUN_VERSION, CONTROLLED_ACQUISITION_RUN_VERSION, PROVIDER_FREE_SEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_V2] },
-  plannerVersion: { ...text(80), enum: [ACQUISITION_PLANNER_VERSION, CONTROLLED_ACQUISITION_PLANNER_VERSION, PROVIDER_FREE_SEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_PLANNER_V2] },
+  contractVersion: { ...text(80), enum: [ACQUISITION_RUN_VERSION, CONTROLLED_ACQUISITION_RUN_VERSION, PROVIDER_FREE_SEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_VERSION, PUBLIC_RESEARCH_RUN_V2, PUBLIC_RESEARCH_RUN_V3] },
+  plannerVersion: { ...text(80), enum: [ACQUISITION_PLANNER_VERSION, CONTROLLED_ACQUISITION_PLANNER_VERSION, PROVIDER_FREE_SEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_PLANNER_VERSION, PUBLIC_RESEARCH_PLANNER_V2, PUBLIC_RESEARCH_PLANNER_V3] },
   controlledReplayProvenance: { type: createControlledReplayProvenanceSchema(mongoose), default: undefined, immutable: true,
     set: value => value === undefined ? undefined : validateStoredControlledReplayProvenance(value) },
   actorUserId: id('User'), authority: { ...text(80), enum: ['VMF_UPDATE'] },

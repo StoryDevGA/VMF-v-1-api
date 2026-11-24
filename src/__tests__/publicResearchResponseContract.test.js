@@ -64,9 +64,10 @@ test.each(['workflow', 'monitoring workflow', 'Workflow monitoring', 'workflow  
 
 test('native Tavily with no approved terms remains exact-query-only', () => {
   const request = { ...nativeTavilyRequest(), approvedTerms: [] }
-  const exact = nativeTavilyTransport(body => { body.query = 'site:controlled-capture.example' })
+  expect(prepareTavilySearchRequest(request).body.query).toBe('controlled-capture.example')
+  const exact = nativeTavilyTransport(body => { body.query = 'controlled-capture.example' })
   expect(adaptTavilySearchTransportResponse({ request, transport: exact }).queryBinding.normalization).toBe('EXACT')
-  for (const query of ['', 'controlled-capture.example', 'site:controlled-capture.example ']) {
+  for (const query of ['', 'site:controlled-capture.example', ' controlled-capture.example', 'controlled-capture.example ']) {
     expect(() => adaptTavilySearchTransportResponse({ request,
       transport: nativeTavilyTransport(body => { body.query = query }) })).toThrow()
   }

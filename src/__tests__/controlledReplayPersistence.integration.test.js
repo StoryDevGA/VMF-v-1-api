@@ -10,15 +10,21 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server'
 import express from 'express'
 import request from 'supertest'
 const coverageRegistration = await import('../constants/publicResearchFixtureBindings.js')
-const coverageBindings = []
+const coverageBindings = [], categoryBindings = []
 jest.unstable_mockModule('../constants/publicResearchFixtureBindings.js', () => ({ ...coverageRegistration,
-  PUBLIC_RESEARCH_COVERAGE_BINDINGS: coverageBindings }))
+  PUBLIC_RESEARCH_COVERAGE_BINDINGS: coverageBindings, PUBLIC_RESEARCH_CATEGORY_BINDINGS: categoryBindings }))
 const realDiscovery = await import('../services/discoveryIntelligenceService.js')
-const coverageCaptureObserver = jest.fn(), coverageMaterials = []
+const coverageCaptureObserver = jest.fn(), coverageMaterialObserver = jest.fn(), coverageMaterials = [], accessMaterials = []
 jest.unstable_mockModule('../services/discoveryIntelligenceService.js', () => ({ ...realDiscovery,
+  acquireWebsiteDiscoveryEvidence: async options => {
+    const material = await realDiscovery.acquireWebsiteDiscoveryEvidence(options)
+    accessMaterials.push(material)
+    return material
+  },
   acquireWebsiteFixtureEvidence: async options => {
     await coverageCaptureObserver(options)
     const material = await realDiscovery.acquireWebsiteFixtureEvidence(options)
+    await coverageMaterialObserver(material, options)
     coverageMaterials.push(material)
     return material
   } }))
@@ -205,7 +211,8 @@ isolated('provider-free acquisition through real persistence and ordinary reader
   })
   beforeEach(async () => {
     coverageBindings.splice(0)
-    coverageCaptureObserver.mockReset(); coverageMaterials.splice(0)
+    categoryBindings.splice(0)
+    coverageCaptureObserver.mockReset(); coverageMaterialObserver.mockReset(); coverageMaterials.splice(0); accessMaterials.splice(0)
     assertOwned(); jest.restoreAllMocks()
     expectedFixtureFetchCalls = 0; expectedFixtureDnsCalls = 0
     const actual = (await mongoose.connection.db.listCollections().toArray()).map(row => row.name).sort()
@@ -262,7 +269,7 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     return { record, payload: { ...body(), researchConfiguration: { configurationVersion: record.configurationVersion,
       configurationHash: record.configurationHash, basisStateVersion: record.basisStateVersion } } }
   }
-  const prepareCoverageDispatch = async () => {
+  const prepareCoverageDispatch = async (fixtureIdentity = coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE) => {
     assertOwned()
     await User.create({ _id: ids.actor, name: 'Synthetic coverage operator', email: 'coverage@fixture.invalid', isActive: true,
       memberships: [], vmfGrants: [], tenantMemberships: [{ customerId: ids.customer, tenantId: ids.tenant, roles: ['COVERAGE_FIXTURE_OPERATOR'] }] })
@@ -276,19 +283,23 @@ isolated('provider-free acquisition through real persistence and ordinary reader
         'framework_state.intelligence_graph': initial.intelligence_graph } })
     expect(initialized.matchedCount).toBe(1)
     const settings = configurationBody()
-    settings.settings.sources = ['WEBSITE']; settings.settings.startingUrls = ['https://coverage.example/']
+    settings.settings.sources = fixtureIdentity.fixtureVersion === 3 ? ['WEBSITE', 'GITHUB', 'NEWS'] : ['WEBSITE']
+    settings.settings.startingUrls = ['https://coverage.example/']
     const saved = await putConfiguration(settings)
     expect(saved.status).toBe(200)
     const record = saved.body.data.configuration
-    coverageBindings.push({ scope: { customerId: String(ids.customer), tenantId: String(ids.tenant), runtimeInstanceId: String(ids.runtime) },
-      revisionId: runtimeKey, actorUserId: String(ids.actor), manifestHash: coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureFileSha256 })
+    const registrations = fixtureIdentity.fixtureVersion === 3 ? categoryBindings : coverageBindings
+    registrations.push({ scope: { customerId: String(ids.customer), tenantId: String(ids.tenant), runtimeInstanceId: String(ids.runtime) },
+      revisionId: runtimeKey, actorUserId: String(ids.actor), manifestHash: fixtureIdentity.fixtureFileSha256 })
     return { expectedUpdatedAt: at, requestKey: randomUUID(), acquisitionProfile: 'STANDARD',
-      publicResearch: { mode: 'OFFLINE', fixture: coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE },
+      publicResearch: { mode: 'OFFLINE', fixture: fixtureIdentity },
       researchConfiguration: { configurationVersion: record.configurationVersion, configurationHash: record.configurationHash,
         basisStateVersion: record.basisStateVersion } }
   }
-  test('two-page native fixture commits distinct operation receipts before capture and replays without dispatch', async () => {
-    const payload = await prepareCoverageDispatch(), originalLog = auditService.log.bind(auditService), events = []
+  const verifyNativeFixture = async fixtureIdentity => {
+    const expectedCategories = fixtureIdentity.fixtureVersion === 3 ? ['WEBSITE', 'WEBSITE', 'GITHUB', 'NEWS'] : ['WEBSITE', 'WEBSITE']
+    const expectedCount = expectedCategories.length, expectedSpans = expectedCount === 4 ? 7 : 3
+    const payload = await prepareCoverageDispatch(fixtureIdentity), originalLog = auditService.log.bind(auditService), events = []
     coverageMaterials.splice(0)
     coverageCaptureObserver.mockImplementation(async options => {
       const { runId, inputIndex } = options.acquisitionIdentity
@@ -306,22 +317,23 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     const response = await acquire(appFor(), payload)
     expect([response.status, response.body.error]).toEqual([200, undefined])
     const dto = response.body.data.acquisitionRun, row = await Run.collection.findOne({ runId: dto.runId })
-    expect(dto).toMatchObject({ contractVersion: 'public-research-run.v2', plannerVersion: 'public-research-planner.v2',
-      status: 'SUCCEEDED', canonicalSaved: true, publicResearch: { operationCount: 2, completedOperationCount: 2, liveExecutionEnabled: false } })
+    expect(dto).toMatchObject({ contractVersion: `public-research-run.v${fixtureIdentity.fixtureVersion}`, plannerVersion: `public-research-planner.v${fixtureIdentity.fixtureVersion}`,
+      status: 'SUCCEEDED', canonicalSaved: true, publicResearch: { operationCount: expectedCount, completedOperationCount: expectedCount, liveExecutionEnabled: false } })
     expect(row.controlledReplayProvenance).toBeUndefined()
-    expect(row.inputs.map(input => [input.kind, input.inputIndex])).toEqual([['WEBSITE', 0], ['WEBSITE', 1]])
+    expect(row.inputs.map(input => [input.kind, input.inputIndex])).toEqual(expectedCategories.map((_key, index) => ['WEBSITE', index]))
     expect(row.publicResearch.operations.map(operation => [operation.ordinal, operation.category, operation.phase, operation.outcome]))
-      .toEqual([[0, 'WEBSITE', 'RECORDED', 'SUCCEEDED'], [1, 'WEBSITE', 'RECORDED', 'SUCCEEDED']])
-    expect(events).toEqual([1, 2, 3, 4]); log.mockRestore()
+      .toEqual(expectedCategories.map((category, index) => [index, category, 'RECORDED', 'SUCCEEDED']))
+    expect(events).toEqual(Array.from({ length: expectedCount * 2 }, (_, index) => index + 1)); log.mockRestore()
     const sources = await request(appFor()).get(`/${runtimeKey}/state/sources`)
     const evidence = await request(appFor()).get(`/${runtimeKey}/state/evidence`).query({ reviewStatus: 'PENDING', pageSize: 50 })
     expect(sources.status).toBe(200); expect(evidence.status).toBe(200)
-    expect(sources.body.data.sourceRegistry).toHaveLength(2)
-    expect(new Set(sources.body.data.sourceRegistry.map(source => source.sourceId)).size).toBe(2)
+    expect(sources.body.data.sourceRegistry).toHaveLength(expectedCount)
+    expect(new Set(sources.body.data.sourceRegistry.map(source => source.sourceId)).size).toBe(expectedCount)
+    expect(evidence.body.data.evidenceObjects).toHaveLength(expectedSpans)
     expect(evidence.body.data.evidenceObjects.every(object => object.reviewStatus === 'PENDING')).toBe(true)
     for (const [index, operation] of row.publicResearch.operations.entries()) {
       const source = sources.body.data.sourceRegistry.find(source => source.sourceId === operation.capture.sourceId)
-      expect(source.publicResearchProvenance).toMatchObject({ category: 'WEBSITE', publishedAt: null, currentness: 'SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS' })
+      expect(source.publicResearchProvenance).toMatchObject({ category: expectedCategories[index], publishedAt: null, currentness: 'SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS' })
       expect(source.sourceCapture.captureReceipt).toMatchObject({ runId: row.runId, attemptId: row.executionAttemptId, inputIndex: index })
       expect(operation.receipt.responseTextHash).toBe(source.sourceCapture.originalContentHash)
       expect(operation.receipt.bodyComplete).toBe(true)
@@ -334,7 +346,7 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     expect(digest(await Run.collection.findOne({ runId: row.runId }))).toBe(digestBefore)
     expect(await snapshotMaterial()).toEqual(before); expect(await AuditLog.countDocuments()).toBe(auditCount)
     expect(globalThis.fetch).not.toHaveBeenCalled(); expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
-    expect(coverageMaterials).toHaveLength(2)
+    expect(coverageMaterials).toHaveLength(expectedCount)
     const fixturePolicy = JSON.parse(readFileSync(new URL('./fixtures/evidenceOriginalContentFixture.json', import.meta.url))).policy
     const policy = { ...fixturePolicy, profiles: coverageMaterials.map(material => ({ actorUserId: String(ids.actor),
       binding: { ...configQuery, runtimeInstanceId: String(ids.runtime), runtimeInstanceKey: runtimeKey, revisionNumber: 1,
@@ -368,16 +380,18 @@ isolated('provider-free acquisition through real persistence and ordinary reader
         child.once('error', error => { clearTimeout(timer); reject(error) })
         child.once('exit', code => { clearTimeout(timer); resolve(code) })
       })
-      writeFileSync(resolve(process.env.VMF_CONTROLLED_REPLAY_DATA_DIR, '..', 'cold-reader.log'), output)
-      expect({ code: result, proof: output.includes('NATIVE_TWO_PAGE_COLD_READ') }).toEqual({ code: 0, proof: true })
+      writeFileSync(resolve(process.env.VMF_CONTROLLED_REPLAY_DATA_DIR, '..', `cold-reader-v${fixtureIdentity.fixtureVersion}.log`), output)
+      expect({ code: result, proof: output.includes(fixtureIdentity.fixtureVersion === 3 ? 'NATIVE_CATEGORY_COLD_READ' : 'NATIVE_TWO_PAGE_COLD_READ') }).toEqual({ code: 0, proof: true })
     } finally {
       for (const [key, value] of [['FS006_ORIGINAL_FIXTURE_ENABLED', priorEnvironment.enabled], ['FS006_ORIGINAL_FIXTURE_POLICY', priorEnvironment.policy]])
         if (value === undefined) delete process.env[key]; else process.env[key] = value
     }
-    console.info(JSON.stringify({ proof: 'NATIVE_TWO_PAGE_FIXTURE', runId: row.runId, attemptId: row.executionAttemptId,
-      operations: 2, sources: 2, evidence: evidence.body.data.evidenceObjects.length, replayWithoutDispatch: true,
+    console.info(JSON.stringify({ proof: fixtureIdentity.fixtureVersion === 3 ? 'NATIVE_CATEGORY_FIXTURE' : 'NATIVE_TWO_PAGE_FIXTURE', runId: row.runId, attemptId: row.executionAttemptId,
+      operations: expectedCount, sources: expectedCount, evidence: evidence.body.data.evidenceObjects.length, replayWithoutDispatch: true,
       identity: 'INJECTED_ISOLATED_ACTOR_NOT_JWT', originalRetention: 'SEPARATE_FS006_TRANSACTIONS', coldReader: true }))
-  })
+  }
+  test('two-page native fixture commits distinct operation receipts before capture and replays without dispatch',
+    () => verifyNativeFixture(coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE))
   test.each([['registration', 409], ['role', 403], ['manifest', 422]])('two-page native fixture refuses invalid %s before capture', async (kind, status) => {
     const payload = await prepareCoverageDispatch(), before = await snapshotMaterial()
     if (kind === 'registration') coverageBindings.splice(0)
@@ -426,12 +440,13 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     // Admission's committed permission fences are intentional; they are not a
     // canonical-content write and are not rolled back by a later IO failure.
   })
-  test('two-page native fixture required terminal audit failure rolls back canonical content', async () => {
-    const payload = await prepareCoverageDispatch(), before = await currentRoot(), original = auditService.log.bind(auditService)
+  const verifyFixtureTerminalRollback = async fixtureIdentity => {
+    const expectedCount = fixtureIdentity.fixtureVersion === 3 ? 4 : 2
+    const payload = await prepareCoverageDispatch(fixtureIdentity), before = await currentRoot(), original = auditService.log.bind(auditService)
     let attemptedCanonical = false
     const fail = jest.spyOn(auditService, 'log').mockImplementation(async (event, options) => {
       if (event.diff?.phase === 'SUCCEEDED' && event.diff.publicResearchPlanHash) {
-        expect(await RuntimeEvidenceSource.countDocuments({ current: true }).session(options.session)).toBe(2)
+        expect(await RuntimeEvidenceSource.countDocuments({ current: true }).session(options.session)).toBe(expectedCount)
         expect(await RuntimeEvidenceObject.countDocuments({ current: true }).session(options.session)).toBeGreaterThan(0)
         attemptedCanonical = true
         throw Object.assign(Error('SYNTHETIC_V2_TERMINAL_AUDIT_FAILURE'), { status: 503, code: 'SERVICE_UNAVAILABLE',
@@ -448,14 +463,16 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     expect(await RuntimeEvidenceSource.countDocuments()).toBe(0); expect(await RuntimeEvidenceObject.countDocuments()).toBe(0)
     const run = await Run.collection.findOne({ requestKey: payload.requestKey })
     expect(run.canonicalSaved).toBe(false); expect(run.saveAuditId).toBeUndefined(); expect(run.outputStateVersion).toBeUndefined()
-    expect(run.publicResearch.operations).toHaveLength(2)
+    expect(run.publicResearch.operations).toHaveLength(expectedCount)
     expect(run.publicResearch.operations.every(operation => operation.phase === 'RECORDED')).toBe(true)
-  })
-  test('two-page native fixture concurrent duplicate cannot dispatch another Run', async () => {
-    const payload = await prepareCoverageDispatch()
+  }
+  test('two-page native fixture required terminal audit failure rolls back canonical content', () => verifyFixtureTerminalRollback(coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE))
+  const verifyFixtureConcurrentDuplicate = async fixtureIdentity => {
+    const expectedCount = fixtureIdentity.fixtureVersion === 3 ? 4 : 2, barrierIndex = expectedCount === 4 ? 2 : 0
+    const payload = await prepareCoverageDispatch(fixtureIdentity)
     let reached, release
     const entered = new Promise(resolve => { reached = resolve }), hold = new Promise(resolve => { release = resolve })
-    coverageCaptureObserver.mockImplementation(async options => { if (options.acquisitionIdentity.inputIndex === 0) { reached(); await hold } })
+    coverageCaptureObserver.mockImplementation(async options => { if (options.acquisitionIdentity.inputIndex === barrierIndex) { reached(); await hold } })
     const running = acquire(appFor(), payload).then(response => response)
     try {
       await entered
@@ -464,13 +481,15 @@ isolated('provider-free acquisition through real persistence and ordinary reader
       expect(duplicate.body.error.details.reason).toBe('ACQUISITION_RUN_IN_PROGRESS')
     } finally { release() }
     const response = await running
-    expect(response.status).toBe(200); expect(await Run.countDocuments()).toBe(1); expect(coverageMaterials).toHaveLength(2)
-  })
-  test('two-page native fixture cancellation fences a late capture and preserves a readable terminal receipt', async () => {
-    const payload = await prepareCoverageDispatch()
+    expect(response.status).toBe(200); expect(await Run.countDocuments()).toBe(1); expect(coverageMaterials).toHaveLength(expectedCount)
+  }
+  test('two-page native fixture concurrent duplicate cannot dispatch another Run', () => verifyFixtureConcurrentDuplicate(coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE))
+  const verifyFixtureCancellation = async fixtureIdentity => {
+    const barrierIndex = fixtureIdentity.fixtureVersion === 3 ? 2 : 0
+    const payload = await prepareCoverageDispatch(fixtureIdentity)
     let reached, release
     const entered = new Promise(resolve => { reached = resolve }), hold = new Promise(resolve => { release = resolve })
-    coverageCaptureObserver.mockImplementation(async () => { reached(); await hold })
+    coverageCaptureObserver.mockImplementation(async options => { if (options.acquisitionIdentity.inputIndex === barrierIndex) { reached(); await hold } })
     const running = acquire(appFor(), payload).then(response => response)
     let row
     try {
@@ -482,13 +501,30 @@ isolated('provider-free acquisition through real persistence and ordinary reader
     } finally { release() }
     const response = await running
     expect(response.status).toBe(200); expect(response.body.data.acquisitionRun).toMatchObject({ status: 'CANCELLED', canonicalSaved: false })
-    expect(coverageMaterials).toHaveLength(1)
+    expect(coverageMaterials).toHaveLength(barrierIndex + 1)
     expect(await RuntimeEvidenceSource.countDocuments()).toBe(0); expect(await RuntimeEvidenceObject.countDocuments()).toBe(0)
     const read = await request(appFor()).get(`/${runtimeKey}/acquisition-runs/${row.runId}`).query(configQuery)
     expect(read.status).toBe(200); expect(read.body.data.status).toBe('CANCELLED')
     const replay = await acquire(appFor(), payload)
     expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun.status).toBe('CANCELLED')
-    expect(coverageMaterials).toHaveLength(1)
+    expect(coverageMaterials).toHaveLength(barrierIndex + 1)
+  }
+  test('two-page native fixture cancellation fences a late capture and preserves a readable terminal receipt', () => verifyFixtureCancellation(coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE))
+  test('retired category fixture refuses new application dispatch before capture or Run creation', async () => {
+    const payload = await prepareCoverageDispatch(coverageRegistration.PUBLIC_RESEARCH_CATEGORY_FIXTURE)
+    const before = await currentRoot()
+    const response = await acquire(appFor(), payload)
+    expect(response.status).toBe(409)
+    expect(response.body.error.details.reason).toBe('PUBLIC_RESEARCH_FIXTURE_RETIRED')
+    expect(await Run.countDocuments()).toBe(0)
+    expect(coverageCaptureObserver).not.toHaveBeenCalled()
+    expect(coverageMaterialObserver).not.toHaveBeenCalled()
+    expect(coverageMaterials).toHaveLength(0)
+    expect(await RuntimeEvidenceSource.countDocuments()).toBe(0)
+    expect(await RuntimeEvidenceObject.countDocuments()).toBe(0)
+    const after = await currentRoot()
+    expect(after.framework_state).toEqual(before.framework_state)
+    expect(after.stateVersion).toBe(before.stateVersion)
   })
   test('category capability metadata reads preserve native state and fail closed on an unverified configuration audit', async () => {
     const snapshot = async () => ({ material: await snapshotMaterial(),
@@ -708,6 +744,7 @@ isolated('provider-free acquisition through real persistence and ordinary reader
         credentialOwner: 'SYNTHETIC_KEY_ONLY', spendOwner: 'NO_EXTERNAL_SPEND', references: [{
           url: 'https://docs.tavily.com/documentation/api-reference/endpoint/search', version: 'snapshot-2026-11-13',
           sha256: 'sha256:f21c26009cd512a70e18ee6d4bedd9e7699e429fe850fc957a93705ccd24c888' }],
+        captureAuthorizations: [accessGrant('https://parlon.io/')],
         approvedStartingUrls: ['https://parlon.io/'], approvedDiscoveryUrls: [], approvedTerms: ['infrastructure observability'],
         partialSave: 'NONE', limits: { maxSearchRequests: 1, maxRegistryRequests: 0, maxPages: 1,
           maxPageBytes: 320000, maxJsonBytes: 16384, maxTotalBytes: 1048576, maxElapsedMs: 120000, maxRequestMs: 6000,
@@ -765,6 +802,251 @@ isolated('provider-free acquisition through real persistence and ordinary reader
         }
       } }
     }
+    // Test-only policy and callable HTTP fakes. These records confer no customer
+    // authorization and this helper never connects to a public source/provider.
+    const accessUrl = 'https://source-access.example/'
+    const accessHtml = '<!doctype html><html><head><title>Self authored access fixture</title><meta name="description" content="We provide workflow monitoring for engineering teams."></head><body><h1>Workflow monitoring</h1><p>Engineering teams inspect recorded workflows before approving changes.</p></body></html>'
+    const accessGrant = (url = accessUrl, patch = {}) => ({ owner: 'PRODUCT_GOVERNANCE',
+      scope: configQuery, url, policyId: 'SELF_AUTHORED_TEST_ONLY', policyVersion: '1',
+      reference: 'Self-authored isolated fixture. Not permission for live capture.', kind: 'WRITTEN_CONSENT',
+      decision: 'ALLOWED', legalStatus: 'CONFIRMED', retentionAllowed: true,
+      recordedAt: '2020-01-01T00:00:00.000Z', reviewBy: '2099-01-01T00:00:00.000Z', ...patch })
+    const prepareAccessStart = async ({ sources = ['SEARCH'], grants = [], expectedSearch = 1, expectedWebsite = 0,
+      httpStatus = 200, websiteStatus = 200, uncertain = false } = {}) => {
+      let { configuration } = await preparePublicStart()
+      const prior = { fetch: globalThis.fetch, dns: globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__,
+        policy: process.env.PUBLIC_RESEARCH_OPERATING_POLICY, key: process.env.TAVILY_API_KEY }
+      const counters = { search: 0, website: 0 }
+      const configure = async (selected = sources, selectedGrants = grants) => {
+        const root = await currentRoot(), next = configurationBody(configuration)
+        next.expectedUpdatedAt = root.updatedAt.toISOString(); next.expectedStateVersion = root.stateVersion
+        next.settings.sources = selected; next.settings.startingUrls = [accessUrl]
+        next.settings.instructions = `Self-authored source access fixture ${randomUUID()}`
+        const saved = await putConfiguration(next)
+        expect([saved.status, saved.body.error]).toEqual([200, undefined])
+        configuration = saved.body.data.configuration
+        const requestKey = randomUUID()
+        const policy = { contractVersion: 'public-research-operating-policy.v1', environment: 'DEVELOPMENT_TEST',
+          releaseId: requestKey, expiresAt: new Date(Date.now() + 3600000).toISOString(), binding: {
+            ...configQuery, runtimeInstanceId: String(ids.runtime), runtimeInstanceKey: runtimeKey,
+            actorUserId: String(ids.actor), configurationVersion: configuration.configurationVersion,
+            configurationHash: configuration.configurationHash, basisStateVersion: root.stateVersion,
+            basisUpdatedAt: root.updatedAt.toISOString() }, approvalRef: 'SELF_AUTHORED_TEST_ONLY',
+          licensingRef: 'SELF_AUTHORED_TEST_ONLY', retentionRef: 'FS006_ISOLATED_FIXTURE_ONLY', disclosureRef: 'NO_EXTERNAL_DISCLOSURE',
+          processingRegion: 'LOCAL_ONLY', credentialOwner: 'DUMMY_KEY', spendOwner: 'NO_EXTERNAL_SPEND',
+          references: [{ url: 'https://source-access.example/policy', version: 'self-authored-1', sha256: `sha256:${'a'.repeat(64)}` }],
+          captureAuthorizations: selectedGrants, approvedStartingUrls: [accessUrl], approvedDiscoveryUrls: [], approvedTerms: [], partialSave: 'NONE',
+          limits: { maxSearchRequests: selected.includes('SEARCH') ? 1 : 0, maxRegistryRequests: 0, maxPages: selected.includes('WEBSITE') ? 1 : 0,
+            maxPageBytes: 320000, maxJsonBytes: 16384, maxTotalBytes: 1048576, maxElapsedMs: 120000, maxRequestMs: 6000,
+            maxCostMicros: 0, searchRequestCostMicros: 0, registryRequestCostMicros: 0,
+            concurrency: 1, retries: 0, redirects: 0, modelTokens: 0 } }
+        process.env.PUBLIC_RESEARCH_OPERATING_POLICY = JSON.stringify(policy)
+        return { requestKey, expectedUpdatedAt: root.updatedAt.toISOString(), acquisitionProfile: 'STANDARD',
+          researchConfiguration: { configurationVersion: configuration.configurationVersion,
+            configurationHash: configuration.configurationHash, basisStateVersion: root.stateVersion },
+          publicResearch: { mode: 'LIVE', releaseId: requestKey } }
+      }
+      const payload = await configure()
+      process.env.TAVILY_API_KEY = 'SELF_AUTHORED_DUMMY_KEY_NOT_A_CREDENTIAL'
+      expectedFixtureFetchCalls = expectedSearch + expectedWebsite; expectedFixtureDnsCalls = expectedWebsite
+      globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = jest.fn(async hostname => {
+        expect(hostname).toBe('source-access.example'); return [{ address: '93.184.216.34', family: 4 }]
+      })
+      globalThis.fetch = jest.fn(async (url, options) => {
+        if (url === 'https://api.tavily.com/search') {
+          counters.search++
+          expect(JSON.parse(options.body)).toMatchObject({ query: 'source-access.example', include_domains: ['source-access.example'], include_domains_mode: 'restrict' })
+          if (uncertain) throw new Error('Self-authored transport uncertainty')
+          return new OriginalResponse(JSON.stringify({ query: 'source-access.example', request_id: 'self-authored-request',
+            results: [{ url: accessUrl, title: 'Self authored result', content: 'Discovery snippet is not original evidence.', score: 0.5 }],
+            usage: { credits: 1 }, response_time: 0.01 }), { status: httpStatus, headers: { 'content-type': 'application/json' } })
+        }
+        if (url === accessUrl) {
+          counters.website++; expect(options.redirect).toBe('manual'); expect(options.headers.Authorization).toBeUndefined()
+          return new OriginalResponse(accessHtml, { status: websiteStatus, headers: { 'content-type': 'text/html',
+            'content-length': String(Buffer.byteLength(accessHtml)) } })
+        }
+        throw new Error('Unexpected source-access fixture dispatch')
+      })
+      return { payload, configure, counters, restore: () => {
+        try {
+          expect(counters).toEqual({ search: expectedSearch, website: expectedWebsite })
+          expect(globalThis.fetch).toHaveBeenCalledTimes(expectedSearch + expectedWebsite)
+          expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).toHaveBeenCalledTimes(expectedWebsite)
+        } finally {
+          globalThis.fetch = prior.fetch; globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = prior.dns
+          expectedFixtureFetchCalls = 0; expectedFixtureDnsCalls = 0
+          for (const [key, value] of [['PUBLIC_RESEARCH_OPERATING_POLICY', prior.policy], ['TAVILY_API_KEY', prior.key]])
+            if (value === undefined) delete process.env[key]; else process.env[key] = value
+        }
+      } }
+    }
+    const inspectAccessRun = async response => {
+      expect([response.status, response.body.error]).toEqual([200, undefined])
+      const id = response.body.data.acquisitionRun.runId, row = await rawPublicRun(id)
+      const reopened = await exactTavily(id)
+      expect([reopened.status, reopened.body.error]).toEqual([200, undefined])
+      expect(reopened.body.data.sourceAccess).toEqual(row.publicResearch.plan.sourceAccess)
+      for (const audit of await AuditLog.find({ 'diff.runId': id })) expect(audit.verifySignature()).toBe(true)
+      const foreign = await request(appFor(scopes())).get(`/${runtimeKey}/acquisition-runs/${id}`)
+        .query({ ...configQuery, tenantId: 'f'.repeat(24) })
+      expect(foreign.status).toBe(404)
+      return { row, data: reopened.body.data }
+    }
+    test('access modes persistence 1: discovery reopens as metadata without original evidence', async () => {
+      const fixture = await prepareAccessStart({ grants: 'malformed capture-only policy' })
+      try {
+        const { row, data } = await inspectAccessRun(await acquire(appFor(), fixture.payload))
+        expect(data.discovery).toMatchObject({ classification: 'DISCOVERY_METADATA_ONLY', originalEvidence: false,
+          status: 'SUCCESS', retrievedAt: row.publicResearch.operations[0].completedAt,
+          items: [{ url: accessUrl, title: 'Self authored result', snippet: 'Discovery snippet is not original evidence.', resultOrder: 1 }] })
+        expect(data.discovery.responseHash).toBe(row.publicResearch.operations[0].receipt.responseTextHash)
+        expect(JSON.stringify(data.discovery)).not.toContain('score')
+        await noCanonicalResearch(); expect(await OriginalContent.countDocuments()).toBe(0)
+        const tampered = structuredClone(row); tampered.publicResearch.operations[0].mapping.items[0].snippet = 'tampered'
+        expect(() => actualAcquisition.publicAcquisitionRun(tampered)).toThrow()
+      } finally { fixture.restore() }
+    })
+    test('access modes persistence 2: allowed original retains exact bytes, spans, lineage and pending review', async () => {
+      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'], grants: [accessGrant()], expectedWebsite: 1 })
+      try {
+        const { row } = await inspectAccessRun(await acquire(appFor(), fixture.payload))
+        expect(row.canonicalSaved).toBe(true); expect(accessMaterials).toHaveLength(1)
+        const sources = await request(appFor()).get(`/${runtimeKey}/state/sources`)
+        const evidence = await request(appFor()).get(`/${runtimeKey}/state/evidence`).query({ reviewStatus: 'PENDING', pageSize: 50,
+          sourceId: accessMaterials[0].source.sourceId })
+        expect(sources.status).toBe(200); expect(evidence.status).toBe(200)
+        expect(sources.body.data.sourceRegistry).toHaveLength(1)
+        const source = sources.body.data.sourceRegistry[0], material = accessMaterials[0]
+        expect(source.sourceCapture.captureReceipt).toMatchObject({ runId: row.runId, attemptId: row.executionAttemptId, inputIndex: 0 })
+        expect(evidence.body.data.evidenceObjects.length).toBeGreaterThan(0)
+        for (const object of evidence.body.data.evidenceObjects) {
+          expect(object.reviewStatus).toBe('PENDING'); validateEvidenceSupport(object.evidenceSupport, { sourceId: source.sourceId, sourceCapture: source.sourceCapture })
+        }
+        const original = realDiscovery.readAcquiredWebsiteOriginal(material)
+        expect(original.bytes).toEqual(Buffer.from(accessHtml))
+        const policy = JSON.parse(readFileSync(new URL('./fixtures/evidenceOriginalContentFixture.json', import.meta.url))).policy
+        policy.profiles = [{ actorUserId: String(ids.actor), binding: { ...configQuery, runtimeInstanceId: String(ids.runtime),
+          runtimeInstanceKey: runtimeKey, revisionNumber: 1, sourceId: source.sourceId,
+          sourceContentHash: material.source.contentHash, sourceLocator: material.source.url }, inputKind: 'PUBLIC_URL',
+          byteHash: originalByteHash(original.bytes), retain: true, read: true, rightsEvidence: 'SELF_AUTHORED_SYNTHETIC_QA_FIXTURE' }]
+        const priorEnabled = process.env.FS006_ORIGINAL_FIXTURE_ENABLED, priorPolicy = process.env.FS006_ORIGINAL_FIXTURE_POLICY
+        process.env.FS006_ORIGINAL_FIXTURE_ENABLED = 'true'; process.env.FS006_ORIGINAL_FIXTURE_POLICY = JSON.stringify(policy)
+        try {
+          const root = await currentRoot()
+          const retained = await captureAcquiredWebsiteOriginalContent({ acquisition: material, actorUserId: String(ids.actor),
+            scopes: scopes(), runtimeInstanceId: runtimeKey, sourceId: source.sourceId,
+            payload: { requestKey: randomUUID(), expectedStateVersion: root.stateVersion, expectedUpdatedAt: root.updatedAt.toISOString() } })
+          const opened = await request(appFor()).get(`/${runtimeKey}/discovery-sources/${source.sourceId}/originals/${retained.originalContentRef.originalId}/content`)
+            .query({ ...configQuery, purpose: 'Verify self-authored access fixture bytes.' })
+          expect(opened.status).toBe(200); expect(opened.body).toEqual(original.bytes)
+          expect(retained.originalContentRef.policy.retentionDays).toBe(30)
+        } finally {
+          for (const [key, value] of [['FS006_ORIGINAL_FIXTURE_ENABLED', priorEnabled], ['FS006_ORIGINAL_FIXTURE_POLICY', priorPolicy]])
+            if (value === undefined) delete process.env[key]; else process.env[key] = value
+        }
+      } finally { fixture.restore() }
+    })
+    test('access modes persistence 3: restricted capture keeps prior discovery and offers supply without dispatch', async () => {
+      const fixture = await prepareAccessStart()
+      try {
+        const { row, data } = await inspectAccessRun(await acquire(appFor(), fixture.payload)), before = digest(row)
+        const blocked = await fixture.configure(['SEARCH', 'WEBSITE'], [accessGrant(accessUrl, { decision: 'RESTRICTED' })])
+        const config = await readConfiguration()
+        expect(config.body.data.sourceAccess.sources[0]).toMatchObject({ status: 'CAPTURE_RESTRICTED', nextActions: ['SEARCH_ONLY', 'SUPPLY_MATERIAL'] })
+        const response = await acquire(appFor(), blocked)
+        expect(response.status).toBe(409); expect(response.body.error.details.reason).toBe('PUBLIC_RESEARCH_CAPTURE_RESTRICTED')
+        expect(await Run.countDocuments()).toBe(1); expect(digest(await rawPublicRun(row.runId))).toBe(before)
+        expect((await exactTavily(row.runId)).body.data.discovery).toEqual(data.discovery); await noCanonicalResearch()
+      } finally { fixture.restore() }
+    })
+    test.each([
+      ['missing', [], 'AUTHORIZATION_REQUIRED'], ['malformed', 'bad policy', 'POLICY_UNCLEAR'],
+      ['malformed URL', [accessGrant('https://[')], 'POLICY_UNCLEAR'],
+      ['expired', [accessGrant(accessUrl, { reviewBy: '2021-01-01T00:00:00.000Z' })], 'POLICY_UNCLEAR'],
+      ['foreign', [accessGrant(accessUrl, { scope: { ...configQuery, tenantId: 'f'.repeat(24) } })], 'AUTHORIZATION_REQUIRED'],
+      ['standing pending wording', [accessGrant(accessUrl, { kind: 'CUSTOMER_OWNED_STANDING', legalStatus: 'PENDING' })], 'AUTHORIZATION_REQUIRED'],
+    ])('access modes persistence 4: %s basis fails closed before Run or IO', async (_label, grants, status) => {
+      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'], grants, expectedSearch: 0 })
+      try {
+        const config = await readConfiguration()
+        expect(config.body.data.sourceAccess.sources[0].status).toBe(status)
+        expect(config.body.data.sourceAccess.search.status).toBe('AVAILABLE')
+        const response = await acquire(appFor(), fixture.payload)
+        expect(response.status).toBe(409); expect(response.body.error.details.reason).toBe(`PUBLIC_RESEARCH_${status}`)
+        expect(await Run.countDocuments()).toBe(0); await noCanonicalResearch()
+      } finally { fixture.restore() }
+    })
+    test('access modes persistence 6: changed configuration creates a separate Run; duplicate never redispatches', async () => {
+      const fixture = await prepareAccessStart({ expectedSearch: 2 })
+      try {
+        const { row } = await inspectAccessRun(await acquire(appFor(), fixture.payload)), before = digest(row)
+        const second = await fixture.configure()
+        const result = await inspectAccessRun(await acquire(appFor(), second))
+        expect(result.row.runId).not.toBe(row.runId)
+        expect(result.row.researchConfiguration.configurationVersion).not.toBe(row.researchConfiguration.configurationVersion)
+        expect(digest(await rawPublicRun(row.runId))).toBe(before)
+        const replay = await acquire(appFor(), fixture.payload)
+        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun).toMatchObject({ replay: true, runId: row.runId })
+        const conflict = await acquire(appFor(), { ...fixture.payload, acquisitionProfile: 'ENHANCED' })
+        expect(conflict.status).toBe(409); expect(await Run.countDocuments()).toBe(2); await noCanonicalResearch()
+      } finally { fixture.restore() }
+    })
+    test.each([['failure', 429, false], ['uncertainty', 200, true]])('access modes persistence 7: %s is preserved without retry', async (_label, httpStatus, uncertain) => {
+      const fixture = await prepareAccessStart({ httpStatus, uncertain })
+      try {
+        const { row, data } = await inspectAccessRun(await acquire(appFor(), fixture.payload))
+        expect(row.status).toBe('FAILED'); expect(row.canonicalSaved).toBe(false)
+        expect(row.publicResearch.operations).toHaveLength(1)
+        expect(row.publicResearch.operations[0].outcome).toBe(uncertain ? 'UNKNOWN' : 'FAILED')
+        expect(data.discovery?.status).not.toBe('SUCCESS')
+        const before = digest(row), replay = await acquire(appFor(), fixture.payload)
+        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun.replay).toBe(true)
+        expect(digest(await rawPublicRun(row.runId))).toBe(before); await noCanonicalResearch()
+      } finally { fixture.restore() }
+    })
+    test('access modes persistence 7: partial research preserves search and failed website receipts without retry', async () => {
+      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'], grants: [accessGrant()], expectedWebsite: 1, websiteStatus: 500 })
+      try {
+        const { row, data } = await inspectAccessRun(await acquire(appFor(), fixture.payload))
+        expect(row.status).toBe('PARTIALLY_SUCCEEDED'); expect(row.canonicalSaved).toBe(false)
+        expect(row.publicResearch.operations.map(item => item.category)).toEqual(['SEARCH', 'WEBSITE'])
+        expect(row.publicResearch.operations[0].outcome).toBe('SUCCEEDED')
+        expect(row.publicResearch.operations[1].receipt.httpStatus).toBe(500)
+        expect(data.discovery.status).toBe('SUCCESS')
+        const before = digest(row), replay = await acquire(appFor(), fixture.payload)
+        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun.replay).toBe(true)
+        expect(digest(await rawPublicRun(row.runId))).toBe(before); await noCanonicalResearch()
+      } finally { fixture.restore() }
+    })
+    test('access modes persistence 7: policy revoked after reservation records NOT_ATTEMPTED with no transport', async () => {
+      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'], grants: [accessGrant()], expectedSearch: 0 })
+      const originalLog = auditService.log.bind(auditService)
+      const log = jest.spyOn(auditService, 'log').mockImplementation(async (input, options) => {
+        const result = await originalLog(input, options)
+        if (input.diff?.publicResearchLedgerSequence === 1) {
+          const policy = JSON.parse(process.env.PUBLIC_RESEARCH_OPERATING_POLICY)
+          policy.captureAuthorizations[0].decision = 'RESTRICTED'
+          process.env.PUBLIC_RESEARCH_OPERATING_POLICY = JSON.stringify(policy)
+        }
+        return result
+      })
+      try {
+        const response = await acquire(appFor(), fixture.payload)
+        expect(response.status).toBe(409); expect(response.body.error.details.reason).toBe('PUBLIC_RESEARCH_POLICY_CHANGED')
+        log.mockRestore()
+        const row = await rawPublicRun()
+        expect(row.status).toBe('FAILED')
+        expect(row.publicResearch.operations).toHaveLength(1)
+        expect(row.publicResearch.operations[0]).toMatchObject({ phase: 'RECORDED', outcome: 'FAILED',
+          failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null })
+        const opened = await exactTavily(row.runId)
+        expect(opened.status).toBe(200); expect(opened.body.data.discovery).toBeUndefined()
+        const before = digest(row), replay = await acquire(appFor(), fixture.payload)
+        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun.replay).toBe(true)
+        expect(digest(await rawPublicRun(row.runId))).toBe(before); await noCanonicalResearch()
+      } finally { log.mockRestore(); fixture.restore() }
+    })
     const assertRetainedOperation = async row => {
       const search = row.publicResearch.operations[0]
       expect(search.category).toBe('SEARCH'); expect(search.phase).toBe('RECORDED'); expect(search.outcome).toBe('SUCCEEDED')
@@ -2350,21 +2632,27 @@ ownedChildSuite('owned interrupted worker child', () => {
       testSourceSha256: createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url))).digest('hex'),
     }
     if (childMode === 'coverage-reader') {
-      coverageBindings.push({ scope: { ...configQueryForChild(), runtimeInstanceId: String(ids.runtime) }, revisionId: runtimeKey,
-        actorUserId: String(ids.actor), manifestHash: coverageRegistration.PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureFileSha256 })
+      const fixtureIdentity = payload.publicResearch.fixture, isCategory = fixtureIdentity.fixtureVersion === 3
+      const registrations = isCategory ? categoryBindings : coverageBindings
+      registrations.push({ scope: { ...configQueryForChild(), runtimeInstanceId: String(ids.runtime) }, revisionId: runtimeKey,
+        actorUserId: String(ids.actor), manifestHash: fixtureIdentity.fixtureFileSha256 })
+      const manifest = JSON.parse(readFileSync(new URL(`../runtime-contracts/controlled-replay/public-research-coverage.v${fixtureIdentity.fixtureVersion}.json`, import.meta.url)))
+      const expectedCount = manifest.pages.length, expectedSpans = isCategory ? 7 : 3
       const row = await Run.collection.findOne({ requestKey: payload.requestKey }), query = configQueryForChild()
       const read = await request(appFor()).get(`/${runtimeKey}/acquisition-runs/${row.runId}`).query(query)
-      expect(read.status).toBe(200); expect(read.body.data).toMatchObject({ status: 'SUCCEEDED', publicResearch: { operationCount: 2 } })
+      expect(read.status).toBe(200); expect(read.body.data).toMatchObject({ status: 'SUCCEEDED', publicResearch: { operationCount: expectedCount } })
+      expect(read.body.data.publicResearch.categories.map(category => [category.key, category.status]))
+        .toEqual((isCategory ? ['WEBSITE', 'GITHUB', 'NEWS'] : ['WEBSITE']).map(key => [key, 'SUCCEEDED']))
       const sourceRead = await request(appFor()).get(`/${runtimeKey}/state/sources`)
-      expect(sourceRead.status).toBe(200); expect(sourceRead.body.data.sourceRegistry).toHaveLength(2)
-      const manifest = JSON.parse(readFileSync(new URL('../runtime-contracts/controlled-replay/public-research-coverage.v2.json', import.meta.url)))
+      expect(sourceRead.status).toBe(200); expect(sourceRead.body.data.sourceRegistry).toHaveLength(expectedCount)
       const captureTexts = new Map()
       for (const source of sourceRead.body.data.sourceRegistry) {
         const original = source.originalContentRef
         const bytes = await request(appFor()).get(`/${runtimeKey}/discovery-sources/${source.sourceId}/originals/${original.originalId}/content`)
           .query({ ...query, purpose: 'Independent native v2 original readback.' })
         expect(bytes.status).toBe(200)
-        expect(bytes.body.toString()).toBe(manifest.pages.find(page => page.url === source.sourceRef).html)
+        const expectedPage = manifest.pages.find(page => page.url === source.sourceRef)
+        expect(bytes.body.toString()).toBe(expectedPage.html)
         expect(originalByteHash(bytes.body)).toBe(original.byteHash)
         const html = bytes.body.toString('utf8')
         // This independent check is intentionally limited to the exact pinned
@@ -2378,12 +2666,13 @@ ownedChildSuite('owned interrupted worker child', () => {
         const operation = row.publicResearch.operations.find(operation => operation.capture.sourceId === source.sourceId)
         expect(source.sourceCapture.captureReceipt).toMatchObject({ runId: row.runId,
           attemptId: row.executionAttemptId, inputIndex: operation.inputIndex })
-        expect(source.publicResearchProvenance).toMatchObject({ originalContentHash: source.sourceCapture.originalContentHash,
-          category: 'WEBSITE', publishedAt: null, currentness: 'SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS' })
+        expect(source.publicResearchProvenance).toMatchObject({ ...expectedPage.researchSource, originalContentHash: source.sourceCapture.originalContentHash,
+          requestedUrl: source.sourceRef, finalUrl: source.sourceRef, retrievedAt: source.sourceCapture.capturedAt,
+          publishedAt: null, currentness: 'SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS' })
         captureTexts.set(source.sourceId, { source, captureText })
       }
       const evidence = await request(appFor()).get(`/${runtimeKey}/state/evidence`).query({ reviewStatus: 'PENDING', pageSize: 50 })
-      expect(evidence.status).toBe(200); expect(evidence.body.data.evidenceObjects).toHaveLength(3)
+      expect(evidence.status).toBe(200); expect(evidence.body.data.evidenceObjects).toHaveLength(expectedSpans)
       for (const object of evidence.body.data.evidenceObjects) {
         expect(object.reviewStatus).toBe('PENDING')
         expect(object.acceptedBy).toBeFalsy(); expect(object.neutralQualification).toBeFalsy(); expect(object.draftQualification).toBeFalsy()
@@ -2397,8 +2686,8 @@ ownedChildSuite('owned interrupted worker child', () => {
         expect(support.captureTextHash).toBe(source.sourceCapture.captureTextHash)
       }
       for (const audit of await AuditLog.find()) expect(audit.verifySignature()).toBe(true)
-      console.info(JSON.stringify({ proof: 'NATIVE_TWO_PAGE_COLD_READ', ...identity, runId: row.runId,
-        operations: row.publicResearch.operations.length, originals: 2, exactSpans: 3, evidence: evidence.body.data.evidenceObjects.length,
+      console.info(JSON.stringify({ proof: isCategory ? 'NATIVE_CATEGORY_COLD_READ' : 'NATIVE_TWO_PAGE_COLD_READ', ...identity, runId: row.runId,
+        operations: row.publicResearch.operations.length, originals: expectedCount, exactSpans: expectedSpans, evidence: evidence.body.data.evidenceObjects.length,
         identity: 'INJECTED_ISOLATED_ACTOR_NOT_JWT' }))
     } else if (childMode === 'reader') {
       const row = await Run.findOne({ runtimeInstanceId: ids.runtime, requestKey: payload.requestKey }).lean()

@@ -1,10 +1,12 @@
+import { assessPublicResearchSourceAccess, assertPublicResearchCaptureAccess } from './publicResearchSourceAccessContract.js'
 import { performance } from 'node:perf_hooks'
+import { PUBLIC_RESEARCH_CATEGORY_FIXTURE } from '../constants/publicResearchFixtureBindings.js'
 import { verifyCoverageFixtureScope, loadCoverageFixture, buildCoverageFixturePlan } from './publicResearchFixtureService.js'
 import { acquirePublicResearchFixturePages } from './publicResearchTraversalService.js'
 import { acquireWebsiteFixtureEvidence } from './discoveryIntelligenceService.js'
 import { sourceEvidenceHash } from './sourceEvidenceContract.js'
 import { buildPublicResearchPlan, publicResearchFailure, publicResearchHash, selectPublicResearchWebsites,
-  isCoverageFixtureSelector, isCoverageFixturePlan } from './publicResearchContract.js'
+  isCoverageFixtureSelector, isCoverageFixturePlan, isCategoryFixturePlan } from './publicResearchContract.js'
 import { readPublicResearchOperatingPolicy, resolvePublicResearchCredential } from '../config/publicResearchProvider.js'
 import { prepareTavilySearchRequest, prepareCompaniesHouseProfileRequest, validatePublicResearchSourceUrl,
   adaptTavilySearchTransportResponse, adaptCompaniesHouseProfileTransportResponse } from './publicResearchResponseContract.js'
@@ -23,11 +25,16 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
     || payload.acquisitionProfile !== undefined && payload.acquisitionProfile !== configuration.coverage)
     publicResearchFailure('RESEARCH_CONFIGURATION_STALE')
   const mode = payload.publicResearch.mode
+  // Retired for new application dispatch; existing receipt validation and replay remain unchanged.
+  if (mode === 'OFFLINE' && payload.publicResearch.fixture.fixtureId === PUBLIC_RESEARCH_CATEGORY_FIXTURE.fixtureId)
+    publicResearchFailure('PUBLIC_RESEARCH_FIXTURE_RETIRED')
   if (isCoverageFixtureSelector(payload.publicResearch)) {
-    verifyCoverageFixtureScope({ runtimeInstance, actorUserId })
-    const asset = await loadCoverageFixture()
-    if (controlledContext || payload.predecessorRunId || configuration.settings.sources.length !== 1
-      || configuration.settings.sources[0] !== 'WEBSITE' || configuration.settings.startingUrls.length !== 1
+    const fixture = payload.publicResearch.fixture
+    verifyCoverageFixtureScope({ runtimeInstance, actorUserId, fixture })
+    const asset = await loadCoverageFixture(fixture)
+    if (controlledContext || payload.predecessorRunId
+      || JSON.stringify(configuration.settings.sources) !== JSON.stringify([...new Set(asset.pages.map(page => page.category))])
+      || configuration.settings.startingUrls.length !== 1
       || configuration.settings.startingUrls[0] !== asset.pages[0].url
       || !Array.isArray(runtimeInstance.framework_state?.evidence_pack?.sourceRegistry)
       || runtimeInstance.framework_state.evidence_pack.sourceRegistry.length
@@ -37,8 +44,8 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
     const plan = buildCoverageFixturePlan({ asset, configuration, runtimeInstance, actorUserId, requestKey: payload.requestKey })
     if (publicResearchHash(plan.fixture) !== publicResearchHash(payload.publicResearch.fixture)) publicResearchFailure('PUBLIC_RESEARCH_FIXTURE_UNVERIFIED')
     return { plan, asset, configuration, assertCurrent: async runtime => {
-      verifyCoverageFixtureScope({ runtimeInstance: runtime, actorUserId })
-      await loadCoverageFixture()
+      verifyCoverageFixtureScope({ runtimeInstance: runtime, actorUserId, fixture })
+      await loadCoverageFixture(fixture)
       if (Date.parse(plan.expiresAt) <= Date.now() || runtime.stateVersion !== plan.binding.basisStateVersion
         || new Date(runtime.updatedAt).toISOString() !== plan.binding.basisUpdatedAt)
         publicResearchFailure('PUBLIC_RESEARCH_POLICY_BINDING_MISMATCH')
@@ -58,8 +65,15 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
     if (!policy || payload.publicResearch.releaseId !== payload.requestKey) publicResearchFailure('OPERATING_APPROVAL_NOT_RECORDED')
   }
   const plan = buildPublicResearchPlan({ policy, configuration, runtime: runtimeInstance, actorUserId,
-    requestKey: payload.requestKey, mode, ...(mode === 'OFFLINE' ? { fixture: payload.publicResearch.fixture } : {}) })
+    requestKey: payload.requestKey, mode, searchConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
+    ...(mode === 'OFFLINE' ? { fixture: payload.publicResearch.fixture } : {}) })
   for (const url of [...plan.startingUrls, ...plan.approvedDiscoveryUrls]) validatePublicResearchSourceUrl(url)
+  if (mode === 'LIVE' && plan.selectedCategories.includes('WEBSITE'))
+    assertPublicResearchCaptureAccess(plan.sourceAccess, [...plan.startingUrls, ...plan.approvedDiscoveryUrls])
+  if (mode === 'LIVE') {
+    const { assertNativeOriginalRetentionReady } = await import('./publicResearchOriginalRetentionService.js')
+    await assertNativeOriginalRetentionReady(plan)
+  }
   if (!plan.selectedCategories.includes('SEARCH') && !plan.selectedCategories.includes('WEBSITE') && !plan.registry.applicable)
     publicResearchFailure('UK_REGISTRY_NOT_APPLICABLE')
   return { plan, asset, controlledContext, configuration,
@@ -76,6 +90,12 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
       } else {
         const current = (dependencies.readPolicy || readPublicResearchOperatingPolicy)()
         if (!current || publicResearchHash(current) !== plan.policyHash) publicResearchFailure('PUBLIC_RESEARCH_POLICY_CHANGED')
+        if (plan.selectedCategories.includes('WEBSITE')) assertPublicResearchCaptureAccess(assessPublicResearchSourceAccess({
+          configuration: { ...configuration, settings: { ...configuration.settings,
+            startingUrls: [...new Set([...plan.startingUrls, ...plan.approvedDiscoveryUrls])] } },
+          policy: current, scope: { customerId: plan.binding.customerId, tenantId: plan.binding.tenantId }, providerConfigured: true,
+          searchConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()), environment: current.environment,
+        }), [...plan.startingUrls, ...plan.approvedDiscoveryUrls])
       }
     }, session }
 }
@@ -94,6 +114,7 @@ const safeReason = value => safeReasons.has(value) ? value : 'PUBLIC_RESEARCH_OP
 // The existing Run owner supplies committed reserve/complete callbacks. This
 // worker owns serial IO and limits; it never opens a database transaction.
 export const executePublicResearchOperations = async ({ context, execution, reserve, complete, assertActive }) => {
+  if (isCategoryFixturePlan(execution.plan)) publicResearchFailure('PUBLIC_RESEARCH_FIXTURE_RETIRED')
   if (isCoverageFixturePlan(execution.plan)) return executeCoverageFixtureOperations({ context, execution, reserve, complete, assertActive })
   const plan = execution.plan, started = performance.now(), captures = new Map()
   const request = { selector: selectorFor(execution.configuration), settings: execution.configuration.settings }
@@ -116,6 +137,13 @@ export const executePublicResearchOperations = async ({ context, execution, rese
         approvalRef: plan.approvalRef, releaseRef: plan.releaseId, credentialOwner: plan.credentialOwner,
         spendOwner: plan.spendOwner, expiresAt: plan.expiresAt } })
     const operation = await reserve({ category, inputIndex, requestDescriptor: descriptor })
+    if (plan.sourceAccess) {
+      try { await assertActive() }
+      catch (error) {
+        await complete(operation.ordinal, { outcome: 'FAILED', failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null })
+        throw error
+      }
+    }
     const dispatchTime = remaining(), dispatchBytes = plan.limits.maxTotalBytes - recordedBytes()
     if (dispatchTime <= 0 || dispatchBytes <= 0) {
       stopped = true
@@ -168,6 +196,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
   if (!stopped) for (let index = 0; index < selected.urls.length; index++) {
     const url = selected.urls[index]
     validatePublicResearchSourceUrl(url)
+    if (plan.mode === 'LIVE') assertPublicResearchCaptureAccess(plan.sourceAccess, [url])
     await perform({ category: 'WEBSITE', inputIndex: index, descriptor: { method: 'GET', url }, run: async (_options, limits) => {
       const at = new Date().toISOString()
       let material, transport
@@ -180,10 +209,11 @@ export const executePublicResearchOperations = async ({ context, execution, rese
         if (transport.bytesRead > limits.maxResponseBytes) publicResearchFailure('PUBLIC_RESEARCH_LIMIT_EXCEEDED')
       } else {
         const acquired = await execution.acquireWebsite({ websiteUrl: url, acquiredAt: at, acquisitionProfile: execution.configuration.coverage,
-          recordSourceCapture: true, researchTransport: limits })
+          recordSourceCapture: true, retainOriginalBytes: true, researchTransport: limits,
+          acquisitionIdentity: { runId: context.runId, attemptId: context.executionAttemptId, inputIndex: index } })
         transport = acquired.transportReceipt
-        const { transportReceipt: _receipt, ...original } = acquired
-        material = original
+        // Keep the acquired object identity used by the existing retained-byte owner.
+        material = acquired
       }
       captures.set(url, material)
       return { transport, outcome: selected.limitReached && index === selected.urls.length - 1 ? 'PARTIAL' : 'SUCCEEDED',
@@ -219,17 +249,15 @@ const executeCoverageFixtureOperations = async ({ context, execution, reserve, c
   let operationStarted = started
   const remaining = () => Math.floor(Math.min(plan.limits.maxElapsedMs - (performance.now() - started), Date.parse(plan.expiresAt) - Date.now()))
   context.assertPublicResearchDeadline = () => { if (remaining() <= 0) publicResearchFailure('PUBLIC_RESEARCH_LIMIT_EXCEEDED') }
-  const traversal = await acquirePublicResearchFixturePages({ mode: 'PROVIDER_FREE_FIXTURE', startingUrl: asset.pages[0].url,
-    approvedUrls: asset.pages.map(page => page.url), researchSource: asset.pages[0].researchSource,
-    acquisitionProfile: execution.configuration.coverage,
-    acquisitionIdentity: { runId: context.runId, attemptId: context.executionAttemptId, inputIndex: 0 },
-    limits: { ...asset.limits, maxElapsedMs: Math.min(asset.limits.maxElapsedMs, Math.max(1, remaining())) },
-    lifecycle: {
+  // Preserve the earlier v2 website worker; v3 execution is retired above.
+  const lifecycle = {
       reserve: async page => {
         operationStarted = performance.now()
         await assertActive()
         context.assertPublicResearchDeadline()
-        await reserve({ category: 'WEBSITE', inputIndex: page.ordinal, requestDescriptor: { method: 'GET', url: page.url } })
+        const expected = asset.pages[page.ordinal]
+        if (!expected || expected.url !== page.url) publicResearchFailure('PUBLIC_RESEARCH_TARGET_UNAPPROVED')
+        await reserve({ category: expected.category, inputIndex: page.ordinal, requestDescriptor: { method: 'GET', url: page.url } })
         try { await assertActive(); context.assertPublicResearchDeadline() }
         catch (error) {
           await complete(page.ordinal, { outcome: 'FAILED', failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null })
@@ -240,7 +268,8 @@ const executeCoverageFixtureOperations = async ({ context, execution, reserve, c
         context.assertPublicResearchDeadline()
         const page = asset.pages.find(page => page.url === options.websiteUrl)
         if (!page) publicResearchFailure('PUBLIC_RESEARCH_TARGET_UNAPPROVED')
-        return acquireWebsiteFixtureEvidence({ ...options, html: page.html, researchSource: page.researchSource })
+        const material = await acquireWebsiteFixtureEvidence({ ...options, html: page.html, researchSource: page.researchSource })
+        return material
       },
       complete: async (page, material, transport) => {
         await complete(page.ordinal, { outcome: material ? 'SUCCEEDED' : 'FAILED',
@@ -249,10 +278,18 @@ const executeCoverageFixtureOperations = async ({ context, execution, reserve, c
           ...(material ? { capture: { sourceId: material.source.sourceId, contentHash: material.source.contentHash,
             evidenceObjectCount: material.evidenceObjects.length } } : {}) })
       },
-    } })
+  }
+  const websitePages = asset.pages.filter(page => page.category === 'WEBSITE')
+  const traversal = await acquirePublicResearchFixturePages({ mode: 'PROVIDER_FREE_FIXTURE', startingUrl: websitePages[0].url,
+    approvedUrls: websitePages.map(page => page.url), researchSource: websitePages[0].researchSource,
+    acquisitionProfile: execution.configuration.coverage,
+    acquisitionIdentity: { runId: context.runId, attemptId: context.executionAttemptId, inputIndex: 0 },
+    limits: { ...asset.limits, maxPages: websitePages.length, maxElapsedMs: Math.min(asset.limits.maxElapsedMs, Math.max(1, remaining())) }, lifecycle })
+  const materials = [...traversal.materials]
+  const stopped = traversal.outcome !== 'COMPLETE'
   await assertActive()
-  context.publicResearchCaptures = new Map(traversal.materials.map(material => [material.source.url, material]))
+  context.publicResearchCaptures = new Map(materials.map(material => [material.source.url, material]))
   context.publicResearchExecutionElapsedMs = Math.max(0, Math.ceil(performance.now() - started))
-  context.publicResearchMaySave = traversal.materials.length > 0
-  return { captures: context.publicResearchCaptures, stopped: traversal.outcome !== 'COMPLETE' }
+  context.publicResearchMaySave = materials.length > 0 && (!stopped || plan.partialSave === 'PRESERVE_PENDING')
+  return { captures: context.publicResearchCaptures, stopped }
 }

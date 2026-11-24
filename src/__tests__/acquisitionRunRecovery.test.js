@@ -143,8 +143,8 @@ describe('native stopped-worker recovery owner (offline dependencies, not real p
     await expect(recoverStoppedAcquisitionRun({ ...args, dryRun: true })).resolves.toMatchObject({ status: 'RECOVERY_DRY_RUN_PASS' })
     expect(auditService.log).not.toHaveBeenCalled(); expect(RuntimeAcquisitionRun.collection.updateOne).not.toHaveBeenCalled()
   })
-  test('v2 reaches its explicit recovery refusal before witness processing or mutation', async () => {
-    state.row.contractVersion = 'public-research-run.v2'
+  test.each(['v2', 'v3'])('%s reaches its explicit recovery refusal before witness processing or mutation', async version => {
+    state.row.contractVersion = `public-research-run.${version}`
     const before = { row: JSON.stringify(state.row), auditCount: state.audits.size }
     await expect(recoverStoppedAcquisitionRun(args)).rejects.toMatchObject({ status: 422,
       details: { reason: 'ACQUISITION_RECOVERY_VERSION_UNSUPPORTED' } })

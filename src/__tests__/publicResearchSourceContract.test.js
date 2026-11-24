@@ -1,4 +1,5 @@
 import { jest, test, expect, afterEach } from '@jest/globals'
+import { createHash } from 'node:crypto'
 import { buildWebsiteDiscoveryEvidenceFromDecodedHtml, acquireWebsiteDiscoveryEvidence,
   buildDiscoverySourceRegistry, normalizeDiscoveryEvidenceObjects } from '../services/discoveryIntelligenceService.js'
 import { projectPublicResearchSource, assertPublicResearchSourcePairs } from '../services/publicResearchSourceContract.js'
@@ -128,8 +129,21 @@ test('invalid source mode is rejected before DNS or transport', async () => {
   expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
 })
 
-test('refuses unsupported heading/body normalization instead of inventing a support span', () => {
+test('a unique short heading/body retains exact support before source provenance is attached', () => {
   const row = { ...coverageSources[0], html: '<html><h1>Synthetic company</h1><p>The self-authored company fixture describes workflow monitoring services for a controlled research check.</p></html>' }
+  const value = build(row)
+  const capture = '  Synthetic company  The self-authored company fixture describes workflow monitoring services for a controlled research check.  '
+  expect(value.evidenceObjects.length).toBeGreaterThan(0)
+  for (const item of value.evidenceObjects) {
+    const support = item.evidenceSupport
+    expect(capture.slice(support.start, support.end)).toBe(support.exactExcerpt)
+    expect(support.excerptHash).toBe('sha256:' + createHash('sha256').update(support.exactExcerpt).digest('hex'))
+  }
+})
+
+test('refuses genuinely ambiguous repeated body text instead of inventing a support span', () => {
+  const repeated = 'The self-authored company fixture describes workflow monitoring services for a controlled research check.'
+  const row = { ...coverageSources[0], html: '<p>' + repeated + '</p><p>' + repeated + '</p>' }
   expect(() => build(row)).toThrow('Public-source provenance requires exact support for every candidate.')
 })
 

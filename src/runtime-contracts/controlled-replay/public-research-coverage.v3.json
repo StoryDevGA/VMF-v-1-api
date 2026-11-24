@@ -1,0 +1,84 @@
+{
+  "fixtureId": "controlled-public-research.v3",
+  "fixtureVersion": 3,
+  "provider": "SELF_AUTHORED_FIXTURE",
+  "pages": [
+    {
+      "category": "WEBSITE",
+      "url": "https://coverage.example/",
+      "publisher": "Synthetic company",
+      "html": "<html><p>The self-authored company fixture describes workflow monitoring services for a controlled research check.</p><a href=\"/about\">About this fixture</a></html>",
+      "researchSource": {
+        "mode": "PROVIDER_FREE_FIXTURE",
+        "provider": "SELF_AUTHORED_FIXTURE",
+        "fixtureId": "public-research-coverage.fixture.v1",
+        "category": "WEBSITE",
+        "publisher": "Synthetic company",
+        "publishedAt": null,
+        "permittedInterpretation": "This is the recorded wording of a self-authored synthetic source.",
+        "prohibitedInterpretation": "Do not infer live access, authenticity, adoption or customer outcomes.",
+        "limitations": "Synthetic fixture only. Publication time and current public accuracy are unknown."
+      }
+    },
+    {
+      "category": "WEBSITE",
+      "url": "https://coverage.example/about",
+      "publisher": "Synthetic company",
+      "html": "<html><p>This second self-authored page describes the synthetic team and its example support process. It is not a real company claim.</p></html>",
+      "researchSource": {
+        "mode": "PROVIDER_FREE_FIXTURE",
+        "provider": "SELF_AUTHORED_FIXTURE",
+        "fixtureId": "public-research-coverage.fixture.v1",
+        "category": "WEBSITE",
+        "publisher": "Synthetic company",
+        "publishedAt": null,
+        "permittedInterpretation": "This is the recorded wording of a self-authored synthetic source.",
+        "prohibitedInterpretation": "Do not infer live access, authenticity, adoption or customer outcomes.",
+        "limitations": "Synthetic fixture only. Publication time and current public accuracy are unknown."
+      }
+    },
+    {
+      "category": "GITHUB",
+      "url": "https://code.example/organisation/project",
+      "publisher": "Synthetic repository author",
+      "html": "<html><p>This self-authored repository fixture describes an example monitoring library. It proves no adoption, customer outcome or real GitHub access.</p></html>",
+      "researchSource": {
+        "mode": "PROVIDER_FREE_FIXTURE",
+        "provider": "SELF_AUTHORED_FIXTURE",
+        "fixtureId": "public-research-coverage.fixture.v1",
+        "category": "GITHUB",
+        "publisher": "Synthetic repository author",
+        "publishedAt": null,
+        "permittedInterpretation": "This is the recorded wording of a self-authored synthetic source.",
+        "prohibitedInterpretation": "Do not infer live access, authenticity, adoption or customer outcomes.",
+        "limitations": "Synthetic fixture only. Publication time and current public accuracy are unknown."
+      }
+    },
+    {
+      "category": "NEWS",
+      "url": "https://news.example/reports/project",
+      "publisher": "Synthetic news author",
+      "html": "<html><p>This self-authored news fixture attributes an example announcement to a fictional company. It is not independent verification of any commercial outcome.</p></html>",
+      "researchSource": {
+        "mode": "PROVIDER_FREE_FIXTURE",
+        "provider": "SELF_AUTHORED_FIXTURE",
+        "fixtureId": "public-research-coverage.fixture.v1",
+        "category": "NEWS",
+        "publisher": "Synthetic news author",
+        "publishedAt": null,
+        "permittedInterpretation": "This is the recorded wording of a self-authored synthetic source.",
+        "prohibitedInterpretation": "Do not infer live access, authenticity, adoption or customer outcomes.",
+        "limitations": "Synthetic fixture only. Publication time and current public accuracy are unknown."
+      }
+    }
+  ],
+  "limits": {
+    "maxPages": 4,
+    "maxDepth": 1,
+    "maxLinks": 20,
+    "maxPageBytes": 320000,
+    "maxTotalBytes": 960000,
+    "maxRequestMs": 6000,
+    "maxElapsedMs": 18000
+  }
+}

@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { captureAuthorizationSchema } from './publicResearchSourceAccessContract.js'
+import { validateSourceCapture } from './sourceEvidenceContract.js'
 
 export const ORIGINAL_REFERENCE_VERSION = 'evidence-original-reference.v1'
 export const ORIGINAL_CHUNK_BYTES = 256 * 1024
@@ -13,7 +15,11 @@ const date = z.string().datetime({ precision: 3 }).refine(value => Number.isFini
 export const originalInputKindSchema = z.enum(['PUBLIC_URL', 'UPLOADED_FILE', 'EMAIL_TEXT', 'EMAIL_ATTACHMENT'])
 export const originalPolicyReferenceSchema = z.object({ policyId: z.literal('FS-006'), policyVersion: z.literal('0.2'),
   effectiveEnvironment: z.literal('DEVELOPMENT_TEST'), effectiveDate: z.literal('2026-11-19'), policyHash: hash,
-  retentionDays: z.literal(30) }).strict()
+  retentionDays: z.literal(30), nativeResearch: z.object({ grant: captureAuthorizationSchema,
+    capture: z.unknown().transform((value, context) => {
+      try { return validateSourceCapture(value) }
+      catch { context.addIssue({ code: 'custom', message: 'Invalid recorded source capture' }); return z.NEVER }
+    }) }).strict().optional() }).strict()
 export const originalBindingSchema = z.object({ customerId: id, tenantId: id, runtimeInstanceId: id,
   runtimeInstanceKey: text(160), revisionNumber: z.number().int().positive().safe(), sourceId: text(240),
   sourceContentHash: hash.nullable(), sourceLocator: text(2000) }).strict()
@@ -46,6 +52,22 @@ const plain = (value, seen = new Set(), depth = 0) => {
       && Object.hasOwn(descriptor, 'value') && plain(descriptor.value, seen, depth + 1)
   })
 }
+// Bind the recorded licence decision and capture to this exact original, without
+// requiring a short-lived provider release when an authorised user reads it later.
+export const nativeOriginalPolicyReference = ({ binding, inputKind, byteHash, grant, capture }) => {
+  const baseline = { policyId: 'FS-006', policyVersion: '0.2', effectiveEnvironment: 'DEVELOPMENT_TEST',
+    effectiveDate: '2026-11-19', retentionDays: 30, nativeResearch: { grant, capture } }
+  requireOriginal(inputKind === 'PUBLIC_URL' && grant.kind === 'PUBLISHER_TERMS'
+    && grant.decision === 'ALLOWED' && grant.legalStatus === 'CONFIRMED' && grant.retentionAllowed && grant.attribution
+    && grant.scope.customerId === binding.customerId && grant.scope.tenantId === binding.tenantId
+    && grant.url === binding.sourceLocator && capture.sourceId === binding.sourceId
+    && capture.originalContentHash === binding.sourceContentHash
+    && capture.captureReceipt.operation === 'WEBSITE_DECODED_TEXT_CAPTURE'
+    && capture.captureReceipt.runId && capture.captureReceipt.attemptId
+    && Date.parse(grant.recordedAt) <= Date.parse(capture.capturedAt)
+    && Date.parse(capture.capturedAt) < Date.parse(grant.reviewBy), 'NATIVE_POLICY_INVALID')
+  return originalPolicyReferenceSchema.parse({ ...baseline, policyHash: originalHash({ ...baseline, binding, inputKind, byteHash }) })
+}
 export const originalIdentity = ({ binding, inputKind, byteHash }) => `original_${originalHash({
   contractVersion: 'evidence-original-identity.v1', binding: Object.fromEntries(
     ['customerId', 'tenantId', 'runtimeInstanceId', 'runtimeInstanceKey', 'revisionNumber', 'sourceId'].map(key => [key, binding[key]])),
@@ -61,9 +83,15 @@ export const assertOriginalContentReference = (ref, { source, scope } = {}) => {
   const result = parsed.data
   requireOriginal(result.originalId === originalIdentity(result)
     && (result.inputKind === 'EMAIL_ATTACHMENT') === Boolean(result.parent), 'REFERENCE_INVALID')
+  if (result.policy.nativeResearch) {
+    const { grant, capture } = result.policy.nativeResearch
+    requireOriginal(result.policy.policyHash === nativeOriginalPolicyReference({ ...result, grant, capture }).policyHash, 'NATIVE_POLICY_INVALID')
+  }
   if (source !== undefined) requireOriginal(source && result.binding.sourceId === source.sourceId
     && result.binding.sourceContentHash === (source.contentHash ?? null)
     && result.binding.sourceLocator === originalSourceLocator(source), 'SOURCE_BINDING_INVALID')
+  if (source !== undefined && result.policy.nativeResearch) requireOriginal(
+    originalHash(result.policy.nativeResearch.capture) === originalHash(source.sourceCapture), 'SOURCE_BINDING_INVALID')
   if (scope !== undefined) for (const field of ['customerId', 'tenantId', 'runtimeInstanceId', 'runtimeInstanceKey', 'revisionNumber']) {
     if (scope[field] !== undefined) requireOriginal(String(result.binding[field]) === String(scope[field]), 'SCOPE_INVALID')
   }

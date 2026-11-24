@@ -2,8 +2,9 @@ import { afterEach, expect, jest, test } from '@jest/globals'
 import { performance } from 'node:perf_hooks'
 import { createHash } from 'node:crypto'
 const registration = await import('../constants/publicResearchFixtureBindings.js')
-const bindings = []
-jest.unstable_mockModule('../constants/publicResearchFixtureBindings.js', () => ({ ...registration, PUBLIC_RESEARCH_COVERAGE_BINDINGS: bindings }))
+const bindings = [], categoryBindings = []
+jest.unstable_mockModule('../constants/publicResearchFixtureBindings.js', () => ({ ...registration,
+  PUBLIC_RESEARCH_COVERAGE_BINDINGS: bindings, PUBLIC_RESEARCH_CATEGORY_BINDINGS: categoryBindings }))
 const env = await import('../config/env.js')
 jest.unstable_mockModule('../config/env.js', () => ({ default: { ...env.default, nodeEnv: 'test', appEnv: 'development' } }))
 const { loadCoverageFixture, verifyCoverageFixtureScope, buildCoverageFixturePlan } = await import('../services/publicResearchFixtureService.js')
@@ -11,18 +12,43 @@ const { executePublicResearchOperations } = await import('../services/publicRese
 const { readAcquiredWebsiteOriginal } = await import('../services/discoveryIntelligenceService.js')
 const { validatePublicResearchPlan, publicResearchSelectorSchema, publicResearchHash, publicResearchInputDescriptors,
   initialPublicResearchState, publicResearchLedgerHash, validatePublicResearchState, buildPublicResearchPlan,
-  publicResearchOperatingPolicySchema } = await import('../services/publicResearchContract.js')
+  publicResearchOperatingPolicySchema, buildPublicResearchOutcomes } = await import('../services/publicResearchContract.js')
 const actorUserId = '444444444444444444444444', now = new Date().toISOString()
 const runtime = { _id: '111111111111111111111111', customerId: '222222222222222222222222', tenantId: '333333333333333333333333',
   runtimeInstanceKey: 'synthetic-coverage', stateVersion: 'rsv2:11111111-1111-4111-8111-111111111111', updatedAt: now }
 const asset = await loadCoverageFixture()
+const categoryAsset = await loadCoverageFixture(registration.PUBLIC_RESEARCH_CATEGORY_FIXTURE)
 const configuration = { configurationVersion: '22222222-2222-4222-8222-222222222222', configurationHash: `sha256:${'a'.repeat(64)}`,
   basisStateVersion: runtime.stateVersion, basisUpdatedAt: now, coverage: 'STANDARD',
   settings: { startingUrls: [asset.pages[0].url], sources: ['WEBSITE'] } }
 const execution = () => ({ asset, configuration, plan: buildCoverageFixturePlan({ asset, configuration, runtimeInstance: runtime,
   actorUserId, requestKey: '33333333-3333-4333-8333-333333333333' }) })
 const context = () => ({ runId: '44444444-4444-4444-8444-444444444444', executionAttemptId: '55555555-5555-4555-8555-555555555555' })
-afterEach(() => { bindings.splice(0); jest.restoreAllMocks() })
+// Unit-only historical row constructor, not an executable application plan factory.
+const historicalCategoryPlan = () => {
+  const { planHash: _old, ...body } = execution().plan
+  const plan = { ...body, contractVersion: 'public-research-planner.v3',
+    selectedCategories: ['WEBSITE', 'GITHUB', 'NEWS'], fixture: registration.PUBLIC_RESEARCH_CATEGORY_FIXTURE,
+    limits: { ...body.limits, maxPages: 4, maxTotalBytes: categoryAsset.limits.maxTotalBytes } }
+  return { ...plan, planHash: publicResearchHash(plan) }
+}
+const historicalCategoryState = () => {
+  const plan = historicalCategoryPlan()
+  const operations = categoryAsset.pages.map((page, index) => {
+    const requestDescriptor = { method: 'GET', url: page.url }, contentHash = 'sha256:' + createHash('sha256').update(page.html).digest('hex')
+    return { category: page.category, inputIndex: index, ordinal: index, operationId: 'sha256:' + 'a'.repeat(64),
+      requestDescriptor, requestHash: publicResearchHash(requestDescriptor), reservedCostMicros: 0,
+      phase: 'RECORDED', startedAt: now, completedAt: now, outcome: 'SUCCEEDED',
+      receipt: { httpStatus: 200, transportOutcome: 'COMPLETE', bodyComplete: true, responseText: page.html,
+        responseTextHash: contentHash, bytesRead: Buffer.byteLength(page.html), elapsedMs: 1 },
+      capture: { sourceId: 'unit-source-' + index, contentHash, evidenceObjectCount: 1 } }
+  })
+  const state = { ...initialPublicResearchState(plan), operations, ledgerSequence: 8,
+    previousLedgerHash: 'sha256:' + 'b'.repeat(64), ledgerAuditId: '1'.repeat(24), ledgerAuditSignatureVersion: 1 }
+  state.ledgerHash = publicResearchLedgerHash(state)
+  return state
+}
+afterEach(() => { bindings.splice(0); categoryBindings.splice(0); jest.restoreAllMocks() })
 
 test('the exact byte-pinned manifest is separate from the one-page fixture and grants no scope', () => {
   expect(asset.pages).toHaveLength(2)
@@ -143,4 +169,39 @@ test.each(['not-url', 'https://['])('malformed policy URL %s returns the owned p
   policy.approvedStartingUrls[0] = value
   expect(build).toThrow(expect.objectContaining({ status: 409, code: 'CONFLICT',
     details: { reason: 'PUBLIC_RESEARCH_POLICY_UNAVAILABLE' } }))
+})
+test('v3 has its own four-slot contract and never inherits the v2 registration', () => {
+  const entry = { scope: { customerId: runtime.customerId, tenantId: runtime.tenantId, runtimeInstanceId: runtime._id },
+    revisionId: runtime.runtimeInstanceKey, actorUserId, manifestHash: registration.PUBLIC_RESEARCH_COVERAGE_FIXTURE.fixtureFileSha256 }
+  bindings.push(entry)
+  expect(() => verifyCoverageFixtureScope({ runtimeInstance: runtime, actorUserId, fixture: registration.PUBLIC_RESEARCH_CATEGORY_FIXTURE })).toThrow()
+  categoryBindings.push({ ...entry, manifestHash: registration.PUBLIC_RESEARCH_CATEGORY_FIXTURE.fixtureFileSha256 })
+  expect(() => verifyCoverageFixtureScope({ runtimeInstance: runtime, actorUserId, fixture: registration.PUBLIC_RESEARCH_CATEGORY_FIXTURE })).not.toThrow()
+  const plan = historicalCategoryPlan()
+  expect(() => validatePublicResearchPlan(plan)).not.toThrow()
+  expect(publicResearchInputDescriptors(plan).map(input => [input.kind, input.inputIndex])).toEqual([['WEBSITE', 0], ['WEBSITE', 1], ['WEBSITE', 2], ['WEBSITE', 3]])
+  const { planHash: _old, ...body } = { ...plan, contractVersion: 'public-research-planner.v2' }
+  expect(() => validatePublicResearchPlan({ ...body, planHash: publicResearchHash(body) })).toThrow()
+})
+test('retired v3 cannot be planned or executed, even through the exported worker directly', async () => {
+  expect(() => buildCoverageFixturePlan({ asset: categoryAsset, configuration, runtimeInstance: runtime,
+    actorUserId, requestKey: '66666666-6666-4666-8666-666666666666' })).toThrow(expect.objectContaining({
+    details: { reason: 'PUBLIC_RESEARCH_FIXTURE_RETIRED' } }))
+  const reserve = jest.fn(), complete = jest.fn(), assertActive = jest.fn()
+  await expect(executePublicResearchOperations({ context: context(), execution: { plan: historicalCategoryPlan() },
+    reserve, complete, assertActive })).rejects.toMatchObject({ details: { reason: 'PUBLIC_RESEARCH_FIXTURE_RETIRED' } })
+  expect(reserve).not.toHaveBeenCalled(); expect(complete).not.toHaveBeenCalled(); expect(assertActive).not.toHaveBeenCalled()
+})
+test.each(['slot', 'category', 'body', 'mapping', 'bytes'])('historical v3 reader rejects forged %s receipt data without execution', kind => {
+  const state = historicalCategoryState(), operations = state.operations
+  expect(() => validatePublicResearchState(state)).not.toThrow()
+  const row = { inputs: publicResearchInputDescriptors(state.plan), publicResearch: state }
+  expect(buildPublicResearchOutcomes(row, true).map(outcome => outcome.status)).toEqual(['SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED', 'SUCCEEDED'])
+  if (kind === 'slot') operations[3].inputIndex = 2
+  if (kind === 'category') operations[2].category = 'WEBSITE'
+  if (kind === 'body') operations[3].requestDescriptor.method = 'POST'
+  if (kind === 'mapping') operations[2].mapping = { snippet: 'Not an original' }
+  if (kind === 'bytes') operations[2].receipt.bytesRead = 0
+  state.ledgerHash = publicResearchLedgerHash(state)
+  expect(() => validatePublicResearchState(state)).toThrow()
 })

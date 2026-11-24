@@ -10,7 +10,7 @@ import AuditLog from '../models/AuditLog.js'
 import auditService from './auditService.js'
 import { getRuntimeInstance, assertRuntimePermission } from './runtimeInstanceService.js'
 import { resolveOriginalFixturePolicy } from '../config/evidenceOriginalContentPolicy.js'
-import { readAcquiredWebsiteOriginal, readAcquiredDocumentOriginal } from './discoveryIntelligenceService.js'
+import { readAcquiredWebsiteOriginal, readAcquiredDocumentOriginal, ordinaryWebsiteCaptureText } from './discoveryIntelligenceService.js'
 import { assertOriginalContentReference, originalByteHash, originalHash, originalIdentity, originalSourceLocator,
   decodeOriginalInput, originalError, requireOriginal, ORIGINAL_CHUNK_BYTES } from './evidenceOriginalContentContract.js'
 
@@ -24,7 +24,7 @@ const transaction = async work => {
   catch (error) { if (error.status && error.code) throw error; throw originalError('UNCONFIRMED', 503) }
   finally { await session.endSession() }
 }
-const requireIndexes = async () => {
+export const requireOriginalContentIndexes = async () => {
   for (const [model, required] of [[Content, 'unique_evidence_original_identity'], [Content, 'unique_scoped_original_source'],
     [Chunk, 'unique_scoped_original_chunk'], [Receipt, 'unique_scoped_original_request'], [Receipt, 'unique_original_request_receipt']]) {
     let indexes
@@ -57,7 +57,11 @@ const assertAcquiredSource = (source, expected, sourceType = 'WEBSITE') => {
     contentHash: source.contentHash, locator: originalSourceLocator(source), sourceCapture: source.sourceCapture })
     === originalHash(expected), 'ACQUISITION_BINDING_INVALID')
 }
-const policyFor = (args, ref, action) => {
+const policyFor = async (args, ref, action, session = null) => {
+  if (ref.policy?.nativeResearch || args.nativePublicResearch) {
+    const { resolveNativeOriginalPolicy } = await import('./publicResearchOriginalRetentionService.js')
+    return resolveNativeOriginalPolicy({ args, ref, action, session })
+  }
   const policy = resolveOriginalFixturePolicy({ actorUserId: args.actorUserId, binding: ref.binding, inputKind: ref.inputKind, byteHash: ref.byteHash })
   requireOriginal(policy.profile[action] === true, action === 'retain' ? 'RETENTION_DENIED' : 'ACCESS_DENIED', 403)
   return policy
@@ -190,14 +194,14 @@ export const captureAcquiredDocumentOriginalContent = args => {
 }
 
 export const captureEvidenceOriginalContent = args => guarded(args, async () => {
-  await requireIndexes()
+  await requireOriginalContentIndexes()
   const input = decodeOriginalInput(args.payload.input), runtime = await load(args, null, 'VMF_UPDATE')
   const source = sourceFor(runtime, args.sourceId), binding = bindingFor(runtime, source)
   assertAcquiredSource(source, args.acquiredDocumentBinding ?? args.acquiredWebsiteBinding, args.acquiredDocumentBinding ? 'UPLOADED_DOCUMENT' : 'WEBSITE')
   const requestHash = originalHash({ actorUserId: String(args.actorUserId), sourceId: args.sourceId, requestKey: args.payload.requestKey,
     expectedStateVersion: args.payload.expectedStateVersion, expectedUpdatedAt: args.payload.expectedUpdatedAt,
     inputKind: input.inputKind, byteHash: input.byteHash, parent: input.parent, previousOriginalId: args.payload.previousOriginalId ?? null })
-  const prepared = { binding, ...input }, initialPolicy = policyFor(args, prepared, 'retain')
+  const prepared = { binding, ...input }, initialPolicy = await policyFor(args, prepared, 'retain')
   if (input.inputKind === 'PUBLIC_URL') requireOriginal(input.byteLength <= 320000 && source.sourceType === 'WEBSITE', 'INPUT_INVALID', 422)
   if (input.inputKind === 'UPLOADED_FILE') requireOriginal(source.sourceType === 'UPLOADED_DOCUMENT'
     && (input.byteLength <= 2_500_000 || /\.pptx$/i.test(binding.sourceLocator)), 'SIZE_INVALID', 422)
@@ -228,7 +232,7 @@ export const captureEvidenceOriginalContent = args => guarded(args, async () => 
     before: async session => {
       const current = await load(args, session, 'VMF_UPDATE'), actualSource = sourceFor(current, args.sourceId)
       assertAcquiredSource(actualSource, args.acquiredDocumentBinding ?? args.acquiredWebsiteBinding, args.acquiredDocumentBinding ? 'UPLOADED_DOCUMENT' : 'WEBSITE')
-      const requestPolicy = policyFor(args, { ...prepared, binding: bindingFor(current, actualSource) }, 'retain')
+      const requestPolicy = await policyFor(args, { ...prepared, binding: bindingFor(current, actualSource) }, 'retain', session)
       requireOriginal(requestPolicy.generation === initialPolicy.generation, 'POLICY_CHANGED')
       const existing = await Receipt.findOne(receiptFilter).session(session).lean()
       if (existing) {
@@ -293,7 +297,7 @@ export const captureEvidenceOriginalContent = args => guarded(args, async () => 
       return null
     },
     after: async (session, updated, rootAudit) => {
-      const currentPolicy = policyFor(args, prepared, 'retain')
+      const currentPolicy = await policyFor(args, prepared, 'retain', session)
       requireOriginal(currentPolicy.generation === initialPolicy.generation, 'POLICY_CHANGED')
       const audit = await signed(args, updated, auditService.AUDIT_ACTIONS.EVIDENCE_ORIGINAL_CAPTURED,
         captureDiff(updated, 'ATTACHED_ORIGINAL', rootAudit), session)
@@ -334,7 +338,7 @@ const performOriginalRead = async args => {
   requireOriginal(typeof args.purpose === 'string' && args.purpose === args.purpose.trim()
 // eslint-disable-next-line no-control-regex -- Intentionally reject C0 controls and DEL in evidence metadata.
     && args.purpose.length >= 1 && args.purpose.length <= 1000 && !/[\u0000-\u001f\u007f]/.test(args.purpose), 'PURPOSE_REQUIRED', 422)
-  await requireIndexes()
+  await requireOriginalContentIndexes()
   let generation, reference
   const result = await transaction(async session => {
     const runtime = await load(args, session, 'VMF_VIEW')
@@ -350,7 +354,7 @@ const performOriginalRead = async args => {
       'SOURCE_BINDING_INVALID', 503)
     assertOriginalContentReference(ref, { source: native[0], scope: bindingFor(runtime, source) })
     requireOriginal(originalHash(native[0].originalContentRef) === originalHash(ref), 'SOURCE_BINDING_INVALID', 503)
-    const policy = policyFor(args, ref, 'read'); generation = policy.generation; reference = ref
+    const policy = await policyFor(args, ref, 'read', session); generation = policy.generation; reference = ref
     requireOriginal(Date.now() < new Date(record.retentionDeadline).getTime(), 'EXPIRED', 403)
     const buffer = await readBytes(record, session)
     const captured = await Receipt.findOne({ ...scopeFor(runtime), sourceId: args.sourceId,
@@ -360,28 +364,37 @@ const performOriginalRead = async args => {
     const fenced = await Content.updateOne({ _id: record._id, controlVersion: record.controlVersion, readVersion: record.readVersion,
       deletionState: 'RETAINED' }, { $set: { readVersion: record.readVersion + 1, lastReadAt: new Date() } }, { session })
     requireOriginal(fenced.modifiedCount === 1, 'READ_STALE')
-    requireOriginal(policyFor(args, ref, 'read').generation === generation && Date.now() < new Date(record.retentionDeadline).getTime(), 'POLICY_CHANGED')
+    requireOriginal((await policyFor(args, ref, 'read', session)).generation === generation && Date.now() < new Date(record.retentionDeadline).getTime(), 'POLICY_CHANGED')
     const audit = await signed(args, runtime, auditService.AUDIT_ACTIONS.EVIDENCE_ORIGINAL_READ,
       { originalId: ref.originalId, referenceHash: originalHash(ref), sourceId: args.sourceId, byteHash: ref.byteHash,
         declaredPurpose: args.purpose, serverDate: new Date().toISOString(), outcome: 'AUTHORIZED_BYTES_PREPARED',
         controlVersion: record.controlVersion, readFence: record.readVersion + 1, observedStateVersion: runtime.stateVersion }, session)
-    requireOriginal(policyFor(args, ref, 'read').generation === generation, 'POLICY_CHANGED')
-    return { originalContentRef: ref, availability: 'AVAILABLE_DEV_TEST_FIXTURE', auditId: String(audit._id),
+    requireOriginal((await policyFor(args, ref, 'read', session)).generation === generation, 'POLICY_CHANGED')
+    let capturedText
+    if (ref.policy.nativeResearch && !args.includeBytes) {
+      const capture = ref.policy.nativeResearch.capture, html = new TextDecoder().decode(buffer)
+      requireOriginal(originalByteHash(Buffer.from(html)) === capture.originalContentHash, 'DECODED_CONTENT_INVALID', 503)
+      capturedText = ordinaryWebsiteCaptureText(html)
+      requireOriginal(capturedText.length === capture.textLength && capturedText.length <= 80000
+        && originalByteHash(Buffer.from(capturedText)) === capture.captureTextHash, 'CAPTURE_TEXT_INVALID', 503)
+    }
+    return { originalContentRef: ref, availability: ref.policy.nativeResearch ? 'AVAILABLE_DEV_TEST' : 'AVAILABLE_DEV_TEST_FIXTURE',
+      observedStateVersion: runtime.stateVersion, ...(capturedText === undefined ? {} : { capturedText }), auditId: String(audit._id),
       ...(args.includeBytes ? { buffer } : {}) }
   })
-  try { requireOriginal(policyFor(args, reference, 'read').generation === generation, 'POLICY_CHANGED') }
+  try { requireOriginal((await policyFor(args, reference, 'read')).generation === generation, 'POLICY_CHANGED') }
   catch { throw Object.assign(originalError('READ_UNCONFIRMED', 503), { details: { originalOperationCommitted: true } }) }
   return result
 }
 export const readEvidenceOriginalContent = args => guarded(args, () => performOriginalRead(args))
 
 export const readEvidenceOriginalRequest = args => guarded(args, async () => {
-  await requireIndexes()
+  await requireOriginalContentIndexes()
   const recovered = await transaction(async session => {
     const runtime = await load(args, session, 'VMF_VIEW')
     const receipt = await Receipt.findOne({ ...scopeFor(runtime), sourceId: args.sourceId, requestKey: args.requestKey }).session(session).lean()
     requireOriginal(receipt, 'REQUEST_MISSING', 404)
-    policyFor(args, receipt.reference, 'read')
+    await policyFor(args, receipt.reference, 'read', session)
     await verifyReceipt(receipt, runtime, args, session)
     return publicReceipt(receipt, true)
   })

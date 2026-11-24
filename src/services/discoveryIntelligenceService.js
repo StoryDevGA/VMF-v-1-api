@@ -1272,7 +1272,7 @@ const websiteMetaDescription = (tag) => {
 }
 
 // Retain source-authored metadata in future ordinary captures, at its tag position.
-const ordinaryWebsiteCaptureText = (html) => stripHtmlToText(html.replace(/<meta\b[^>]*>/gi, tag => {
+export const ordinaryWebsiteCaptureText = (html) => stripHtmlToText(html.replace(/<meta\b[^>]*>/gi, tag => {
   const description = websiteMetaDescription(tag)
   return description === undefined ? tag : ` ${description} `
 }), true)
@@ -1376,14 +1376,17 @@ const extractHtmlSegments = (html, { acquisitionProfile, recordSourceCapture = f
   const captureText = recordedCaptureText ?? stripHtmlToText(sourceHtml)
   const { contexts, bodyText: remainingText } = recordSourceCapture
     ? extractLongWebsiteContexts(sourceHtml, captureText, profileLimits, ordinary) : { contexts: [], bodyText: captureText }
+  // Body candidates must not bridge description text omitted from their input.
+  const bodyHtml = ordinary ? sourceHtml.replace(/<meta\b[^>]*>/gi,
+    tag => websiteMetaDescription(tag) === undefined ? tag : '\n') : sourceHtml
   const bodyText = recordedCaptureText === undefined ? remainingText
     : contexts.slice(0, profileLimits.maxEvidenceObjects).reduce((text, segment) =>
-      text.replace(segment.exactSegment, '\n'.repeat(segment.exactSegment.length)), textOf(sourceHtml))
+      text.replace(segment.exactSegment, '\n'.repeat(segment.exactSegment.length)), textOf(bodyHtml))
   const bodySegments = bodyText
     .split(/[.!?\n\r]+/)
-    .map(sanitizeFact)
-    .filter((segment) => segment.length >= 24 && segment.length <= 260)
-    .filter(isGovernedDiscoveryEvidenceFact)
+    .map(raw => ({ text: sanitizeFact(raw), ...(ordinary ? { supportText: raw.trim() } : {}) }))
+    .filter(segment => segment.text.length >= 24 && segment.text.length <= 260)
+    .filter(segment => isGovernedDiscoveryEvidenceFact(segment.text))
 
   const segments = [
     ...contexts,
@@ -1392,7 +1395,7 @@ const extractHtmlSegments = (html, { acquisitionProfile, recordSourceCapture = f
     description ? { kind: 'description', text: description,
       ...(recordedCaptureText !== undefined ? { supportText: descriptionText } : {}) } : null,
     ...headingMatches,
-    ...bodySegments.slice(0, profileLimits.maxCandidateSegments).map((text) => ({ kind: 'body', text })),
+    ...bodySegments.slice(0, profileLimits.maxCandidateSegments).map(segment => ({ kind: 'body', ...segment })),
   ].filter(Boolean)
     .filter((segment) => isGovernedDiscoveryEvidenceFact(segment.text))
 

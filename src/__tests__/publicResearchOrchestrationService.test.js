@@ -1,3 +1,4 @@
+import { assessPublicResearchSourceAccess } from '../services/publicResearchSourceAccessContract.js'
 import { expect, jest, test } from '@jest/globals'
 import { performance } from 'node:perf_hooks'
 import { executePublicResearchOperations } from '../services/publicResearchOrchestrationService.js'
@@ -8,7 +9,7 @@ import { acquireWebsiteDiscoveryEvidence } from '../services/discoveryIntelligen
 // network, database or native approval is supplied or proved by this suite.
 const url = 'https://research.example/'
 const create = ({ settings = {}, policy = {}, send, acquireWebsite } = {}) => {
-  const events = [], context = { row: { publicResearch: { operations: [] } }, runId: 'synthetic-run', executionAttemptId: 'synthetic-attempt' }
+  const events = [], context = { row: { publicResearch: { operations: [] } }, runId: '11111111-1111-4111-8111-111111111111', executionAttemptId: '22222222-2222-4222-8222-222222222222' }
   const search = { query: 'site:research.example workflow', request_id: 'synthetic-request',
     results: [{ url, title: 'Synthetic public website', content: 'Discovery only', score: 0.5 }], response_time: 0.001, usage: { credits: 1 } }
   const execution = { configuration: { configurationVersion: '11111111-1111-4111-8111-111111111111',
@@ -28,6 +29,18 @@ const create = ({ settings = {}, policy = {}, send, acquireWebsite } = {}) => {
       evidenceObjects: [{ evidenceObjectId: 'original-1' }], transportReceipt: { httpStatus: 200, transportOutcome: 'COMPLETE',
         bodyComplete: true, responseText: 'original', responseTextHash: sourceEvidenceHash('original'), bytesRead: 8 } }
   })) }
+  execution.plan.sourceAccess = assessPublicResearchSourceAccess({
+    configuration: { ...execution.configuration, settings: { ...execution.configuration.settings,
+      startingUrls: [...new Set([...execution.plan.startingUrls, ...execution.plan.approvedDiscoveryUrls])],
+      sources: execution.plan.selectedCategories } },
+    scope: { customerId: '1'.repeat(24), tenantId: '2'.repeat(24) }, providerConfigured: true,
+    policy: { captureAuthorizations: [...new Set([...execution.plan.startingUrls, ...execution.plan.approvedDiscoveryUrls])].map(url => ({
+      owner: 'PRODUCT_GOVERNANCE', scope: { customerId: '1'.repeat(24), tenantId: '2'.repeat(24) }, url,
+      policyId: 'SELF_AUTHORED_UNIT_ONLY', policyVersion: '1', reference: 'Unit fixture only, no live permission',
+      kind: 'WRITTEN_CONSENT', decision: 'ALLOWED', legalStatus: 'CONFIRMED', retentionAllowed: true,
+      recordedAt: '2020-01-01T00:00:00.000Z', reviewBy: '2099-01-01T00:00:00.000Z',
+    })) },
+  })
   const reserve = jest.fn(async input => {
     events.push('reserve:' + input.category)
     const operation = { ...input, ordinal: context.row.publicResearch.operations.length, phase: 'DISPATCHING', receipt: null }
@@ -45,8 +58,8 @@ const create = ({ settings = {}, policy = {}, send, acquireWebsite } = {}) => {
 test('reserves and records search before capturing only the approved original once', async () => {
   const input = create()
   await executePublicResearchOperations(input)
-  expect(input.events).toEqual(['current', 'credential', 'reserve:SEARCH', 'search', 'commit:SEARCH',
-    'current', 'reserve:WEBSITE', 'website:' + url, 'commit:WEBSITE', 'current'])
+  expect(input.events).toEqual(['current', 'credential', 'reserve:SEARCH', 'current', 'search', 'commit:SEARCH',
+    'current', 'reserve:WEBSITE', 'current', 'website:' + url, 'commit:WEBSITE', 'current'])
   expect(input.execution.send).toHaveBeenCalledTimes(1)
   expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
   expect(input.execution.resolveCredential).toHaveBeenCalledTimes(1)
@@ -55,7 +68,7 @@ test('reserves and records search before capturing only the approved original on
   expect(input.context.row.publicResearch.operations[0]).toMatchObject({ outcome: 'SUCCEEDED', mapping: { classification: 'DISCOVERY_ONLY' } })
   expect(input.context.row.publicResearch.operations[0].capture).toBeUndefined()
   expect(input.context.row.publicResearch.operations[1]).toMatchObject({ capture: { sourceId: 'website_original', evidenceObjectCount: 1 } })
-  expect(input.context.publicResearchCaptures.get(url).transportReceipt).toBeUndefined()
+  expect(input.context.publicResearchCaptures.get(url).transportReceipt).toMatchObject({ bodyComplete: true })
 })
 
 test.each([429, 500])('preserves HTTP%s response and stops without a website or registry call', async status => {

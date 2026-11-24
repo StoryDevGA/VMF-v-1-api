@@ -1,7 +1,7 @@
 import { expect, test } from '@jest/globals'
 import fs from 'node:fs'
 import { assertOriginalContentReference, projectOriginalContentReference, decodeOriginalInput, originalByteHash,
-  originalHash, originalIdentity, ORIGINAL_CHUNK_BYTES } from '../services/evidenceOriginalContentContract.js'
+  originalHash, originalIdentity, nativeOriginalPolicyReference, ORIGINAL_CHUNK_BYTES } from '../services/evidenceOriginalContentContract.js'
 import { resolveOriginalFixturePolicy } from '../config/evidenceOriginalContentPolicy.js'
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/evidenceOriginalContentFixture.json', import.meta.url), 'utf8'))
 const binding = { customerId: '111111111111111111111111', tenantId: '222222222222222222222222',
@@ -58,4 +58,46 @@ test('explicit trusted Dev/Test profile is required; a caller cannot activate cu
 })
 test('chunk ceiling represents the existing forty-megabyte upload ceiling within 160 bounded chunks', () => {
   expect(Math.ceil(40000000 / ORIGINAL_CHUNK_BYTES)).toBeLessThanOrEqual(160)
+})
+
+const nativeReference = () => {
+  const ref = make('PUBLIC_URL')
+  ref.binding = { ...binding, sourceLocator: 'https://unit.example/', sourceContentHash: originalByteHash(Buffer.from('unit html')) }
+  const capture = { contractVersion: 'source-capture.v1', sourceId: binding.sourceId,
+    originalContentHash: ref.binding.sourceContentHash, captureTextHash: originalByteHash(Buffer.from('unit text')), textLength: 9,
+    coordinateSystem: 'UTF16_CODE_UNIT', captureScope: 'NORMALIZED_EXTRACTED_TEXT_ONLY', adapter: 'website-html-fetch-v1',
+    extractionMethod: 'DECODED_HTML_STRIPPED_TEXT', capturedAt: '2026-11-24T12:00:00.000Z',
+    captureReceipt: { contractVersion: 'source-capture-receipt.v1', operation: 'WEBSITE_DECODED_TEXT_CAPTURE', status: 'SUCCEEDED',
+      runId: '11111111-1111-4111-8111-111111111111', attemptId: '22222222-2222-4222-8222-222222222222', inputIndex: 0 } }
+  const grant = { owner: 'PRODUCT_GOVERNANCE', scope: { customerId: binding.customerId, tenantId: binding.tenantId },
+    url: ref.binding.sourceLocator, policyId: 'UNIT_ONLY', policyVersion: '1', reference: 'Unit test only',
+    kind: 'PUBLISHER_TERMS', decision: 'ALLOWED', legalStatus: 'CONFIRMED', retentionAllowed: true,
+    recordedAt: '2026-11-24T11:00:00.000Z', reviewBy: '2026-11-24T13:00:00.000Z',
+    attribution: { publisher: 'Unit publisher', licenceUrl: 'https://unit.example/licence', statement: 'Unit attribution' } }
+  ref.policy = nativeOriginalPolicyReference({ ...ref, grant, capture })
+  ref.originalId = originalIdentity(ref)
+  return ref
+}
+test('native reference binds full authority and capture without changing legacy absence', () => {
+  const ref = nativeReference()
+  expect(assertOriginalContentReference(ref)).toEqual(ref)
+  expect(Buffer.byteLength(JSON.stringify(ref))).toBeLessThanOrEqual(8192)
+  expect(assertOriginalContentReference(make()).policy).not.toHaveProperty('nativeResearch')
+  const source = { sourceId: ref.binding.sourceId, contentHash: ref.binding.sourceContentHash,
+    sourceRef: ref.binding.sourceLocator, sourceCapture: ref.policy.nativeResearch.capture }
+  expect(assertOriginalContentReference(ref, { source })).toEqual(ref)
+  expect(() => assertOriginalContentReference(ref, { source: { ...source, sourceCapture: { ...source.sourceCapture, textLength: 10 } } })).toThrow()
+})
+test.each([
+  ref => { ref.policy.nativeResearch.grant.attribution.statement = 'Changed' },
+  ref => { ref.policy.nativeResearch.grant.url = 'https://other.example/' },
+  ref => { ref.policy.nativeResearch.grant.scope.tenantId = '4'.repeat(24) },
+  ref => { ref.policy.nativeResearch.grant.retentionAllowed = false },
+  ref => { ref.policy.nativeResearch.grant.reviewBy = ref.policy.nativeResearch.capture.capturedAt },
+  ref => { ref.policy.nativeResearch.capture.captureReceipt.runId = null },
+  ref => { ref.byteHash = originalByteHash(Buffer.from('changed')); ref.originalId = originalIdentity(ref) },
+  ref => { ref.policy.nativeResearch.capture.extra = true },
+])('rejects altered native certificate %#', mutate => {
+  const ref = nativeReference(); mutate(ref)
+  expect(() => assertOriginalContentReference(ref)).toThrow()
 })

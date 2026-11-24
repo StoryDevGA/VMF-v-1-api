@@ -1,3 +1,4 @@
+import { assessPublicResearchSourceAccess } from './publicResearchSourceAccessContract.js'
 import { CONTROLLED_REPLAY_BINDINGS, verifyProviderFreeSearchReceiptScope } from '../constants/controlledReplayBindings.js'
 import { resolveControlledReplayAcquisition, assertControlledReplayCurrent, PROVIDER_FREE_SEARCH_FIXTURE,
   loadProviderFreeSearchFixture, PUBLIC_RESEARCH_FIXTURE, assertPublicResearchFixtureExecution } from './controlledReplayAcquisitionService.js'
@@ -149,7 +150,22 @@ const view = async ({ runtime, configuration }, args, session) => {
     : configuration.basisStateVersion === basis.stateVersion && configuration.basisUpdatedAt === basis.updatedAt ? 'CURRENT_BASIS' : 'STALE_BASIS'
   const context = { runtime, configuration, basis, canEdit, currency }
   const fixtureStart = await fixtureStartFor(context, args, session)
-  return { contractVersion: 'public-research-configuration-read.v1', scope: scopeFor(runtime), basis, configuration,
+  const operatingPolicy = readPublicResearchOperatingPolicy()
+  const binding = operatingPolicy?.binding
+  const providerConfigured = Boolean(configuration && binding
+    && binding.customerId === String(runtime.customerId) && binding.tenantId === String(runtime.tenantId)
+    && binding.runtimeInstanceId === String(runtime.id) && binding.runtimeInstanceKey === runtime.runtimeInstanceKey
+    && binding.actorUserId === String(args.actorUserId) && binding.configurationVersion === configuration.configurationVersion
+    && binding.configurationHash === configuration.configurationHash && binding.basisStateVersion === basis.stateVersion
+    && binding.basisUpdatedAt === basis.updatedAt)
+  const sourceAccess = configuration ? assessPublicResearchSourceAccess({ configuration, policy: operatingPolicy,
+    scope: { customerId: String(runtime.customerId), tenantId: String(runtime.tenantId) }, editable: canEdit,
+    current: currency === 'CURRENT_BASIS', providerConfigured,
+    searchConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
+    environment: process.env.APP_ENV === 'development' || process.env.APP_ENV === 'test' ? 'DEVELOPMENT_TEST'
+      : process.env.APP_ENV === 'production' ? 'PRODUCTION' : 'UNVERIFIED',
+  }) : null
+  return { contractVersion: 'public-research-configuration-read.v1', scope: scopeFor(runtime), basis, configuration, sourceAccess,
     editable: canEdit, currency, availability: { ...researchAvailability({ configuration, basis, editable: canEdit, currency }),
       fixtureStart, ...(!fixtureStart.eligible ? { researchStart: await researchStartFor(context, args, session) } : {}) } }
 }

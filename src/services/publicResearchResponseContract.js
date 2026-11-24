@@ -239,14 +239,15 @@ const tavilyBody = z.object({ query: z.string().min(1).max(2000), request_id: id
   search_depth: z.literal('basic').optional(),
 })
 
-export const prepareTavilySearchRequest = args => {
+const prepareTavilyRequest = (args, legacyFixture = false) => {
   try {
     const input = z.object({ selector: researchConfigurationSelectorSchema, settings: researchSettingsSchema,
       approvedHostname: tavilyFixtureInput.shape.approvedHostname, approvedTerms: tavilyFixtureInput.shape.approvedTerms }).strict().parse(args)
     if (!input.settings.sources.includes('SEARCH')) fail()
     const hostname = new URL(publicUrl(input.settings.startingUrls[0])).hostname
     if (input.approvedHostname !== hostname) fail()
-    const query = [`site:${hostname}`, ...input.approvedTerms].join(' ')
+    const query = !legacyFixture && input.approvedTerms.length === 0
+      ? hostname : [`site:${hostname}`, ...input.approvedTerms].join(' ')
     const body = { query, search_depth: 'basic', topic: 'general', max_results: 4,
       include_domains: [hostname], include_domains_mode: 'restrict', auto_parameters: false,
       include_answer: false, include_raw_content: false, include_images: false,
@@ -254,12 +255,13 @@ export const prepareTavilySearchRequest = args => {
     return { hostname, query, body, descriptor: providerFixtureDescriptor('https://api.tavily.com/search', { method: 'POST', body }) }
   } catch { fail() }
 }
+export const prepareTavilySearchRequest = args => prepareTavilyRequest(args)
 export const prepareTavilyFixtureRequest = args => {
   try {
     const input = parseProviderInput(args, 'SEARCH', tavilyFixtureInput)
     if ((input.transportOutcome === 'TIMEOUT') !== (input.httpStatus === null)) fail()
-    return { input, ...prepareTavilySearchRequest({ selector: input.selector, settings: input.settings,
-      approvedHostname: input.approvedHostname, approvedTerms: input.approvedTerms }) }
+    return { input, ...prepareTavilyRequest({ selector: input.selector, settings: input.settings,
+      approvedHostname: input.approvedHostname, approvedTerms: input.approvedTerms }, true) }
   } catch { fail() }
 }
 

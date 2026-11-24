@@ -776,11 +776,64 @@ describe('ordinary capture support and owner lineage (offline)', () => {
     expect(row.evidenceSupport.end - row.evidenceSupport.start).toBe(row.evidenceSupport.exactExcerpt.length)
   })
 
-  test('metadata capture does not introduce metadata into existing body candidates', () => {
+  test('recorded body candidates do not bridge omitted description metadata', () => {
     const captured = product().evidenceObjects.filter(row => row.extractedFact.startsWith('Website body:'))
-    const legacy = product(html, { recordSourceCapture: false }).evidenceObjects.filter(row => row.extractedFact.startsWith('Website body:'))
-    expect(captured.map(row => row.extractedFact)).toEqual(legacy.map(row => row.extractedFact))
-    expect(captured.every(row => !row.extractedFact.includes(description))).toBe(true)
+    expect(captured.length).toBeGreaterThan(0)
+    for (const row of captured) {
+      expect(row.extractedFact).not.toContain(title)
+      expect(row.extractedFact).not.toContain(description)
+      const support = row.evidenceSupport
+      expect(support.start).toBeGreaterThan(captureText.indexOf(description) + description.length)
+      expect(captureText.slice(support.start, support.end)).toBe(support.exactExcerpt)
+      expect(support.excerptHash).toBe(hash(support.exactExcerpt))
+      expect(support.end - support.start).toBe(support.exactExcerpt.length)
+    }
+  })
+
+  test.each(['before', 'between', 'after'])('short body preserves exact support with description metadata %s the visible text', position => {
+    const titleText = 'Self authored access fixture', descriptionText = 'We provide workflow monitoring for engineering teams.'
+    const headingText = 'Workflow monitoring', paragraph = 'Engineering teams inspect recorded workflows before approving changes.'
+    const meta = '<meta name="description" content="' + descriptionText + '">'
+    const parts = ['<title>' + titleText + '</title>', '<h1>' + headingText + '</h1><p>' + paragraph + '</p>']
+    const insertion = position === 'before' ? 0 : position === 'between' ? 1 : 2
+    parts.splice(insertion, 0, meta)
+    const expectedParts = [' ' + titleText + ' ', ' ' + headingText + '  ' + paragraph + ' ']
+    expectedParts.splice(insertion, 0, ' ' + descriptionText + ' ')
+    const body = parts.join(''), expectedCapture = expectedParts.join(''), value = product(body)
+    expect(value.source.sourceCapture.originalContentHash).toBe(hash(body))
+    expect(value.source.sourceCapture.captureTextHash).toBe(hash(expectedCapture))
+    const bodies = value.evidenceObjects.filter(row => row.extractedFact.startsWith('Website body:'))
+    expect(bodies.length).toBeGreaterThan(0)
+    for (const row of value.evidenceObjects) {
+      const support = row.evidenceSupport
+      expect(support).toBeDefined()
+      expect(expectedCapture.slice(support.start, support.end)).toBe(support.exactExcerpt)
+      expect(support.excerptHash).toBe(hash(support.exactExcerpt))
+      expect(support.originalContentHash).toBe(hash(body))
+      expect(row.reviewStatus).toBe('PENDING')
+    }
+    expect(bodies.every(row => !row.extractedFact.includes(descriptionText))).toBe(true)
+  })
+
+  test('short body keeps raw whitespace, once-decoded entities and non-BMP UTF16 coordinates', () => {
+    const raw = 'Engineering 😀 teams inspect  \t workflow monitoring & reporting materials for a controlled review'
+    const body = '<p>Engineering &#x1f600; teams inspect  \t workflow monitoring &amp; reporting&#x20;materials for a controlled review.</p>'
+    const value = product(body), expectedCapture = ' ' + raw + '. '
+    const row = value.evidenceObjects.find(item => item.extractedFact.startsWith('Website body:'))
+    expect(row.extractedFact).toBe('Website body: ' + raw.replace(/\s+/g, ' '))
+    expect(row.evidenceSupport.exactExcerpt).toBe(raw)
+    expect(row.evidenceSupport.end - row.evidenceSupport.start).toBe(raw.length)
+    expect(expectedCapture.slice(row.evidenceSupport.start, row.evidenceSupport.end)).toBe(raw)
+    expect(row.evidenceSupport.excerptHash).toBe(hash(raw))
+    expect(value.source.sourceCapture.captureTextHash).toBe(hash(expectedCapture))
+  })
+
+  test('repeated short body text stays unsupported rather than receiving a guessed first occurrence', () => {
+    const repeated = 'Engineering teams inspect recorded workflows before approving changes'
+    const value = product('<p>' + repeated + '.</p><p>' + repeated + '.</p>')
+    expect(value.evidenceObjects).toHaveLength(1)
+    expect(value.evidenceObjects[0].extractedFact).toBe('Website body: ' + repeated)
+    expect(value.evidenceObjects[0].evidenceSupport).toBeUndefined()
   })
 
   test('controlled producer keeps its frozen legacy capture hash and qualified paragraphs', () => {

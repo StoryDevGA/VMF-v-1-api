@@ -2169,9 +2169,14 @@ export const executeRuntimeAction = async ({
     },
   }
 
-  if (acquisitionContext) response.acquisitionRun = await readCommittedAcquisition(acquisitionContext)
+  if (acquisitionContext) {
+    response.acquisitionRun = await readCommittedAcquisition(acquisitionContext)
+    const { retainNativeResearchOriginals } = await import('./publicResearchOriginalRetentionService.js')
+    await retainNativeResearchOriginals({ context: acquisitionContext, response, runtimeInstanceId, scopes, actorUserId, auditRequest })
+  }
   return response
   } catch (error) {
+    if (error.details?.sourceMutationCommitted) throw error
     if (acquisitionContext) return handleAcquisitionFailure(acquisitionContext, error, acquiredPack)
     throw error
   }
