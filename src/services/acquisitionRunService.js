@@ -125,13 +125,17 @@ const publicDiscovery = row => {
     configurationHash: plan.binding.configurationHash, basisStateVersion: plan.binding.basisStateVersion },
     settings: row.researchConfiguration.settings, approvedHostname: plan.hostname, approvedTerms: plan.approvedTerms }
   const prepared = prepareTavilySearchRequest(request)
-  const mapping = adaptTavilySearchTransportResponse({ request, transport: operation.receipt })
+  // A saved timeout keeps any observed HTTP headers; the adapter uses logical null.
+  const transport = operation.receipt.transportOutcome === 'TIMEOUT'
+    ? { ...operation.receipt, httpStatus: null } : operation.receipt
+  const mapping = adaptTavilySearchTransportResponse({ request, transport })
   if (publicResearchHash(operation.mapping) !== publicResearchHash(mapping)
     || publicResearchHash(operation.requestDescriptor) !== publicResearchHash({ method: 'POST', url: prepared.descriptor.url, body: prepared.body }))
     fail('PUBLIC_RESEARCH_RECEIPT_UNVERIFIED', 'Saved discovery metadata could not be verified.', 503)
   return { discovery: { classification: 'DISCOVERY_METADATA_ONLY', originalEvidence: false,
     status: mapping.status, retrievedAt: operation.completedAt, requestHash: operation.requestHash,
     responseHash: operation.receipt.responseTextHash,
+    ...(mapping.queryBinding ? { queryBinding: { ...mapping.queryBinding } } : {}),
     items: mapping.items.map((item, index) => ({ url: item.url, title: item.title, snippet: item.snippet, resultOrder: index + 1 })) } }
 }
 export const publicAcquisitionRun = (row, options = {}) => ({
@@ -503,7 +507,7 @@ const writePublicResearchLedger = async (context, transform, requireCurrent) => 
 }
 export const reservePublicResearchOperation = async (context, input) => {
   const row = await writePublicResearchLedger(context, (state, current) => {
-    if (!input || Object.keys(input).some(key => !['category', 'inputIndex', 'requestDescriptor'].includes(key))
+    if (!input || Object.keys(input).some(key => !['category', 'inputIndex', 'requestDescriptor', 'discovery'].includes(key))
       || state.operations.some(operation => operation.phase !== 'RECORDED' || !['SUCCEEDED', 'EMPTY'].includes(operation.outcome)))
       fail('PUBLIC_RESEARCH_OPERATION_INVALID', 'Research operation cannot be dispatched.', 409, context.runId)
     const ordinal = state.operations.length, requestHash = publicResearchHash(input.requestDescriptor)

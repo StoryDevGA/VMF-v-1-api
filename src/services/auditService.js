@@ -554,9 +554,9 @@ const buildAuditSummary = ({ action, resourceType, resourceId, diff, display }) 
     case AUDIT_ACTIONS.RUNTIME_ACQUISITION_RECORDED:
       return clampSummary(`${actorLabel} recorded acquisition execution for ${targetLabel}`)
     case AUDIT_ACTIONS.EVIDENCE_ORIGINAL_CAPTURED:
-      return clampSummary(`${actorLabel} recorded a synthetic evidence original for ${targetLabel}`)
+      return clampSummary(`${actorLabel} recorded a retained evidence original for ${targetLabel}`)
     case AUDIT_ACTIONS.EVIDENCE_ORIGINAL_READ:
-      return clampSummary(`${actorLabel} accessed a synthetic evidence original for ${targetLabel}`)
+      return clampSummary(`${actorLabel} accessed a retained evidence original for ${targetLabel}`)
     case AUDIT_ACTIONS.POST_LOCK_EVIDENCE_SUBMITTED:
       return clampSummary(`${actorLabel} submitted pending post-lock evidence for ${targetLabel}`)
     case AUDIT_ACTIONS.POST_LOCK_IMPACT_DECISION_RECORDED:

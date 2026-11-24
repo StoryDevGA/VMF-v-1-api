@@ -20,7 +20,7 @@ test('every category has a versioned truthful implementation/method boundary wit
     expect(row.limitation.trim().length).toBeGreaterThan(0); expect(row.limitation.length).toBeLessThanOrEqual(400)
   }
   expect(matrix.categories.find(row => row.key === 'SEARCH').limitation).toContain('not captured originals')
-  expect(matrix.categories.find(row => row.key === 'WEBSITE').limitation).toContain('still internal')
+  expect(matrix.categories.find(row => row.key === 'WEBSITE').limitation).toContain('one level of approved same-site links')
 })
 
 test.each([

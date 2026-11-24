@@ -14,13 +14,8 @@ const coverageBindings = [], categoryBindings = []
 jest.unstable_mockModule('../constants/publicResearchFixtureBindings.js', () => ({ ...coverageRegistration,
   PUBLIC_RESEARCH_COVERAGE_BINDINGS: coverageBindings, PUBLIC_RESEARCH_CATEGORY_BINDINGS: categoryBindings }))
 const realDiscovery = await import('../services/discoveryIntelligenceService.js')
-const coverageCaptureObserver = jest.fn(), coverageMaterialObserver = jest.fn(), coverageMaterials = [], accessMaterials = []
+const coverageCaptureObserver = jest.fn(), coverageMaterialObserver = jest.fn(), coverageMaterials = []
 jest.unstable_mockModule('../services/discoveryIntelligenceService.js', () => ({ ...realDiscovery,
-  acquireWebsiteDiscoveryEvidence: async options => {
-    const material = await realDiscovery.acquireWebsiteDiscoveryEvidence(options)
-    accessMaterials.push(material)
-    return material
-  },
   acquireWebsiteFixtureEvidence: async options => {
     await coverageCaptureObserver(options)
     const material = await realDiscovery.acquireWebsiteFixtureEvidence(options)
@@ -212,7 +207,7 @@ isolated('provider-free acquisition through real persistence and ordinary reader
   beforeEach(async () => {
     coverageBindings.splice(0)
     categoryBindings.splice(0)
-    coverageCaptureObserver.mockReset(); coverageMaterialObserver.mockReset(); coverageMaterials.splice(0); accessMaterials.splice(0)
+    coverageCaptureObserver.mockReset(); coverageMaterialObserver.mockReset(); coverageMaterials.splice(0)
     assertOwned(); jest.restoreAllMocks()
     expectedFixtureFetchCalls = 0; expectedFixtureDnsCalls = 0
     const actual = (await mongoose.connection.db.listCollections().toArray()).map(row => row.name).sort()
@@ -662,7 +657,6 @@ isolated('provider-free acquisition through real persistence and ordinary reader
       researchConfiguration: descriptor.selector, providerFreeSearch: { fixtureId, fixtureVersion, fixtureFileSha256 } } }
   }
   describe('PUBLIC research SEARCH and original WEBSITE', () => {
-    const retainedResponseTest = process.env.VMF_TAVILY_RETAINED_RESPONSE_FILE ? test : test.skip
     const preparePublicStart = async () => {
       const prepared = await prepareNativeLocalRegistration(), next = configurationBody(prepared.record)
       const ownedScope = { runtimeInstanceId: ids.runtime, customerId: ids.customer, tenantId: ids.tenant }
@@ -717,102 +711,25 @@ isolated('provider-free acquisition through real persistence and ordinary reader
       expect(await RuntimeEvidenceSource.countDocuments()).toBe(0)
       expect(await RuntimeEvidenceObject.countDocuments()).toBe(0)
     }
-    const prepareRetainedResponseStart = async () => {
-      const file = process.env.VMF_TAVILY_RETAINED_RESPONSE_FILE
-      expect(typeof file).toBe('string'); expect(isAbsolute(file)).toBe(true); expect(isProofDataDirectory(file)).toBe(true)
-      const bytes = readFileSync(file)
-      expect(bytes.length).toBe(6175)
-      expect(createHash('sha256').update(bytes).digest('hex')).toBe('1d2e9986210b9e679a30f84cc0f951bddf95422f3eee1e5e4ab43e9ad03dd11b')
-      const retained = bytes.toString('utf8'), retainedBody = JSON.parse(retained)
-      expect(retainedBody.query === 'infrastructure observability').toBe(true)
-      expect(process.env.PUBLIC_RESEARCH_OPERATING_POLICY).toBeUndefined()
-      expect(process.env.TAVILY_API_KEY).toBeUndefined()
-      const { configuration } = await preparePublicStart(), next = configurationBody(configuration)
-      next.settings.sources = ['SEARCH', 'WEBSITE']; next.settings.startingUrls = ['https://parlon.io/']
-      next.settings.instructions = 'Isolated retained-response proof; homepage and authority are synthetic.'
-      const saved = await putConfiguration(next)
-      expect([saved.status, saved.body.error]).toEqual([200, undefined])
-      const record = saved.body.data.configuration, requestKey = randomUUID()
-      expect(requestKey).not.toBe('a9f9330a-39aa-44b0-814f-544bd8cd74cf')
-      const policy = { contractVersion: 'public-research-operating-policy.v1', environment: 'DEVELOPMENT_TEST',
-        releaseId: requestKey, expiresAt: new Date(Date.now() + 3600000).toISOString(), binding: {
-          customerId: String(ids.customer), tenantId: String(ids.tenant), runtimeInstanceId: String(ids.runtime),
-          runtimeInstanceKey: runtimeKey, actorUserId: String(ids.actor), configurationVersion: record.configurationVersion,
-          configurationHash: record.configurationHash, basisStateVersion: state, basisUpdatedAt: at },
-        approvalRef: 'ISOLATED_FAKE_HTTP_NOT_LIVE_APPROVAL', licensingRef: 'RETAINED_PUBLIC_RESPONSE_OFFLINE_ONLY',
-        retentionRef: 'EXTERNAL_FIXTURE_EVIDENCE', disclosureRef: 'NO_EXTERNAL_DISCLOSURE', processingRegion: 'LOCAL_ONLY',
-        credentialOwner: 'SYNTHETIC_KEY_ONLY', spendOwner: 'NO_EXTERNAL_SPEND', references: [{
-          url: 'https://docs.tavily.com/documentation/api-reference/endpoint/search', version: 'snapshot-2026-11-13',
-          sha256: 'sha256:f21c26009cd512a70e18ee6d4bedd9e7699e429fe850fc957a93705ccd24c888' }],
-        captureAuthorizations: [accessGrant('https://parlon.io/')],
-        approvedStartingUrls: ['https://parlon.io/'], approvedDiscoveryUrls: [], approvedTerms: ['infrastructure observability'],
-        partialSave: 'NONE', limits: { maxSearchRequests: 1, maxRegistryRequests: 0, maxPages: 1,
-          maxPageBytes: 320000, maxJsonBytes: 16384, maxTotalBytes: 1048576, maxElapsedMs: 120000, maxRequestMs: 6000,
-          maxCostMicros: 0, searchRequestCostMicros: 0, registryRequestCostMicros: 0,
-          concurrency: 1, retries: 0, redirects: 0, modelTokens: 0 } }
-      const synthetic = JSON.parse(readFileSync(new URL('./fixtures/controlledWebsiteCapture.json', import.meta.url), 'utf8'))
-      const counters = { search: 0, website: 0 }
-      const priorFetch = globalThis.fetch, priorDns = globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__
-      const priorPolicy = process.env.PUBLIC_RESEARCH_OPERATING_POLICY, priorKey = process.env.TAVILY_API_KEY
-      process.env.PUBLIC_RESEARCH_OPERATING_POLICY = JSON.stringify(policy)
-      process.env.TAVILY_API_KEY = 'SYNTHETIC_RETAINED_RESPONSE_ONLY_NOT_A_REAL_CREDENTIAL'
-      expectedFixtureFetchCalls = 2; expectedFixtureDnsCalls = 1
-      globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = jest.fn(async hostname => {
-        expect(hostname).toBe('parlon.io'); return [{ address: '93.184.216.34', family: 4 }]
-      })
-      // A callable fake is the only transport dependency. The external fence
-      // still denies actual sockets/DNS/TLS even if this exact dispatch changes.
-      globalThis.fetch = jest.fn(async (url, options) => {
-        if (url === 'https://api.tavily.com/search') {
-          counters.search++
-          expect(options.method).toBe('POST'); expect(options.redirect).toBe('error')
-          expect(options.headers.Authorization === 'Bearer SYNTHETIC_RETAINED_RESPONSE_ONLY_NOT_A_REAL_CREDENTIAL').toBe(true)
-          const body = JSON.parse(options.body)
-          expect(body.query).toBe('site:parlon.io infrastructure observability')
-          expect(body.include_domains).toEqual(['parlon.io']); expect(body.include_domains_mode).toBe('restrict')
-          expect(body.max_results).toBe(4); expect(body.search_depth).toBe('basic')
-          return new OriginalResponse(bytes, { status: 200, headers: { 'content-type': 'application/json' } })
-        }
-        if (url === 'https://parlon.io/') {
-          counters.website++
-          expect(options.method ?? 'GET').toBe('GET')
-          expect(options.redirect).toBe('manual')
-          expect(options.headers.Authorization).toBeUndefined()
-          return new OriginalResponse(synthetic.html, { status: 200, headers: {
-            'content-type': 'text/html', 'content-length': String(Buffer.byteLength(synthetic.html)) } })
-        }
-        throw new Error('UNEXPECTED_ISOLATED_RETAINED_RESPONSE_DISPATCH')
-      })
-      return { retained, retainedBody, counters, payload: { requestKey, expectedUpdatedAt: at, acquisitionProfile: 'STANDARD',
-        researchConfiguration: { configurationVersion: record.configurationVersion,
-          configurationHash: record.configurationHash, basisStateVersion: state },
-        publicResearch: { mode: 'LIVE', releaseId: requestKey } }, restore: () => {
-        // Verify exact fake dispatch counts before restoring; never clear calls.
-        try {
-          expect(globalThis.fetch).toHaveBeenCalledTimes(2)
-          expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).toHaveBeenCalledTimes(1)
-          expect(counters).toEqual({ search: 1, website: 1 })
-        } finally {
-          globalThis.fetch = priorFetch; globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = priorDns
-          expectedFixtureFetchCalls = 0; expectedFixtureDnsCalls = 0
-          if (priorPolicy === undefined) delete process.env.PUBLIC_RESEARCH_OPERATING_POLICY
-          else process.env.PUBLIC_RESEARCH_OPERATING_POLICY = priorPolicy
-          if (priorKey === undefined) delete process.env.TAVILY_API_KEY
-          else process.env.TAVILY_API_KEY = priorKey
-        }
-      } }
-    }
+    // Historical native WEBSITE scenarios below relied on an unsupported retention basis.
+    // Preserve their objectives explicitly; refusal/unit checks do not prove these outcomes.
+    // See docs/generated/harness-runs/ss-058/2026-11-24-integration-test-reconciliation/coverage-disposition.md.
+    test.todo('OPEN SS-058: access modes persistence 2: allowed original retains exact bytes, spans, lineage and pending review')
+    test.todo('OPEN SS-058: access modes persistence 7: partial research preserves search and failed website receipts without retry')
+    test.todo('OPEN SS-058: access modes persistence 7: policy revoked after reservation records NOT_ATTEMPTED with no transport')
+    test.todo('OPEN SS-058: retained Tavily response persists exact bytes through synthetic LIVE-shaped transport, pending originals, read-back and idempotent replay')
+    test.todo('OPEN SS-058: retained Tavily response remains signed and replayable when canonical terminal audit failure rolls back synthetic originals')
+
     // Test-only policy and callable HTTP fakes. These records confer no customer
     // authorization and this helper never connects to a public source/provider.
     const accessUrl = 'https://source-access.example/'
-    const accessHtml = '<!doctype html><html><head><title>Self authored access fixture</title><meta name="description" content="We provide workflow monitoring for engineering teams."></head><body><h1>Workflow monitoring</h1><p>Engineering teams inspect recorded workflows before approving changes.</p></body></html>'
     const accessGrant = (url = accessUrl, patch = {}) => ({ owner: 'PRODUCT_GOVERNANCE',
       scope: configQuery, url, policyId: 'SELF_AUTHORED_TEST_ONLY', policyVersion: '1',
       reference: 'Self-authored isolated fixture. Not permission for live capture.', kind: 'WRITTEN_CONSENT',
       decision: 'ALLOWED', legalStatus: 'CONFIRMED', retentionAllowed: true,
       recordedAt: '2020-01-01T00:00:00.000Z', reviewBy: '2099-01-01T00:00:00.000Z', ...patch })
     const prepareAccessStart = async ({ sources = ['SEARCH'], grants = [], expectedSearch = 1, expectedWebsite = 0,
-      httpStatus = 200, websiteStatus = 200, uncertain = false } = {}) => {
+      httpStatus = 200, uncertain = false } = {}) => {
       let { configuration } = await preparePublicStart()
       const prior = { fetch: globalThis.fetch, dns: globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__,
         policy: process.env.PUBLIC_RESEARCH_OPERATING_POLICY, key: process.env.TAVILY_API_KEY }
@@ -861,11 +778,6 @@ isolated('provider-free acquisition through real persistence and ordinary reader
             results: [{ url: accessUrl, title: 'Self authored result', content: 'Discovery snippet is not original evidence.', score: 0.5 }],
             usage: { credits: 1 }, response_time: 0.01 }), { status: httpStatus, headers: { 'content-type': 'application/json' } })
         }
-        if (url === accessUrl) {
-          counters.website++; expect(options.redirect).toBe('manual'); expect(options.headers.Authorization).toBeUndefined()
-          return new OriginalResponse(accessHtml, { status: websiteStatus, headers: { 'content-type': 'text/html',
-            'content-length': String(Buffer.byteLength(accessHtml)) } })
-        }
         throw new Error('Unexpected source-access fixture dispatch')
       })
       return { payload, configure, counters, restore: () => {
@@ -907,44 +819,30 @@ isolated('provider-free acquisition through real persistence and ordinary reader
         expect(() => actualAcquisition.publicAcquisitionRun(tampered)).toThrow()
       } finally { fixture.restore() }
     })
-    test('access modes persistence 2: allowed original retains exact bytes, spans, lineage and pending review', async () => {
-      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'], grants: [accessGrant()], expectedWebsite: 1 })
+    test.each(['WRITTEN_CONSENT', 'CUSTOMER_OWNED_STANDING'])('capture admission refuses unsupported native-original basis %s before Run or IO', async kind => {
+      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'],
+        grants: [accessGrant(accessUrl, { kind })], expectedSearch: 0, expectedWebsite: 0 })
       try {
-        const { row } = await inspectAccessRun(await acquire(appFor(), fixture.payload))
-        expect(row.canonicalSaved).toBe(true); expect(accessMaterials).toHaveLength(1)
-        const sources = await request(appFor()).get(`/${runtimeKey}/state/sources`)
-        const evidence = await request(appFor()).get(`/${runtimeKey}/state/evidence`).query({ reviewStatus: 'PENDING', pageSize: 50,
-          sourceId: accessMaterials[0].source.sourceId })
-        expect(sources.status).toBe(200); expect(evidence.status).toBe(200)
-        expect(sources.body.data.sourceRegistry).toHaveLength(1)
-        const source = sources.body.data.sourceRegistry[0], material = accessMaterials[0]
-        expect(source.sourceCapture.captureReceipt).toMatchObject({ runId: row.runId, attemptId: row.executionAttemptId, inputIndex: 0 })
-        expect(evidence.body.data.evidenceObjects.length).toBeGreaterThan(0)
-        for (const object of evidence.body.data.evidenceObjects) {
-          expect(object.reviewStatus).toBe('PENDING'); validateEvidenceSupport(object.evidenceSupport, { sourceId: source.sourceId, sourceCapture: source.sourceCapture })
-        }
-        const original = realDiscovery.readAcquiredWebsiteOriginal(material)
-        expect(original.bytes).toEqual(Buffer.from(accessHtml))
-        const policy = JSON.parse(readFileSync(new URL('./fixtures/evidenceOriginalContentFixture.json', import.meta.url))).policy
-        policy.profiles = [{ actorUserId: String(ids.actor), binding: { ...configQuery, runtimeInstanceId: String(ids.runtime),
-          runtimeInstanceKey: runtimeKey, revisionNumber: 1, sourceId: source.sourceId,
-          sourceContentHash: material.source.contentHash, sourceLocator: material.source.url }, inputKind: 'PUBLIC_URL',
-          byteHash: originalByteHash(original.bytes), retain: true, read: true, rightsEvidence: 'SELF_AUTHORED_SYNTHETIC_QA_FIXTURE' }]
-        const priorEnabled = process.env.FS006_ORIGINAL_FIXTURE_ENABLED, priorPolicy = process.env.FS006_ORIGINAL_FIXTURE_POLICY
-        process.env.FS006_ORIGINAL_FIXTURE_ENABLED = 'true'; process.env.FS006_ORIGINAL_FIXTURE_POLICY = JSON.stringify(policy)
-        try {
-          const root = await currentRoot()
-          const retained = await captureAcquiredWebsiteOriginalContent({ acquisition: material, actorUserId: String(ids.actor),
-            scopes: scopes(), runtimeInstanceId: runtimeKey, sourceId: source.sourceId,
-            payload: { requestKey: randomUUID(), expectedStateVersion: root.stateVersion, expectedUpdatedAt: root.updatedAt.toISOString() } })
-          const opened = await request(appFor()).get(`/${runtimeKey}/discovery-sources/${source.sourceId}/originals/${retained.originalContentRef.originalId}/content`)
-            .query({ ...configQuery, purpose: 'Verify self-authored access fixture bytes.' })
-          expect(opened.status).toBe(200); expect(opened.body).toEqual(original.bytes)
-          expect(retained.originalContentRef.policy.retentionDays).toBe(30)
-        } finally {
-          for (const [key, value] of [['FS006_ORIGINAL_FIXTURE_ENABLED', priorEnabled], ['FS006_ORIGINAL_FIXTURE_POLICY', priorPolicy]])
-            if (value === undefined) delete process.env[key]; else process.env[key] = value
-        }
+        const before = await currentRoot()
+        const configuration = await readConfiguration()
+        expect(configuration.status).toBe(200)
+        expect(configuration.body.data.sourceAccess.sources[0].status).toBe('CAPTURE_ALLOWED')
+        expect(configuration.body.data.availability.researchStart).toMatchObject({ eligible: false,
+          reason: 'RETENTION_BASIS_UNSUPPORTED' })
+        const response = await acquire(appFor(), fixture.payload)
+        expect(response.status).toBe(409)
+        expect(response.body.error).toMatchObject({ code: 'EVIDENCE_ORIGINAL_RETENTION_BASIS_UNSUPPORTED',
+          details: { reason: 'RETENTION_BASIS_UNSUPPORTED' } })
+        expect(await Run.countDocuments()).toBe(0)
+        expect(await OriginalContent.countDocuments()).toBe(0)
+        expect(await OriginalChunk.countDocuments()).toBe(0)
+        expect(await OriginalReceipt.countDocuments()).toBe(0)
+        expect(await AuditLog.countDocuments({ action: auditService.AUDIT_ACTIONS.RUNTIME_ACTION_EXECUTED })).toBe(0)
+        await noCanonicalResearch()
+        const after = await currentRoot()
+        expect(after.framework_state).toEqual(before.framework_state)
+        expect(after.stateVersion).toBe(before.stateVersion)
+        expect(after.updatedAt).toEqual(before.updatedAt)
       } finally { fixture.restore() }
     })
     test('access modes persistence 3: restricted capture keeps prior discovery and offers supply without dispatch', async () => {
@@ -1005,137 +903,8 @@ isolated('provider-free acquisition through real persistence and ordinary reader
         expect(digest(await rawPublicRun(row.runId))).toBe(before); await noCanonicalResearch()
       } finally { fixture.restore() }
     })
-    test('access modes persistence 7: partial research preserves search and failed website receipts without retry', async () => {
-      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'], grants: [accessGrant()], expectedWebsite: 1, websiteStatus: 500 })
-      try {
-        const { row, data } = await inspectAccessRun(await acquire(appFor(), fixture.payload))
-        expect(row.status).toBe('PARTIALLY_SUCCEEDED'); expect(row.canonicalSaved).toBe(false)
-        expect(row.publicResearch.operations.map(item => item.category)).toEqual(['SEARCH', 'WEBSITE'])
-        expect(row.publicResearch.operations[0].outcome).toBe('SUCCEEDED')
-        expect(row.publicResearch.operations[1].receipt.httpStatus).toBe(500)
-        expect(data.discovery.status).toBe('SUCCESS')
-        const before = digest(row), replay = await acquire(appFor(), fixture.payload)
-        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun.replay).toBe(true)
-        expect(digest(await rawPublicRun(row.runId))).toBe(before); await noCanonicalResearch()
-      } finally { fixture.restore() }
-    })
-    test('access modes persistence 7: policy revoked after reservation records NOT_ATTEMPTED with no transport', async () => {
-      const fixture = await prepareAccessStart({ sources: ['SEARCH', 'WEBSITE'], grants: [accessGrant()], expectedSearch: 0 })
-      const originalLog = auditService.log.bind(auditService)
-      const log = jest.spyOn(auditService, 'log').mockImplementation(async (input, options) => {
-        const result = await originalLog(input, options)
-        if (input.diff?.publicResearchLedgerSequence === 1) {
-          const policy = JSON.parse(process.env.PUBLIC_RESEARCH_OPERATING_POLICY)
-          policy.captureAuthorizations[0].decision = 'RESTRICTED'
-          process.env.PUBLIC_RESEARCH_OPERATING_POLICY = JSON.stringify(policy)
-        }
-        return result
-      })
-      try {
-        const response = await acquire(appFor(), fixture.payload)
-        expect(response.status).toBe(409); expect(response.body.error.details.reason).toBe('PUBLIC_RESEARCH_POLICY_CHANGED')
-        log.mockRestore()
-        const row = await rawPublicRun()
-        expect(row.status).toBe('FAILED')
-        expect(row.publicResearch.operations).toHaveLength(1)
-        expect(row.publicResearch.operations[0]).toMatchObject({ phase: 'RECORDED', outcome: 'FAILED',
-          failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null })
-        const opened = await exactTavily(row.runId)
-        expect(opened.status).toBe(200); expect(opened.body.data.discovery).toBeUndefined()
-        const before = digest(row), replay = await acquire(appFor(), fixture.payload)
-        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun.replay).toBe(true)
-        expect(digest(await rawPublicRun(row.runId))).toBe(before); await noCanonicalResearch()
-      } finally { log.mockRestore(); fixture.restore() }
-    })
-    const assertRetainedOperation = async row => {
-      const search = row.publicResearch.operations[0]
-      expect(search.category).toBe('SEARCH'); expect(search.phase).toBe('RECORDED'); expect(search.outcome).toBe('SUCCEEDED')
-      expect(search.receipt.httpStatus).toBe(200); expect(search.receipt.bytesRead).toBe(6175)
-      expect(search.receipt.responseTextHash).toBe('sha256:1d2e9986210b9e679a30f84cc0f951bddf95422f3eee1e5e4ab43e9ad03dd11b')
-      expect(search.mapping.queryBinding).toEqual({ contractVersion: 'tavily-query-binding.v2',
-        submittedQuery: 'site:parlon.io infrastructure observability', providerQuery: 'infrastructure observability',
-        normalization: 'LEADING_APPROVED_SITE_OPERATOR_REMOVED' })
-      expect(search.requestDescriptor.body.query).toBe('site:parlon.io infrastructure observability')
-      expect(search.requestHash).toBe(publicResearchHash(search.requestDescriptor))
-      expect(row.publicResearch.operations.map(operation => operation.category)).toEqual(['SEARCH', 'WEBSITE'])
-      expect(row.publicResearch.ledgerSequence).toBe(4)
-      for (const audit of await AuditLog.find({ 'diff.runId': row.runId })) expect(audit.verifySignature()).toBe(true)
-      const exact = await exactTavily(row.runId)
-      expect(exact.status).toBe(200); expect(exact.body.data.publicResearch.receiptHash).toBe(row.publicResearch.ledgerHash)
-      return exact.body.data
-    }
-    retainedResponseTest('retained Tavily response persists exact bytes through synthetic LIVE-shaped transport, pending originals, read-back and idempotent replay', async () => {
-      const retained = await prepareRetainedResponseStart()
-      try {
-        const available = await readConfiguration()
-        expect(available.status).toBe(200); expect(available.body.data.availability.researchStart).toMatchObject({ eligible: true, mode: 'LIVE' })
-        const started = await acquire(appFor(), retained.payload)
-        expect([started.status, started.body.error]).toEqual([200, undefined])
-        const row = await rawPublicRun(started.body.data.acquisitionRun.runId)
-        expect(row.status).toBe('SUCCEEDED'); expect(row.canonicalSaved).toBe(true)
-        expect(row.publicResearch.operations[0].receipt.responseText === retained.retained).toBe(true)
-        await assertRetainedOperation(row)
-        const sources = await request(appFor()).get(`/${runtimeKey}/state/sources`)
-        const pending = await request(appFor()).get(`/${runtimeKey}/state/evidence`).query({ reviewStatus: 'PENDING', pageSize: 50 })
-        expect(sources.status).toBe(200); expect(pending.status).toBe(200)
-        expect(sources.body.data.sourceRegistry).toHaveLength(1)
-        const source = sources.body.data.sourceRegistry[0]
-        expect(source.sourceRef).toBe('https://parlon.io/')
-        expect(source.sourceCapture.captureReceipt).toMatchObject({ runId: row.runId, attemptId: row.executionAttemptId,
-          inputIndex: 0, operation: 'WEBSITE_DECODED_TEXT_CAPTURE' })
-        expect(pending.body.data.evidenceObjects.length).toBeGreaterThan(0)
-        const serialized = JSON.stringify(pending.body.data.evidenceObjects)
-        expect(retained.retainedBody.results.some(item => serialized.includes(item.content))).toBe(false)
-        expect(pending.body.data.evidenceObjects.every(object => object.reviewStatus === 'PENDING' && object.sourceId === source.sourceId)).toBe(true)
-        const before = await snapshotMaterial(), audits = await AuditLog.countDocuments(), original = digest(row)
-        const replay = await acquire(appFor(), retained.payload)
-        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun).toMatchObject({ runId: row.runId,
-          executionAttemptId: row.executionAttemptId, replay: true, canonicalSaved: true })
-        expect(digest(await rawPublicRun(row.runId))).toBe(original)
-        expect(await Run.countDocuments()).toBe(1); expect(await AuditLog.countDocuments()).toBe(audits)
-        expect(await snapshotMaterial()).toEqual(before)
-      } finally { retained.restore() }
-    })
-    retainedResponseTest('retained Tavily response remains signed and replayable when canonical terminal audit failure rolls back synthetic originals', async () => {
-      const retained = await prepareRetainedResponseStart(), rootBefore = { ...await currentRoot() }
-      delete rootBefore.__v
-      const before = await Promise.all([RuntimeEvidenceSource, RuntimeEvidenceObject, RuntimeStateSection, RuntimeStateMigrationReceipt,
-        RuntimeGraphSnapshot, RuntimeGraphElement, RuntimeEvidenceSnapshot].map(async model => [model.collection.name,
-        digest({ rows: await model.collection.find({}).sort({ _id: 1 }).toArray() })]))
-      const originalLog = auditService.log.bind(auditService)
-      let attemptedCanonical = false
-      const log = jest.spyOn(auditService, 'log').mockImplementation(async (input, options) => {
-        if (input.diff?.phase === 'SUCCEEDED' && input.diff.publicResearchPlanHash) {
-          expect(await RuntimeEvidenceSource.countDocuments({ current: true }).session(options.session)).toBeGreaterThan(0)
-          expect(await RuntimeEvidenceObject.countDocuments({ current: true }).session(options.session)).toBeGreaterThan(0)
-          attemptedCanonical = true
-          throw Object.assign(new Error('Synthetic retained-response terminal audit failure'), { status: 503, code: 'SERVICE_UNAVAILABLE',
-            details: { reason: 'SYNTHETIC_RETAINED_TERMINAL_AUDIT_FAILURE' } })
-        }
-        return originalLog(input, options)
-      })
-      try {
-        const started = await acquire(appFor(), retained.payload)
-        log.mockRestore()
-        expect(attemptedCanonical).toBe(true); expect(started.status).toBe(503)
-        expect(started.body.error.details.reason).toBe('SYNTHETIC_RETAINED_TERMINAL_AUDIT_FAILURE')
-        const row = await rawPublicRun()
-        expect(row.status).toBe('PARTIALLY_SUCCEEDED'); expect(row.canonicalSaved).toBe(false)
-        expect(row.publicResearch.operations[0].receipt.responseText === retained.retained).toBe(true)
-        await assertRetainedOperation(row)
-        const rootAfter = { ...await currentRoot() }; delete rootAfter.__v
-        expect(rootAfter).toEqual(rootBefore)
-        for (const [collection, hash] of before)
-          expect(digest({ rows: await mongoose.connection.db.collection(collection).find({}).sort({ _id: 1 }).toArray() })).toBe(hash)
-        expect(await AuditLog.countDocuments({ action: auditService.AUDIT_ACTIONS.RUNTIME_ACTION_EXECUTED })).toBe(0)
-        const audits = await AuditLog.countDocuments(), saved = digest(row)
-        const replay = await acquire(appFor(), retained.payload)
-        expect(replay.status).toBe(200); expect(replay.body.data.acquisitionRun).toMatchObject({ runId: row.runId,
-          status: 'PARTIALLY_SUCCEEDED', canonicalSaved: false, replay: true })
-        expect(digest(await rawPublicRun(row.runId))).toBe(saved); expect(await Run.countDocuments()).toBe(1)
-        expect(await AuditLog.countDocuments()).toBe(audits)
-      } finally { log.mockRestore(); retained.restore() }
-    })
+
+
     test.each(['EXACT', 'LEADING_APPROVED_SITE_OPERATOR_REMOVED'])('mounted Start persists two signed operations, pending originals and safe exact/history read-back; replay performs no IO with %s query', async normalization => {
       const { payload } = await preparePublicStart()
       let submittedQuery, providerQuery, suppliedResponse, snippet

@@ -37,7 +37,7 @@ const create = ({ settings = {}, policy = {}, send, acquireWebsite } = {}) => {
     policy: { captureAuthorizations: [...new Set([...execution.plan.startingUrls, ...execution.plan.approvedDiscoveryUrls])].map(url => ({
       owner: 'PRODUCT_GOVERNANCE', scope: { customerId: '1'.repeat(24), tenantId: '2'.repeat(24) }, url,
       policyId: 'SELF_AUTHORED_UNIT_ONLY', policyVersion: '1', reference: 'Unit fixture only, no live permission',
-      kind: 'WRITTEN_CONSENT', decision: 'ALLOWED', legalStatus: 'CONFIRMED', retentionAllowed: true,
+      kind: 'PUBLISHER_TERMS', attribution: { publisher: 'Unit only', licenceUrl: 'https://research.example/licence', statement: 'Unit test only' }, decision: 'ALLOWED', legalStatus: 'CONFIRMED', retentionAllowed: true,
       recordedAt: '2020-01-01T00:00:00.000Z', reviewBy: '2099-01-01T00:00:00.000Z',
     })) },
   })
@@ -127,6 +127,27 @@ test('a cancelled or stale Run cannot dispatch the next website', async () => {
   expect(input.execution.acquireWebsite).not.toHaveBeenCalled()
 })
 
+test.each(['SEARCH', 'WEBSITE'])('authority rejection after %s reservation records not-attempted without dispatch', async category => {
+  const input = create(), reserve = input.reserve.getMockImplementation()
+  const rejection = Object.assign(new Error('Unit-only policy change'), {
+    code: 'CONFLICT', details: { reason: 'PUBLIC_RESEARCH_POLICY_CHANGED' },
+  })
+  let revoked = false
+  input.reserve.mockImplementation(async operation => {
+    const reserved = await reserve(operation)
+    if (operation.category === category) revoked = true
+    return reserved
+  })
+  input.assertActive.mockImplementation(async () => { if (revoked) throw rejection })
+  await expect(executePublicResearchOperations(input)).rejects.toBe(rejection)
+  expect(input.complete).toHaveBeenLastCalledWith(category === 'SEARCH' ? 0 : 1, {
+    outcome: 'FAILED', failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null,
+  })
+  expect(input.execution.send).toHaveBeenCalledTimes(category === 'SEARCH' ? 0 : 1)
+  expect(input.execution.acquireWebsite).not.toHaveBeenCalled()
+  expect(input.context.publicResearchMaySave).toBeUndefined()
+})
+
 test('missing credentials fail before reservation or sending', async () => {
   const input = create(); input.execution.resolveCredential.mockImplementation(() => { throw new Error('synthetic unavailable') })
   await expect(executePublicResearchOperations(input)).rejects.toThrow('synthetic unavailable')
@@ -140,7 +161,7 @@ test('an observed failed website body remains private and cannot become a captur
     transportOutcome: 'COMPLETE', bodyComplete: true } }) } })
   await executePublicResearchOperations(input)
   expect(input.context.publicResearchMaySave).toBe(false)
-  expect(input.complete.mock.calls[1][1]).toMatchObject({ outcome: 'UNKNOWN', receipt: { httpStatus: 404, responseText: 'not found' } })
+  expect(input.complete.mock.calls[1][1]).toMatchObject({ outcome: 'UNKNOWN', receipt: { contractVersion: 'public-research-website-receipt.v1', httpStatus: 404, responseText: null, responseTextHash: sourceEvidenceHash('not found') } })
   expect(input.complete.mock.calls[1][1].capture).toBeUndefined()
 })
 
@@ -158,7 +179,7 @@ test('a real website reader timeout records its partial receipt and stops withou
     await executePublicResearchOperations(input)
     expect(input.complete).toHaveBeenCalledTimes(1)
     expect(input.complete.mock.calls[0][1]).toMatchObject({ outcome: 'UNKNOWN', receipt: { httpStatus: 200,
-      responseText: prefix, responseTextHash: sourceEvidenceHash(prefix), bytesRead: Buffer.byteLength(prefix),
+      contractVersion: 'public-research-website-receipt.v1', responseText: null, responseTextHash: sourceEvidenceHash(prefix), bytesRead: Buffer.byteLength(prefix),
       bodyComplete: false, transportOutcome: 'TIMEOUT' } })
     expect(input.complete.mock.calls[0][1].capture).toBeUndefined()
     expect(input.context.publicResearchMaySave).toBe(false)
@@ -253,4 +274,91 @@ test('approval expiring during reservation cannot dispatch an original website',
     expect(input.execution.send).not.toHaveBeenCalled()
     expect(input.execution.acquireWebsite).not.toHaveBeenCalled()
   } finally { wallClock.mockRestore(); clock.mockRestore() }
+})
+
+
+test.each(['complete','empty','unavailable'])('new website receipt omits %s text and hashes only actual observed decoded text',async kind=>{
+ const text=kind==='unavailable'?null:kind==='empty'?'':'original'
+ const material={source:{sourceId:'unit-source',sourceCapture:{originalContentHash:sourceEvidenceHash(text??'unused')}},evidenceObjects:[{}],
+  transportReceipt:{httpStatus:200,transportOutcome:'COMPLETE',bodyComplete:true,responseText:text,responseTextHash:sourceEvidenceHash('untrusted supplied hash'),bytesRead:text?.length||0}}
+ const input=create({policy:{selectedCategories:['WEBSITE']},acquireWebsite:async()=>{
+  if(kind==='unavailable') throw Object.assign(new Error('Unit body unavailable'),{transportReceipt:material.transportReceipt})
+  return material
+ }})
+ await executePublicResearchOperations(input)
+ const receipt=input.complete.mock.calls[0][1].receipt
+ expect(receipt).toMatchObject({contractVersion:'public-research-website-receipt.v1',responseText:null,responseTextHash:text===null?null:sourceEvidenceHash(text)})
+ if(kind!=='unavailable') expect(input.context.publicResearchCaptures.get(url)).toBe(material)
+})
+
+
+const traversalUnit = (html, { approved = [url + 'about'], maxPages = 2, failChild = false } = {}) => {
+  const materials = []
+  const input = create({ policy: { selectedCategories: ['WEBSITE'], approvedDiscoveryUrls: approved,
+    websiteTraversal: { contractVersion: 'public-research-website-traversal.v1', maxDepth: 1, maxLinks: 100 },
+    limits: { maxElapsedMs: 10000, maxRequestMs: 1000, maxTotalBytes: 20000, maxJsonBytes: 16384, maxPageBytes: 10000, maxPages } },
+  acquireWebsite: async ({ websiteUrl }) => {
+    if (failChild && websiteUrl !== url) throw new Error('Unit child unavailable')
+    const text = websiteUrl === url ? html : '<p>Unit child</p><a href="/third">No second hop</a>'
+    const material = { source: { sourceId: websiteUrl === url ? 'unit-parent' : 'unit-child',
+      sourceCapture: { originalContentHash: sourceEvidenceHash(text) } }, evidenceObjects: [{}],
+      transportReceipt: { httpStatus: 200, responseText: text, bodyComplete: true, transportOutcome: 'COMPLETE', bytesRead: Buffer.byteLength(text) } }
+    materials.push(material); return material
+  } })
+  return { input, materials }
+}
+
+test('native traversal seals the observed parent before reserving its exact approved child once', async () => {
+  const { input, materials } = traversalUnit('<a href="/about#heading">About</a><a href="https://research.example/about">Duplicate</a>')
+  await executePublicResearchOperations(input)
+  expect(input.execution.acquireWebsite.mock.calls.map(([arg]) => arg.websiteUrl)).toEqual([url, url + 'about'])
+  const operations = input.context.row.publicResearch.operations
+  expect(operations[0].receipt).toMatchObject({ responseText: null, linkScan: { observedAnchorCount: 2, approvedLinkCount: 1, truncated: false } })
+  expect(operations[1].discovery).toEqual({ method: 'HTML_ANCHOR', parentOrdinal: 0, parentContentHash: sourceEvidenceHash(materials[0].transportReceipt.responseText), depth: 1 })
+  expect(input.events.indexOf('commit:WEBSITE')).toBeLessThan(input.events.lastIndexOf('reserve:WEBSITE'))
+  expect(input.context.publicResearchCaptures.get(url)).toBe(materials[0])
+  expect(input.context.publicResearchCaptures.get(url + 'about')).toBe(materials[1])
+  expect(operations[1].receipt).not.toHaveProperty('linkScan')
+})
+
+test.each([
+  '<p>No anchor</p>', '<script>"<a href="/about">not markup</a>"</script>',
+  '<a href="https://foreign.example/about">Foreign</a><a href="javascript:alert(1)">Unsafe</a>',
+  '<a href="/about?tracking=1">Unapproved query</a><a href="/unapproved">Unknown</a>',
+  '<base href="https://research.example/"><a href="/about">Unsupported base</a>',
+])('approved discovery URLs are never a fallback for absent or unsafe anchors: %s', async html => {
+  const { input } = traversalUnit(html)
+  await executePublicResearchOperations(input)
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
+  expect(input.context.row.publicResearch.operations[0].receipt.linkScan.approvedLinkCount).toBe(0)
+})
+
+test('scan truncation is recorded without pretending an unobserved approved link was followed', async () => {
+  const { input } = traversalUnit('<a href="/unapproved">Unknown</a>'.repeat(100) + '<a href="/about">Outside scan bound</a>')
+  await executePublicResearchOperations(input)
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
+  expect(input.complete.mock.calls[0][1].receipt.linkScan).toMatchObject({ observedAnchorCount: 100, truncated: true, approvedLinkCount: 0 })
+})
+
+test('page limit records both approved links observed and captures only its one remaining slot', async () => {
+  const { input } = traversalUnit('<a href="/about">About</a><a href="/third">Third</a>', { approved: [url + 'about', url + 'third'] })
+  await executePublicResearchOperations(input)
+  expect(input.execution.acquireWebsite.mock.calls.map(([arg]) => arg.websiteUrl)).toEqual([url, url + 'about'])
+  expect(input.complete.mock.calls[0][1].receipt.linkScan).toMatchObject({ approvedLinkCount: 2, pageLimitReached: true })
+})
+
+test('a child failure preserves the recorded parent and does not retry or follow a second hop', async () => {
+  const { input } = traversalUnit('<a href="/about">About</a>', { failChild: true })
+  await executePublicResearchOperations(input)
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(2)
+  expect(input.context.row.publicResearch.operations.map(operation => operation.outcome)).toEqual(['SUCCEEDED', 'UNKNOWN'])
+  expect(input.context.publicResearchCaptures.size).toBe(1)
+})
+
+test('loss of authority after the parent stops child dispatch without inventing a response', async () => {
+  const { input } = traversalUnit('<a href="/about">About</a>')
+  input.assertActive.mockImplementation(async () => { if (input.complete.mock.calls.length) throw new Error('Unit permission changed') })
+  await expect(executePublicResearchOperations(input)).rejects.toThrow('Unit permission changed')
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
+  expect(input.reserve).toHaveBeenCalledTimes(1)
 })

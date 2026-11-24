@@ -5,7 +5,7 @@
       "key": "WEBSITE",
       "implementation": "NATIVE_GATED",
       "method": "Approved website URLs",
-      "limitation": "Captures permitted pages from an approved URL list. Linked-page collection is still internal. A current operating release is required."
+      "limitation": "Captures permitted pages from an approved URL list. An explicit operating release may enable one level of approved same-site links. Scan, page, byte and time limits apply."
     },
     {
       "key": "SEARCH",

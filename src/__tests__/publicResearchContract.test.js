@@ -87,3 +87,40 @@ test('saved-plan hash and strict shape reject tampering, while expired historica
   expect(() => validatePublicResearchPlan({ ...extra, planHash: publicResearchHash(extra) })).toThrow()
   expect(validatePublicResearchPlan(plan)).toBe(plan)
 })
+
+
+const traversalInput = () => {
+  const args = input()
+  args.mode = 'LIVE'
+  args.policy.expiresAt = '2099-01-01T00:00:00.000Z'
+  args.policy.approvedTerms = []
+  args.configuration.settings.sources = ['WEBSITE']
+  args.policy.websiteTraversal = { contractVersion: 'public-research-website-traversal.v1', maxDepth: 1, maxLinks: 100 }
+  Object.assign(args.policy.limits, { maxSearchRequests: 0, maxRegistryRequests: 0, maxCostMicros: 0, maxPages: 2 })
+  return args
+}
+
+test('one-hop traversal is an explicit hash-bound server policy option', () => {
+  const args = traversalInput(), plan = buildPublicResearchPlan(args)
+  expect(plan.websiteTraversal).toEqual(args.policy.websiteTraversal)
+  expect(validatePublicResearchPlan(plan)).toBe(plan)
+  const changed = structuredClone(plan); delete changed.websiteTraversal
+  expect(() => validatePublicResearchPlan(changed)).toThrow()
+  expect(buildPublicResearchPlan(input())).not.toHaveProperty('websiteTraversal')
+})
+
+test.each(['offline', 'search', 'two starts', 'foreign origin', 'query', 'no child', 'duplicate root', 'one page', 'depth', 'scan cap'])(
+  'refuses unsupported traversal policy: %s', kind => {
+    const args = traversalInput()
+    if (kind === 'offline') args.mode = 'OFFLINE'
+    if (kind === 'search') args.configuration.settings.sources.push('SEARCH')
+    if (kind === 'two starts') args.configuration.settings.startingUrls.push('https://research.example/second')
+    if (kind === 'foreign origin') args.policy.approvedDiscoveryUrls = ['https://elsewhere.example/about']
+    if (kind === 'query') args.policy.approvedDiscoveryUrls = ['https://research.example/about?private=value']
+    if (kind === 'no child') args.policy.approvedDiscoveryUrls = []
+    if (kind === 'duplicate root') args.policy.approvedDiscoveryUrls = [...args.configuration.settings.startingUrls]
+    if (kind === 'one page') args.policy.limits.maxPages = 1
+    if (kind === 'depth') args.policy.websiteTraversal.maxDepth = 2
+    if (kind === 'scan cap') args.policy.websiteTraversal.maxLinks = 101
+    invalid(args)
+  })

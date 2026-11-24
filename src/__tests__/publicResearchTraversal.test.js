@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, test } from '@jest/globals'
 import { acquirePublicResearchFixturePages, extractPublicResearchPageLinks } from '../services/publicResearchTraversalService.js'
-import { readAcquiredWebsiteOriginal } from '../services/discoveryIntelligenceService.js'
+import { readAcquiredWebsiteOriginal, ordinaryWebsiteCaptureText } from '../services/discoveryIntelligenceService.js'
 import { coverageSources, researchSourceFor } from './fixtures/publicResearchCoverageFixture.js'
 
 const home = coverageSources[0], about = coverageSources[1], third = 'https://coverage.example/team'
@@ -55,11 +55,23 @@ test('parser decodes entities and ignores script, comment, template and foreign 
   expect(extractPublicResearchPageLinks(complexMarkup, 10)).toEqual({ hrefs: ['/about'], base: false, truncated: false })
 })
 
-test('combined unsupported capture markup fails closed before following a parsed link', async () => {
+test('unit fixture combined markup retains exact support and follows only its real About anchor', async () => {
   const fetch = transport({ [home.url]: markup(complexMarkup) })
   const result = await acquirePublicResearchFixturePages(options())
-  expect(result.outcome).toBe('UNAVAILABLE'); expect(result.reasons).toContain('CAPTURE_UNAVAILABLE')
-  expect(fetch).toHaveBeenCalledTimes(1); expect(result.links).toHaveLength(0)
+  expect(result.outcome).toBe('COMPLETE')
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([home.url, about.url])
+  expect(result.links).toEqual([{ fromUrl: home.url, depth: 1, outcome: 'SUCCEEDED', url: about.url }])
+  expect(new Set(result.materials.map(material => material.source.sourceId)).size).toBe(2)
+  for (const material of result.materials) {
+    const text = ordinaryWebsiteCaptureText(readAcquiredWebsiteOriginal(material).bytes.toString('utf8'))
+    for (const evidence of material.evidenceObjects) {
+      const support = evidence.evidenceSupport
+      expect(support).toBeDefined()
+      expect(text.slice(support.start, support.end)).toBe(support.exactExcerpt)
+      expect(support.originalContentHash).toBe(material.source.sourceCapture.originalContentHash)
+      expect(support.captureTextHash).toBe(material.source.sourceCapture.captureTextHash)
+    }
+  }
 })
 
 test('an entity-encoded HTML anchor reaches the second original through real capture', async () => {

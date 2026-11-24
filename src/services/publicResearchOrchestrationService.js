@@ -2,11 +2,11 @@ import { assessPublicResearchSourceAccess, assertPublicResearchCaptureAccess } f
 import { performance } from 'node:perf_hooks'
 import { PUBLIC_RESEARCH_CATEGORY_FIXTURE } from '../constants/publicResearchFixtureBindings.js'
 import { verifyCoverageFixtureScope, loadCoverageFixture, buildCoverageFixturePlan } from './publicResearchFixtureService.js'
-import { acquirePublicResearchFixturePages } from './publicResearchTraversalService.js'
+import { acquirePublicResearchFixturePages, extractPublicResearchPageLinks } from './publicResearchTraversalService.js'
 import { acquireWebsiteFixtureEvidence } from './discoveryIntelligenceService.js'
 import { sourceEvidenceHash } from './sourceEvidenceContract.js'
 import { buildPublicResearchPlan, publicResearchFailure, publicResearchHash, selectPublicResearchWebsites,
-  isCoverageFixtureSelector, isCoverageFixturePlan, isCategoryFixturePlan } from './publicResearchContract.js'
+  isCoverageFixtureSelector, isCoverageFixturePlan, isCategoryFixturePlan, WEBSITE_HASH_RECEIPT_VERSION } from './publicResearchContract.js'
 import { readPublicResearchOperatingPolicy, resolvePublicResearchCredential } from '../config/publicResearchProvider.js'
 import { prepareTavilySearchRequest, prepareCompaniesHouseProfileRequest, validatePublicResearchSourceUrl,
   adaptTavilySearchTransportResponse, adaptCompaniesHouseProfileTransportResponse } from './publicResearchResponseContract.js'
@@ -100,10 +100,11 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
     }, session }
 }
 
-const responseReceipt = (response, elapsedMs) => ({ httpStatus: response.observedHttpStatus ?? response.httpStatus ?? null,
-  responseText: response.responseText ?? null,
+const responseReceipt = (response, elapsedMs, hashOnly = false) => ({
+  ...(hashOnly ? { contractVersion: WEBSITE_HASH_RECEIPT_VERSION } : {}), httpStatus: response.observedHttpStatus ?? response.httpStatus ?? null,
+  responseText: hashOnly ? null : response.responseText ?? null,
   responseTextHash: response.responseText === null || response.responseText === undefined ? null
-    : response.responseTextHash || sourceEvidenceHash(response.responseText),
+    : hashOnly ? sourceEvidenceHash(response.responseText) : response.responseTextHash || sourceEvidenceHash(response.responseText),
   bytesRead: response.bytesRead || 0, elapsedMs,
   transportOutcome: response.transportOutcome || 'COMPLETE',
   bodyComplete: response.bodyComplete ?? response.transportOutcome === 'COMPLETE' })
@@ -125,7 +126,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     if (remaining() <= 0) publicResearchFailure('PUBLIC_RESEARCH_LIMIT_EXCEEDED')
   }
   const recordedBytes = () => context.row.publicResearch.operations.reduce((sum, operation) => sum + (operation.receipt?.bytesRead || 0), 0)
-  const perform = async ({ category, inputIndex = 0, descriptor, run }) => {
+  const perform = async ({ category, inputIndex = 0, descriptor, discovery: linkDiscovery, run }) => {
     if (stopped) return null
     await assertActive()
     const time = remaining(), bytes = plan.limits.maxTotalBytes - recordedBytes()
@@ -136,7 +137,8 @@ export const executePublicResearchOperations = async ({ context, execution, rese
       credential: execution.resolveCredential(operationName), authorization: { operation: operationName,
         approvalRef: plan.approvalRef, releaseRef: plan.releaseId, credentialOwner: plan.credentialOwner,
         spendOwner: plan.spendOwner, expiresAt: plan.expiresAt } })
-    const operation = await reserve({ category, inputIndex, requestDescriptor: descriptor })
+    const operation = await reserve({ category, inputIndex, requestDescriptor: descriptor,
+      ...(linkDiscovery ? { discovery: linkDiscovery } : {}) })
     if (plan.sourceAccess) {
       try { await assertActive() }
       catch (error) {
@@ -159,7 +161,8 @@ export const executePublicResearchOperations = async ({ context, execution, rese
       result = await run(options, { maxResponseBytes: Math.min(plan.limits.maxPageBytes, dispatchBytes),
         timeoutMs: Math.min(6000, plan.limits.maxRequestMs, dispatchTime) })
       const elapsed = Math.max(0, Math.ceil(performance.now() - begin))
-      receipt = responseReceipt(result.transport || result, elapsed)
+      receipt = responseReceipt(result.transport || result, elapsed, plan.mode === 'LIVE' && category === 'WEBSITE')
+      if (result.linkScan) receipt.linkScan = result.linkScan
       mapping = result.mapping
       capture = result.capture
       outcome = result.outcome
@@ -168,7 +171,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
         outcome = 'PARTIAL'; failureReason = 'PUBLIC_RESEARCH_LIMIT_EXCEEDED'
       }
     } catch (error) {
-      receipt = error?.transportReceipt ? responseReceipt(error.transportReceipt, Math.max(0, Math.ceil(performance.now() - begin))) : null
+      receipt = error?.transportReceipt ? responseReceipt(error.transportReceipt, Math.max(0, Math.ceil(performance.now() - begin)), plan.mode === 'LIVE' && category === 'WEBSITE') : null
       failureReason = safeReason(error?.details?.reason)
       outcome = receipt?.transportOutcome === 'LIMIT_EXCEEDED' ? 'FAILED' : 'UNKNOWN'
     }
@@ -193,11 +196,12 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     } })
   }
   const selected = selectPublicResearchWebsites(plan, discovery)
-  if (!stopped) for (let index = 0; index < selected.urls.length; index++) {
-    const url = selected.urls[index]
+  const pages = selected.urls.map(url => ({ url }))
+  if (!stopped) for (let index = 0; index < pages.length; index++) {
+    const { url, discovery: linkDiscovery } = pages[index]
     validatePublicResearchSourceUrl(url)
     if (plan.mode === 'LIVE') assertPublicResearchCaptureAccess(plan.sourceAccess, [url])
-    await perform({ category: 'WEBSITE', inputIndex: index, descriptor: { method: 'GET', url }, run: async (_options, limits) => {
+    const pageResult = await perform({ category: 'WEBSITE', inputIndex: index, descriptor: { method: 'GET', url }, discovery: linkDiscovery, run: async (_options, limits) => {
       const at = new Date().toISOString()
       let material, transport
       if (plan.mode === 'OFFLINE') {
@@ -216,12 +220,29 @@ export const executePublicResearchOperations = async ({ context, execution, rese
         material = acquired
       }
       captures.set(url, material)
-      return { transport, outcome: selected.limitReached && index === selected.urls.length - 1 ? 'PARTIAL' : 'SUCCEEDED',
+      let linkScan, linkedUrls
+      if (plan.websiteTraversal && index === 0) {
+        const scanned = extractPublicResearchPageLinks(transport.responseText, plan.websiteTraversal.maxLinks)
+        const approved = new Set()
+        if (!scanned.base) for (const href of scanned.hrefs) {
+          try {
+            const candidate = new URL(href, url)
+            candidate.hash = ''
+            if (candidate.origin === new URL(url).origin && plan.approvedDiscoveryUrls.includes(candidate.href)) approved.add(candidate.href)
+          } catch { /* Malformed or unapproved anchors do not authorise another request. */ }
+        }
+        linkedUrls = [...approved].slice(0, plan.limits.maxPages - 1)
+        linkScan = { observedAnchorCount: scanned.hrefs.length, truncated: scanned.truncated, baseUnsupported: scanned.base,
+          approvedLinkCount: approved.size, pageLimitReached: approved.size > linkedUrls.length }
+      }
+      return { transport, ...(linkScan ? { linkScan, linkedUrls } : {}), outcome: selected.limitReached && index === selected.urls.length - 1 ? 'PARTIAL' : 'SUCCEEDED',
         ...(selected.limitReached && index === selected.urls.length - 1 ? { failureReason: 'PUBLIC_RESEARCH_PAGE_LIMIT_REACHED' } : {}),
         capture: { sourceId: material.source.sourceId, contentHash: material.source.sourceCapture.originalContentHash,
           evidenceObjectCount: material.evidenceObjects.length } }
     } })
     if (stopped) break
+    if (pageResult?.linkedUrls) for (const child of pageResult.linkedUrls) pages.push({ url: child, discovery: {
+      method: 'HTML_ANCHOR', parentOrdinal: 0, parentContentHash: pageResult.capture.contentHash, depth: 1 } })
   }
   if (!stopped && plan.registry.applicable) {
     const { descriptor } = prepareCompaniesHouseProfileRequest(request)
