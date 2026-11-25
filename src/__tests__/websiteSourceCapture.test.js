@@ -12,6 +12,7 @@ import RuntimeEvidenceObject from '../models/RuntimeEvidenceObject.js'
 import { buildRuntimeSectionEvidenceQualifications } from '../services/runtimeSectionEvidenceQualificationService.js'
 import { hashSectionInput } from '../services/runtimeSectionModelService.js'
 import { buildDiscoveryEvidencePack } from '../services/runtimeStateMutationService.js'
+import { buildRuntimeStateNativeCreationFrameworkState } from '../services/runtimeStateNativeInitializationService.js'
 import FrameworkPackage from '../models/FrameworkPackage.js'
 import { bindAcquisitionSourceProcessing, buildAcquisitionRunOutcomes } from '../services/acquisitionRunService.js'
 import { snapshotHash } from '../utils/outcomeEvidenceSnapshot.js'
@@ -506,6 +507,19 @@ describe('ordinary website intake capture connection (offline)', () => {
   beforeEach(() => { jest.spyOn(FrameworkPackage, 'findById').mockResolvedValue(null) })
   afterEach(() => { jest.restoreAllMocks() })
 
+  test.each([true, false])('capture preserves recorded versus unknown decision history (fresh: %s)', async fresh => {
+    const initial = buildRuntimeStateNativeCreationFrameworkState({ frameworkPackage: {
+      sections: [{ sectionKey: 'company', runtimePath: 'framework_state.sections.company' }],
+    }, stateVersion: 'rsv2:123e4567-e89b-42d3-a456-426614174000' })
+    const previousEvidencePack = fresh ? initial.evidence_pack : { sourceRegistry: [], evidenceObjects: [] }
+    globalThis.fetch.mockResolvedValue(response(fixture.html, { url: websiteUrl }))
+    const pack = await build({ previousEvidencePack })
+    expect(pack.evidenceObjects.length).toBeGreaterThan(0)
+    expect(pack.evidenceObjects.every(row => row.reviewStatus === 'PENDING')).toBe(true)
+    if (fresh) expect(pack.contradictionReviews).toEqual([])
+    else expect(pack).not.toHaveProperty('contradictionReviews')
+  })
+
   const runContext = () => ({ runId: '11111111-1111-4111-8111-111111111111', executionAttemptId: '22222222-2222-4222-8222-222222222222', row: {
     acquisitionProfile: 'STANDARD', inputs: [{ kind: 'BRIEF', inputIndex: 0 },
       { kind: 'WEBSITE', inputIndex: 0, contentHash: snapshotHash(websiteUrl) }],
@@ -897,3 +911,77 @@ describe('ordinary capture support and owner lineage (offline)', () => {
     expect(() => validateSourceCapture(capture)).toThrow()
   })
 })
+
+
+const githubUnitIdentity = { contractVersion: 'public-research-github-capture.v1', owner: 'unit-owner', repository: 'unit-repo', path: 'README.md', commit: 'a'.repeat(40) }
+const githubUnitUrl = 'https://api.github.com/repos/unit-owner/unit-repo/contents/README.md?ref=' + 'a'.repeat(40)
+const githubOptions = () => ({ websiteUrl: githubUnitUrl, acquiredAt: fixture.capturedAt, acquisitionProfile: 'STANDARD',
+  recordSourceCapture: true, retainOriginalBytes: true, nativeGithubCapture: { ...githubUnitIdentity },
+  researchTransport: { maxResponseBytes: 320000, timeoutMs: 1000 } })
+test('GitHub fetch sends fixed public API headers once and retains the actual rendering hash', async () => {
+  globalThis.fetch.mockResolvedValue(new Response(fixture.html, { headers: { 'content-type': 'application/vnd.github.html+json' } }))
+  const material = await acquireWebsiteDiscoveryEvidence(githubOptions())
+  expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+  expect(globalThis.fetch.mock.calls[0][0]).toBe(githubUnitUrl)
+  expect(globalThis.fetch.mock.calls[0][1]).toMatchObject({ redirect: 'manual',
+    headers: { accept: 'application/vnd.github.html+json', 'x-github-api-version': '2026-03-10',
+      'user-agent': 'StorylineOS-Discovery-Acquisition/1.0' } })
+  expect(globalThis.fetch.mock.calls[0][1].headers.authorization).toBeUndefined()
+  expect(material.source.sourceCapture.originalContentHash).toBe(hash(fixture.html))
+  expect(material.source.publicResearchProvenance.category).toBe('GITHUB')
+})
+test.each(['wrong URL', 'branch', 'mixed mode', 'no retention'])('GitHub refuses invalid options before IO: %s', async kind => {
+  const options = githubOptions()
+  if (kind === 'wrong URL') options.websiteUrl += '&extra=1'
+  if (kind === 'branch') options.nativeGithubCapture.commit = 'main'
+  if (kind === 'mixed mode') options.nativeNewsCapture = true
+  if (kind === 'no retention') options.retainOriginalBytes = false
+  await expect(acquireWebsiteDiscoveryEvidence(options)).rejects.toThrow()
+  expect(globalThis.fetch).not.toHaveBeenCalled()
+})
+test.each([['JSON', 200, 'application/json'], ['rate limit', 429, 'application/json'], ['partial', 206, 'text/html']])(
+  'GitHub refuses unsupported %s without a second request', async (_kind, status, type) => {
+    globalThis.fetch.mockResolvedValue(new Response(fixture.html, { status, headers: { 'content-type': type } }))
+    await expect(acquireWebsiteDiscoveryEvidence(githubOptions())).rejects.toMatchObject({ transportReceipt: { httpStatus: status } })
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+  })
+
+const industryUnitUrl = 'https://www.gov.uk/government/statistics/unit-release/unit-release'
+const industryUnitMarker = { contractVersion: 'public-research-industry-capture.v1', reportUrl: industryUnitUrl,
+  reportingPeriodQuote: 'at the start of 2026', reportCaveatQuote: 'official statistics in development' }
+const industryUnitHtml = '<link rel="canonical" href="' + industryUnitUrl + '">'
+  + '<meta property="og:title" content="Unit statistical publication"><meta property="og:url" content="' + industryUnitUrl + '">'
+  + '<meta name="govuk:format" content="html_publication"><meta name="govuk:schema-name" content="html_publication">'
+  + '<meta name="govuk:primary-publishing-organisation" content="Unit department"><meta name="govuk:first-published-at" content="2026-11-05T08:50:47+00:00">'
+  + '<meta name="govuk:content-id" content="11111111-1111-4111-8111-111111111111">'
+  + '<h1>Unit statistical publication</h1><p>Unit business counts at the start of 2026 are attributed estimates, with official statistics in development. Other measures need their own footnotes.</p>'
+const industryOptions = () => ({ websiteUrl: industryUnitUrl, acquiredAt: fixture.capturedAt, acquisitionProfile: 'STANDARD',
+  recordSourceCapture: true, retainOriginalBytes: true, nativeIndustryCapture: { ...industryUnitMarker },
+  researchTransport: { maxResponseBytes: 320000, timeoutMs: 1000 } })
+test('Industry uses one public HTML GET and retains exact returned material without API credentials', async () => {
+  globalThis.fetch.mockResolvedValue(new Response(industryUnitHtml, { headers: { 'content-type': 'text/html' } }))
+  const material = await acquireWebsiteDiscoveryEvidence(industryOptions())
+  expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+  expect(globalThis.fetch.mock.calls[0][0]).toBe(industryUnitUrl)
+  expect(globalThis.fetch.mock.calls[0][1]).toMatchObject({ redirect: 'manual', headers: { 'user-agent': 'StorylineOS-Discovery-Acquisition/1.0' } })
+  expect(globalThis.fetch.mock.calls[0][1].headers.authorization).toBeUndefined()
+  expect(material.source.contentHash).toBe(hash(industryUnitHtml))
+  expect(material.source.publicResearchProvenance.category).toBe('INDUSTRY')
+})
+test.each(['wrong URL', 'missing quote', 'mixed mode', 'no retention', 'no capture'])(
+  'Industry refuses invalid options before IO: %s', async kind => {
+    const options = industryOptions()
+    if (kind === 'wrong URL') options.websiteUrl += '?extra=1'
+    if (kind === 'missing quote') options.nativeIndustryCapture.reportCaveatQuote = ''
+    if (kind === 'mixed mode') options.nativeGithubCapture = githubUnitIdentity
+    if (kind === 'no retention') options.retainOriginalBytes = false
+    if (kind === 'no capture') options.recordSourceCapture = false
+    await expect(acquireWebsiteDiscoveryEvidence(options)).rejects.toThrow()
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+  })
+test.each([[200, 'application/json'], [200, 'text/plain'], [200, ''], [429, 'text/html'], [206, 'text/html'], [302, 'text/html']])(
+  'Industry preserves unsupported HTTP%s/%s without another GET', async (status, type) => {
+    globalThis.fetch.mockResolvedValue(new Response(industryUnitHtml, { status, headers: { 'content-type': type, location: '/elsewhere' } }))
+    await expect(acquireWebsiteDiscoveryEvidence(industryOptions())).rejects.toThrow()
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1)
+  })

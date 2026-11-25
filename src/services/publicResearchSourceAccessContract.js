@@ -59,7 +59,7 @@ export const assessPublicResearchSourceAccess = ({ configuration, policy, scope:
   const searchReady = environment === 'DEVELOPMENT_TEST' && editable && current && providerConfigured && searchConfigured
   const sources = settings.startingUrls.map(url => {
     let status, explanation, basis = null
-    if (!settings.sources.some(key => ['WEBSITE', 'NEWS'].includes(key))) {
+    if (!settings.sources.some(key => ['WEBSITE', 'NEWS', 'GITHUB', 'INDUSTRY'].includes(key))) {
       status = 'NOT_APPLICABLE'; explanation = 'Original website capture is not selected.'
     } else if (!editable) {
       status = 'CAPTURE_RESTRICTED'; explanation = 'This revision cannot receive new captured evidence.'

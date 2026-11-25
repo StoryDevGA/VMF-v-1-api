@@ -71,7 +71,7 @@ export const researchAvailability = ({ configuration, basis, editable, currency 
     let status = 'NOT_SELECTED', reason = 'SOURCE_NOT_SELECTED'
     if (selected) {
       status = 'GATED'; reason = 'OPERATING_APPROVAL_NOT_RECORDED'
-      if (!['WEBSITE', 'SEARCH', 'REGISTRY', 'NEWS'].includes(key)) { status = 'UNAVAILABLE'; reason = 'SOURCE_UNSUPPORTED' }
+      if (!['WEBSITE', 'SEARCH', 'REGISTRY', 'NEWS', 'GITHUB', 'INDUSTRY'].includes(key)) { status = 'UNAVAILABLE'; reason = 'SOURCE_UNSUPPORTED' }
       else if (key === 'REGISTRY') {
         const entity = configuration.settings
         if (entity.countryCode && entity.countryCode !== 'GB' && !entity.ukSubsidiary) {

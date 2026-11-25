@@ -1,5 +1,7 @@
+import { industryCaptureSchema } from './publicResearchIndustryContract.js'
+import { githubCaptureSchema, githubCaptureRequestUrl, githubCaptureHeaders } from './publicResearchGithubContract.js'
 import crypto from 'node:crypto'
-import { researchSourceInputSchema, buildPublicResearchSource, buildNativeNewsSource, projectPublicResearchSource,
+import { researchSourceInputSchema, buildPublicResearchSource, buildNativeGithubSource, buildNativeIndustrySource, buildNativeNewsSource, projectPublicResearchSource,
   assertPublicResearchSourcePairs } from './publicResearchSourceContract.js'
 import { originalSourceLocator, projectOriginalContentReference, originalHash, requireOriginal, decodeOriginalInput } from './evidenceOriginalContentContract.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
@@ -1212,7 +1214,7 @@ const readWebsiteResponseText = async (response, { signal, maxResponseBytes, onP
   }
 }
 
-const fetchWebsiteWithGovernedRedirects = async ({ normalizedUrl, signal, maxRedirects = WEBSITE_ACQUISITION_LIMITS.maxRedirects }) => {
+const fetchWebsiteWithGovernedRedirects = async ({ normalizedUrl, signal, maxRedirects = WEBSITE_ACQUISITION_LIMITS.maxRedirects, nativeGithubCapture }) => {
   let currentUrl = normalizedUrl
 
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
@@ -1227,7 +1229,7 @@ const fetchWebsiteWithGovernedRedirects = async ({ normalizedUrl, signal, maxRed
         redirect: 'manual',
         signal,
         headers: {
-          accept: 'text/html,application/xhtml+xml,text/plain;q=0.8',
+          ...(nativeGithubCapture ? githubCaptureHeaders : { accept: 'text/html,application/xhtml+xml,text/plain;q=0.8' }),
           'user-agent': 'StorylineOS-Discovery-Acquisition/1.0',
         },
       })
@@ -2349,7 +2351,7 @@ export const buildControlledReplayEvidenceFromDecodedHtml = ({ html, descriptor,
 
 export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
   html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt,
-  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture = false,
+  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture = false, nativeGithubCapture, nativeIndustryCapture,
 } = {}) => {
   if (typeof recordSourceCapture !== 'boolean') throw new Error('Website source capture mode must be a boolean.')
   if (typeof html !== 'string') throw new Error('Website decoded HTML must be a string.')
@@ -2421,12 +2423,19 @@ export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
     contentCharacterLimit: characterLimit,
   }
 
-  if (nativeNewsCapture && researchSource !== undefined) throw new Error('Public-source capture modes cannot be combined.')
-  if (researchSource !== undefined || nativeNewsCapture) {
+  if ([nativeNewsCapture, nativeGithubCapture !== undefined, nativeIndustryCapture !== undefined, researchSource !== undefined].filter(Boolean).length > 1)
+    throw new Error('Public-source capture modes cannot be combined.')
+  if (researchSource !== undefined || nativeNewsCapture || nativeGithubCapture !== undefined || nativeIndustryCapture !== undefined) {
     if (evidenceObjects.some(row => !row.evidenceSupport)) {
       throw new Error('Public-source provenance requires exact support for every candidate.')
     }
-    const provenance = nativeNewsCapture ? buildNativeNewsSource(source, html) : buildPublicResearchSource(source, researchSource)
+    const provenance = nativeIndustryCapture !== undefined ? buildNativeIndustrySource(source, html, captureText, nativeIndustryCapture)
+      : nativeGithubCapture !== undefined ? buildNativeGithubSource(source, nativeGithubCapture)
+      : nativeNewsCapture ? buildNativeNewsSource(source, html) : buildPublicResearchSource(source, researchSource)
+    if (nativeGithubCapture !== undefined) {
+      source.label = sourceRegistryEntry.label = `GitHub README · ${provenance.owner}/${provenance.repository}`
+    }
+    if (nativeIndustryCapture !== undefined) source.label = sourceRegistryEntry.label = `Industry report · ${provenance.title}`
     source.publicResearchProvenance = provenance
     sourceRegistryEntry.publicResearchProvenance = structuredClone(provenance)
   }
@@ -2452,6 +2461,8 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   researchTransport,
   researchSource,
   nativeNewsCapture = false,
+  nativeGithubCapture,
+  nativeIndustryCapture,
   observeResearchTransport,
   signal,
   fixtureHtml,
@@ -2468,6 +2479,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
     response = fixtureHtml !== undefined ? new Response(fixtureHtml, { headers: { 'content-type': 'text/html' } }) : await fetchWebsiteWithGovernedRedirects({
       normalizedUrl,
       signal,
+      nativeGithubCapture,
       ...(researchTransport || researchSource ? { maxRedirects: 0 } : {}),
     })
   } catch (err) {
@@ -2491,7 +2503,11 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   }
 
   const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase()
-  const unsupportedContentType = contentType && !/(text\/html|application\/xhtml\+xml|text\/plain)/i.test(contentType)
+  const unsupportedContentType = nativeIndustryCapture !== undefined
+    ? !/^(text\/html|application\/xhtml\+xml)(?:;|$)/i.test(contentType)
+    : nativeGithubCapture !== undefined
+    ? !/^(text\/html|application\/vnd\.github(?:\.v3)?\.html\+json)(?:;|$)/i.test(contentType)
+    : contentType && !/(text\/html|application\/xhtml\+xml|text\/plain)/i.test(contentType)
   if (unsupportedContentType && !researchTransport) {
     throw new Error('Website acquisition only supports HTML or plain text pages in this sprint.')
   }
@@ -2528,7 +2544,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
       throw new Error('Website research response was unsuccessful or partial.')
     const material = buildWebsiteDiscoveryEvidenceFromDecodedHtml({
       html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt, recordSourceCapture,
-      contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture,
+      contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture, nativeGithubCapture, nativeIndustryCapture,
     })
     if (acquisitionIdentity) {
       for (const source of [material.source, material.sourceRegistryEntry]) {
@@ -2547,6 +2563,21 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
 }
 
 export const acquireWebsiteDiscoveryEvidence = async (options = {}) => {
+  if (options.nativeIndustryCapture !== undefined) {
+    const identity = industryCaptureSchema.parse(options.nativeIndustryCapture)
+    if (options.websiteUrl !== identity.reportUrl || !options.researchTransport
+      || options.recordSourceCapture !== true || options.retainOriginalBytes !== true
+      || options.nativeNewsCapture || options.nativeGithubCapture !== undefined || options.researchSource !== undefined)
+      throw new Error('Industry capture requires its exact approved native report request.')
+  }
+  if (options.nativeGithubCapture !== undefined) {
+    githubCaptureSchema.parse(options.nativeGithubCapture)
+    if (options.websiteUrl !== githubCaptureRequestUrl(options.nativeGithubCapture) || !options.researchTransport
+      || options.recordSourceCapture !== true || options.retainOriginalBytes !== true
+      || options.nativeNewsCapture || options.nativeIndustryCapture !== undefined || options.researchSource !== undefined)
+      throw new Error('GitHub capture requires its exact approved native request.')
+  }
+
   if (options.researchSource !== undefined) {
     researchSourceInputSchema.parse(options.researchSource)
     if (options.recordSourceCapture !== true) throw new Error('Public-source provenance requires recorded capture.')

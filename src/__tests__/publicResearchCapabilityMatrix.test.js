@@ -4,8 +4,8 @@ import { researchAvailability } from '../services/researchConfigurationContract.
 
 const basis = { stateVersion: 'fixture-state', updatedAt: '2026-11-23T00:00:00.000Z' }
 const stages = { WEBSITE: 'NATIVE_GATED', SEARCH: 'NATIVE_GATED', REGISTRY: 'SEPARATE_SPRINT',
-  GITHUB: 'INTERNAL_FIXTURE_ONLY', LINKEDIN: 'UNAVAILABLE', SOCIAL: 'UNAVAILABLE',
-  NEWS: 'NATIVE_GATED', REVIEWS: 'UNAVAILABLE', INDUSTRY: 'UNAVAILABLE' }
+  GITHUB: 'NATIVE_GATED', LINKEDIN: 'UNAVAILABLE', SOCIAL: 'UNAVAILABLE',
+  NEWS: 'NATIVE_GATED', REVIEWS: 'UNAVAILABLE', INDUSTRY: 'NATIVE_GATED' }
 const configuration = { configurationVersion: 'fixture-version', configurationHash: 'fixture-hash', saveAuditId: 'fixture-audit',
   scope: {}, context: {}, settings: { sources: ['WEBSITE', 'SEARCH', 'GITHUB', 'NEWS'], countryCode: '' } }
 
@@ -33,7 +33,7 @@ test.each([
   expect(view.capabilityMatrix).toEqual(matrix)
   expect(view).toMatchObject({ canStart: false, executionEnabled: false, reason })
   expect(view.categories.find(row => row.key === 'GITHUB')).toMatchObject(record
-    ? { selected: true, status: 'UNAVAILABLE', reason: 'SOURCE_UNSUPPORTED' }
+    ? { selected: true, status: 'GATED', reason: 'OPERATING_APPROVAL_NOT_RECORDED' }
     : { selected: false, status: 'NOT_SELECTED', reason: 'SOURCE_NOT_SELECTED' })
 })
 
@@ -44,4 +44,19 @@ test('availability responses cannot mutate the server-owned capability catalogue
   first.capabilityMatrix.categories.pop()
   expect(researchAvailability(args).capabilityMatrix).toEqual(matrix)
   expect(matrix.categories[0].implementation).toBe('NATIVE_GATED')
+})
+
+
+test.each(['LINKEDIN', 'SOCIAL', 'REVIEWS'])('%s stays unavailable when explicitly selected; catalogue copy cannot grant execution', key => {
+  const selected = { ...configuration, settings: { ...configuration.settings, sources: [key] } }
+  const view = researchAvailability({ configuration: selected, basis, editable: true, currency: 'CURRENT_BASIS' })
+  expect(view.categories.find(row => row.key === key)).toEqual({ key, selected: true, status: 'UNAVAILABLE', reason: 'SOURCE_UNSUPPORTED' })
+  expect(view).toMatchObject({ canStart: false, executionEnabled: false })
+})
+
+test('Industry implementation metadata stays gated and cannot grant a native request', () => {
+  const selected = { ...configuration, settings: { ...configuration.settings, sources: ['INDUSTRY'] } }
+  const view = researchAvailability({ configuration: selected, basis, editable: true, currency: 'CURRENT_BASIS' })
+  expect(view.categories.find(c => c.key === 'INDUSTRY')).toEqual({ key: 'INDUSTRY', selected: true, status: 'GATED', reason: 'OPERATING_APPROVAL_NOT_RECORDED' })
+  expect(view).toMatchObject({ canStart: false, executionEnabled: false })
 })

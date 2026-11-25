@@ -21,39 +21,39 @@
     },
     {
       "key": "GITHUB",
-      "implementation": "INTERNAL_FIXTURE_ONLY",
-      "method": "Public repository originals",
-      "limitation": "Original capture has been tested with synthetic material. GitHub retrieval cannot yet run from Configure and Start."
+      "implementation": "NATIVE_GATED",
+      "method": "Approved pinned public GitHub README",
+      "limitation": "Captures one permitted public root README at a fixed commit through the GitHub Contents API. The retained material is its API HTML rendering, not raw Markdown or independent Git-object verification. No private access, link following, identity match or latest-state claim."
     },
     {
       "key": "LINKEDIN",
       "implementation": "UNAVAILABLE",
-      "method": "Public professional profiles",
-      "limitation": "No permitted public-profile retrieval method is connected. Private or authenticated profiles stay blocked."
+      "method": "Approved LinkedIn API (not connected)",
+      "limitation": "No approved LinkedIn API connection is configured. Retrieval requires an approved application and supported use case, authorised account scope and retention terms. Do not scrape profiles or use a signed-in browser session as a fallback."
     },
     {
       "key": "SOCIAL",
       "implementation": "UNAVAILABLE",
-      "method": "Public X and Instagram posts",
-      "limitation": "No permitted public-post retrieval method is connected. Private, authenticated or prohibited access stays blocked."
+      "method": "Approved X / Instagram APIs (not connected)",
+      "limitation": "No X or Instagram API connection is configured. Each service needs its own approved application, credentials, permitted account/data scope and retention terms. Instagram account-management access is not blanket permission to research other profiles. No scraping fallback."
     },
     {
       "key": "NEWS",
       "implementation": "NATIVE_GATED",
       "method": "Approved News article",
-      "limitation": "Captures one expressly permitted HTML NewsArticle with recorded publisher metadata. A News-only operating release is required. No links, private access or independent verification."
+      "limitation": "Captures one expressly permitted HTML NewsArticle with recorded publisher metadata. An explicit release may combine it with nominated website pages and discovery-only public search. No links, private access or independent verification."
     },
     {
       "key": "REVIEWS",
       "implementation": "UNAVAILABLE",
-      "method": "Attributed public reviews",
-      "limitation": "Review capture is not connected. Reviewer statements are attributed claims, not independently verified customer outcomes."
+      "method": "Licensed review-provider API (not connected)",
+      "limitation": "No review API is connected. A provider and licence permitting retrieval, attribution and retention must be recorded before implementation. Public visibility or search snippets do not grant those rights. Reviews remain attributed opinions, not verified customer outcomes."
     },
     {
       "key": "INDUSTRY",
-      "implementation": "UNAVAILABLE",
-      "method": "Public industry sources",
-      "limitation": "Industry-source capture is not connected. Market context cannot establish company facts on its own."
+      "implementation": "NATIVE_GATED",
+      "method": "Approved GOV.UK statistical HTML report",
+      "limitation": "Captures one expressly permitted GOV.UK statistical HTML publication. Records its publisher, publication time, content identity and nominated period/caveat quotes from captured text. A current source-specific release is required. No links, downloads, private access, company-identity match or independent statistical verification."
     }
   ]
 }

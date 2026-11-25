@@ -1,3 +1,6 @@
+import { GITHUB_CAPTURE_VERSION, GITHUB_API_VERSION, githubCaptureSchema, githubCaptureRequestUrl, githubCaptureCanonicalUrl } from './publicResearchGithubContract.js'
+import { industryCaptureSchema } from './publicResearchIndustryContract.js'
+import { sourceEvidenceHash } from './sourceEvidenceContract.js'
 import { z } from 'zod'
 import { parse } from 'parse5'
 
@@ -39,11 +42,34 @@ const nativeNewsSchema = z.object({
   permittedInterpretation: text(2000), prohibitedInterpretation: text(2000), limitations: text(2000),
   sourceId: text(240), originalContentHash: hash, requestedUrl: url, finalUrl: url, retrievedAt: date,
 }).strict()
+const nativeGithubSchema = githubCaptureSchema.omit({ contractVersion: true }).extend({
+  contractVersion: z.literal('public-research-source.v3'), mode: z.literal('LIVE_PUBLIC_API'),
+  provider: z.literal('GITHUB_CONTENTS'), category: z.literal('GITHUB'),
+  metadataMethod: z.literal('GITHUB_CONTENTS_RENDERED_HTML'), apiVersion: z.literal(GITHUB_API_VERSION),
+  canonicalUrl: url, publishedAt: z.null(), currentness: z.literal('PINNED_REVISION_NOT_LATEST_STATUS'),
+  permittedInterpretation: text(2000), prohibitedInterpretation: text(2000), limitations: text(2000),
+  sourceId: text(240), originalContentHash: hash, requestedUrl: url, finalUrl: url, retrievedAt: date,
+}).strict()
+const nativeIndustrySchema = z.object({
+  contractVersion: z.literal('public-research-source.v4'), mode: z.literal('LIVE_PUBLIC_WEB'),
+  provider: z.literal('PUBLIC_HTTPS'), category: z.literal('INDUSTRY'),
+  metadataMethod: z.literal('GOVUK_HTML_PUBLICATION_METADATA'),
+  title: text(500), publisher: text(255), publishedAt: z.string().datetime({ offset: true }),
+  publicationContentId: z.string().uuid(), canonicalUrl: url,
+  reportingPeriodQuote: industryCaptureSchema.shape.reportingPeriodQuote,
+  reportCaveatQuote: industryCaptureSchema.shape.reportCaveatQuote,
+  scopeMethod: z.literal('NOMINATED_QUOTES_MATCHED_CAPTURE_TEXT'),
+  currentness: z.literal('PUBLISHER_ASSERTED_NOT_INDEPENDENTLY_VERIFIED'),
+  permittedInterpretation: text(2000), prohibitedInterpretation: text(2000), limitations: text(2000),
+  sourceId: text(240), originalContentHash: hash, requestedUrl: url, finalUrl: url, retrievedAt: date,
+}).strict()
 const fail = () => { throw Object.assign(new Error('Recorded public-source provenance is invalid.'), {
   code: 'PUBLIC_RESEARCH_SOURCE_INVALID', status: 409,
 }) }
 export const validatePublicResearchSource = (value, source) => {
-  const parsed = (value?.contractVersion === 'public-research-source.v2' ? nativeNewsSchema : schema).safeParse(value)
+  const parsed = (value?.contractVersion === 'public-research-source.v4' ? nativeIndustrySchema
+    : value?.contractVersion === 'public-research-source.v3' ? nativeGithubSchema
+    : value?.contractVersion === 'public-research-source.v2' ? nativeNewsSchema : schema).safeParse(value)
   if (!parsed.success) fail()
   const result = parsed.data, capture = source?.sourceCapture
   const locator = source?.sourceRef ?? source?.url
@@ -53,6 +79,14 @@ export const validatePublicResearchSource = (value, source) => {
     || result.retrievedAt !== capture?.capturedAt || result.requestedUrl !== locator
     || result.finalUrl !== result.requestedUrl
     || source.finalUrl !== undefined && result.finalUrl !== source.finalUrl) fail()
+  if (result.contractVersion === 'public-research-source.v3') {
+    const identity = { contractVersion: GITHUB_CAPTURE_VERSION, owner: result.owner, repository: result.repository,
+      path: result.path, commit: result.commit }
+    if (result.requestedUrl !== githubCaptureRequestUrl(identity) || result.canonicalUrl !== githubCaptureCanonicalUrl(identity)) fail()
+  }
+  if (result.contractVersion === 'public-research-source.v4' && (result.canonicalUrl !== result.requestedUrl
+    || !industryCaptureSchema.safeParse({ contractVersion: 'public-research-industry-capture.v1', reportUrl: result.requestedUrl,
+      reportingPeriodQuote: result.reportingPeriodQuote, reportCaveatQuote: result.reportCaveatQuote }).success)) fail()
   return result
 }
 export const projectPublicResearchSource = source => Object.hasOwn(source, 'publicResearchProvenance')
@@ -113,3 +147,58 @@ export const assertPublicResearchSourcePairs = (sources, registry) => {
   }
 }
 
+
+// Identity comes from the approved immutable request, not repository ownership inference.
+export const buildNativeGithubSource = (source, value) => {
+  const identity = githubCaptureSchema.parse(value)
+  return validatePublicResearchSource({ ...identity, contractVersion: 'public-research-source.v3',
+    mode: 'LIVE_PUBLIC_API', provider: 'GITHUB_CONTENTS', category: 'GITHUB',
+    metadataMethod: 'GITHUB_CONTENTS_RENDERED_HTML', apiVersion: GITHUB_API_VERSION,
+    canonicalUrl: githubCaptureCanonicalUrl(identity), publishedAt: null, currentness: 'PINNED_REVISION_NOT_LATEST_STATUS',
+    sourceId: source.sourceId, originalContentHash: source.contentHash, requestedUrl: source.sourceRef ?? source.url,
+    finalUrl: source.finalUrl ?? source.sourceRef ?? source.url, retrievedAt: source.sourceCapture?.capturedAt,
+    permittedInterpretation: 'Attribute recorded repository documentation to the nominated repository at this requested revision.',
+    prohibitedInterpretation: 'No company identity, repository ownership, adoption, security, customer outcome or latest-state verification.',
+    limitations: 'Captured GitHub API HTML rendering, not raw Markdown file bytes or independent Git-object verification. No linked resources were fetched. Publication time is not recorded.',
+  }, source)
+}
+
+// Read only the exact captured publication. Nominated scope quotes are not a
+// claim that every table or metric uses the same period or statistical status.
+export const buildNativeIndustrySource = (source, html, captureText, value) => {
+  const identity = industryCaptureSchema.parse(value)
+  if (typeof html !== 'string' || Buffer.byteLength(html) > 320000 || typeof captureText !== 'string'
+    || sourceEvidenceHash(html) !== source?.contentHash
+    || sourceEvidenceHash(captureText) !== source.sourceCapture?.captureTextHash) fail()
+  const names = ['og:title', 'og:url', 'govuk:format', 'govuk:schema-name',
+    'govuk:primary-publishing-organisation', 'govuk:first-published-at', 'govuk:content-id']
+  const metadata = new Map(), canonical = [], pending = [parse(html)]
+  while (pending.length) {
+    const node = pending.pop(), attrs = Object.fromEntries((node.attrs || []).map(attr => [attr.name, attr.value]))
+    const name = attrs.name || attrs.property
+    if (node.tagName === 'meta' && names.includes(name)) {
+      if (metadata.has(name) || typeof attrs.content !== 'string' || !attrs.content.trim()) fail()
+      metadata.set(name, attrs.content)
+    }
+    if (node.tagName === 'link' && attrs.rel?.split(/\s+/).includes('canonical')) canonical.push(attrs.href)
+    if (node.childNodes) pending.push(...node.childNodes)
+  }
+  const normalized = captureText.replace(/\s+/g, ' ').trim()
+  if (metadata.size !== names.length || canonical.length !== 1 || canonical[0] !== identity.reportUrl
+    || metadata.get('og:url') !== identity.reportUrl || (source.sourceRef ?? source.url) !== identity.reportUrl
+    || metadata.get('govuk:format') !== 'html_publication' || metadata.get('govuk:schema-name') !== 'html_publication'
+    || ![identity.reportingPeriodQuote, identity.reportCaveatQuote].every(quote => normalized.includes(quote))) fail()
+  return validatePublicResearchSource({
+    contractVersion: 'public-research-source.v4', mode: 'LIVE_PUBLIC_WEB', provider: 'PUBLIC_HTTPS', category: 'INDUSTRY',
+    metadataMethod: 'GOVUK_HTML_PUBLICATION_METADATA', title: metadata.get('og:title'),
+    publisher: metadata.get('govuk:primary-publishing-organisation'), publishedAt: metadata.get('govuk:first-published-at'),
+    publicationContentId: metadata.get('govuk:content-id'), canonicalUrl: canonical[0],
+    reportingPeriodQuote: identity.reportingPeriodQuote, reportCaveatQuote: identity.reportCaveatQuote,
+    scopeMethod: 'NOMINATED_QUOTES_MATCHED_CAPTURE_TEXT', currentness: 'PUBLISHER_ASSERTED_NOT_INDEPENDENTLY_VERIFIED',
+    permittedInterpretation: 'Attribute the captured industry and market context to this publication and its recorded publisher.',
+    prohibitedInterpretation: 'No company identity, ownership, customer outcome, latest-state or independently verified statistical conclusion.',
+    limitations: 'Publication metadata and statistical statements are publisher assertions. The nominated period and caveat quotes occur in captured text; they do not apply every metric to one period. Read tables, footnotes and uncertainty in context. No linked resources were fetched.',
+    sourceId: source.sourceId, originalContentHash: source.contentHash, requestedUrl: identity.reportUrl,
+    finalUrl: source.finalUrl ?? identity.reportUrl, retrievedAt: source.sourceCapture?.capturedAt,
+  }, source)
+}

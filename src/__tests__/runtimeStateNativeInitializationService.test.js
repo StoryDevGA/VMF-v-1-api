@@ -54,6 +54,29 @@ describe('runtimeStateNativeInitializationService', () => {
     expect(persisted.framework_state).toEqual({ ...state, lifecycle: { stage: 'DRAFT' } })
   })
 
+  test('records known-empty decision history only for new package-declared workspaces', () => {
+    const state = buildState()
+    expect(state.evidence_pack.contradictionReviews).toEqual([])
+    expect(buildState().evidence_pack.contradictionReviews).not.toBe(state.evidence_pack.contradictionReviews)
+    expect(buildRuntimeStateNativeInitialFrameworkState({ frameworkState: {}, stateVersion }).evidence_pack)
+      .not.toHaveProperty('contradictionReviews')
+    expect(buildRuntimeStateNativeCreationFrameworkState({ frameworkPackage: {}, stateVersion }).evidence_pack)
+      .not.toHaveProperty('contradictionReviews')
+  })
+
+  test.each(['missing', 'null', 'nonempty'])('rejects %s decision history in pristine package creation', async kind => {
+    const state = buildState()
+    if (kind === 'missing') delete state.evidence_pack.contradictionReviews
+    else state.evidence_pack.contradictionReviews = kind === 'null' ? null : [{ reviewId: 'prior-decision' }]
+    const Receipt = jest.fn(), insertMany = jest.fn()
+    await expect(stageRuntimeStateNativeInitialization({
+      runtimeInstance: { ...runtimeInstance, framework_state: state }, frameworkPackage, session,
+      dependencies: { RuntimeStateMigrationReceipt: Receipt, RuntimeStateSection: { insertMany } },
+    })).rejects.toMatchObject({ code: 'RUNTIME_STATE_V2_NATIVE_INITIALIZATION_INVALID' })
+    expect(Receipt).not.toHaveBeenCalled()
+    expect(insertMany).not.toHaveBeenCalled()
+  })
+
   test.each([
     null,
     'not-an-array',

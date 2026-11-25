@@ -18,7 +18,7 @@ import { isPublicResearchRunVersion, isCoverageFixtureRunVersion, coverageFixtur
   publicResearchRunVersionFor, initialPublicResearchState, assertPublicResearchCaptureSource,
   publicResearchHash, publicResearchLedgerHash, publicResearchOperationId, publicResearchInputDescriptors,
   validatePublicResearchState, validatePublicResearchRun, buildPublicResearchOutcomes, publicResearchTerminalStatus,
-  publicPublicResearchSummary } from './publicResearchContract.js'
+  publicPublicResearchSummary, publicResearchPageCategory } from './publicResearchContract.js'
 import { assertSourceEvidenceMetadataPairs, validateSourceCapture } from './sourceEvidenceContract.js'
 import mongoose from 'mongoose'
 import env from '../config/env.js'
@@ -128,7 +128,7 @@ const publicDiscovery = row => {
   // A saved timeout keeps any observed HTTP headers; the adapter uses logical null.
   const transport = operation.receipt.transportOutcome === 'TIMEOUT'
     ? { ...operation.receipt, httpStatus: null } : operation.receipt
-  const mapping = adaptTavilySearchTransportResponse({ request, transport })
+  const mapping = adaptTavilySearchTransportResponse({ request, transport, searchResultScope: plan.searchResultScope })
   if (publicResearchHash(operation.mapping) !== publicResearchHash(mapping)
     || publicResearchHash(operation.requestDescriptor) !== publicResearchHash({ method: 'POST', url: prepared.descriptor.url, body: prepared.body }))
     fail('PUBLIC_RESEARCH_RECEIPT_UNVERIFIED', 'Saved discovery metadata could not be verified.', 503)
@@ -136,7 +136,8 @@ const publicDiscovery = row => {
     status: mapping.status, retrievedAt: operation.completedAt, requestHash: operation.requestHash,
     responseHash: operation.receipt.responseTextHash,
     ...(mapping.queryBinding ? { queryBinding: { ...mapping.queryBinding } } : {}),
-    items: mapping.items.map((item, index) => ({ url: item.url, title: item.title, snippet: item.snippet, resultOrder: index + 1 })) } }
+    ...(mapping.scopeDisposition ? { scopeDisposition: structuredClone(mapping.scopeDisposition) } : {}),
+    items: mapping.items.map((item, index) => ({ url: item.url, title: item.title, snippet: item.snippet, resultOrder: mapping.scopeDisposition ? Number(item.resultId.slice('tavily-result-'.length)) : index + 1 })) } }
 }
 export const publicAcquisitionRun = (row, options = {}) => ({
   ...(isPublicResearchRunVersion(row.contractVersion) ? { plannerVersion: row.plannerVersion,
@@ -427,7 +428,7 @@ export const readNativeOriginalCaptureRun = async ({ runtime, actorUserId, scope
     executionAttemptId: receipt.attemptId, actorUserId: new mongoose.Types.ObjectId(actorUserId) }, deadline, session)
   await verifyPublicResearchRow(row, deadline, session)
   const plan = row.publicResearch.plan
-  const operations = row.publicResearch.operations.filter(operation => operation.category === (plan.newsCapture ? 'NEWS' : 'WEBSITE')
+  const operations = row.publicResearch.operations.filter(operation => operation.category === publicResearchPageCategory(plan, url)
     && operation.inputIndex === receipt.inputIndex && operation.requestDescriptor.method === 'GET'
     && operation.requestDescriptor.url === url && operation.capture?.sourceId === capture.sourceId)
   if (!terminal(row) || !row.canonicalSaved || plan.mode !== 'LIVE' || operations.length !== 1

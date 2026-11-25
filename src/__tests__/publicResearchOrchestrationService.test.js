@@ -383,6 +383,48 @@ test('native News uses the existing HTML owner once, with no search or registry 
       responseTextHash: sourceEvidenceHash('unit article') }), capture: expect.objectContaining({ provenanceHash: publicResearchHash(provenance) }) }))
   expect(input.context.publicResearchCaptures.get(url)).toBe(material)
 })
+
+const combinedExecution = (failAt = null) => {
+  const targets = [url, url + 'about', url + 'news']
+  return create({ settings: { startingUrls: targets, sources: ['WEBSITE', 'SEARCH', 'NEWS'] },
+    policy: { selectedCategories: ['WEBSITE', 'SEARCH', 'NEWS'], startingUrls: targets,
+      newsCapture: { contractVersion: 'public-research-news-capture.v2', articleUrl: targets[2] },
+      limits: { maxElapsedMs: 10000, maxRequestMs: 1000, maxTotalBytes: 20000, maxJsonBytes: 16384, maxPageBytes: 1000, maxPages: 3 } },
+    ...(failAt === 'search' ? { send: async () => new Response('{}', { status: 503 }) } : {}),
+    acquireWebsite: async options => {
+      if (options.websiteUrl === failAt) throw new Error('Unit-only transport failure')
+      const article = options.websiteUrl === targets[2], text = 'Unit-only original for ' + options.websiteUrl
+      expect(options.nativeNewsCapture === true).toBe(article)
+      return { source: { sourceId: article ? 'unit-news' : options.websiteUrl === url ? 'unit-home' : 'unit-about',
+        sourceCapture: { originalContentHash: sourceEvidenceHash(text) },
+        ...(article ? { publicResearchProvenance: { category: 'NEWS', unit: 'Unit-only publisher metadata' } } : {}) },
+        evidenceObjects: [{ reviewStatus: 'PENDING' }], transportReceipt: { httpStatus: 200, transportOutcome: 'COMPLETE',
+          bodyComplete: true, responseText: text, bytesRead: Buffer.byteLength(text) } }
+    } })
+}
+
+test('combined worker sends one Search then two Website pages and the explicitly assigned News article', async () => {
+  const input = combinedExecution()
+  await executePublicResearchOperations(input)
+  expect(input.context.row.publicResearch.operations.map(item => item.category)).toEqual(['SEARCH', 'WEBSITE', 'WEBSITE', 'NEWS'])
+  expect(input.execution.send).toHaveBeenCalledTimes(1)
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(3)
+  const receipts = input.complete.mock.calls.map(([, item]) => item)
+  expect(receipts.slice(1, 3).every(item => !Object.hasOwn(item.capture, 'provenanceHash'))).toBe(true)
+  expect(receipts[3].capture.provenanceHash).toBeDefined()
+  expect([...input.context.publicResearchCaptures.values()].every(item => item.evidenceObjects[0].reviewStatus === 'PENDING')).toBe(true)
+})
+
+test.each(['search', url + 'about', url + 'news'])('combined worker preserves the stop at %s without requesting later targets', async failAt => {
+  const input = combinedExecution(failAt)
+  await executePublicResearchOperations(input)
+  const expectedCalls = failAt === 'search' ? 0 : failAt === url + 'about' ? 2 : 3
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(expectedCalls)
+  expect(input.execution.send).toHaveBeenCalledTimes(1)
+  expect(input.context.publicResearchCaptures.size).toBe(Math.max(0, expectedCalls - 1))
+  expect(input.context.publicResearchMaySave).toBe(expectedCalls > 1)
+  expect(input.context.row.publicResearch.operations).toHaveLength(expectedCalls + 1)
+})
 test.each(['TIMEOUT', 'LIMIT_EXCEEDED'])('News preserves a %s prefix receipt without retry or invented original', async transportOutcome => {
   const input = create({ policy: { selectedCategories: ['NEWS'], newsCapture: { contractVersion: 'public-research-news-capture.v1' } },
     acquireWebsite: async () => { throw Object.assign(new Error('Unit transport stop'), { transportReceipt: {
@@ -396,6 +438,83 @@ test.each(['TIMEOUT', 'LIMIT_EXCEEDED'])('News preserves a %s prefix receipt wit
 })
 test('revoked News authority after reservation stops HTML dispatch', async () => {
   const input = create({ policy: { selectedCategories: ['NEWS'], newsCapture: { contractVersion: 'public-research-news-capture.v1' } } })
+  input.assertActive.mockImplementation(async () => { if (input.reserve.mock.calls.length) throw new Error('Unit authority revoked') })
+  await expect(executePublicResearchOperations(input)).rejects.toThrow('Unit authority revoked')
+  expect(input.execution.acquireWebsite).not.toHaveBeenCalled(); expect(input.execution.resolveCredential).not.toHaveBeenCalled()
+  expect(input.complete).toHaveBeenCalledWith(0, { outcome: 'FAILED', failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null })
+})
+
+
+test.each([false,true])('scope exclusions continue approved capture with allExcluded=%s and never dispatch excluded URLs',async allExcluded=>{
+ const body={query:'site:research.example workflow',request_id:'unit-scope',usage:{credits:1},response_time:0.01,results:[{url,title:'Unit title',content:'Unit snippet'}]};const other={...body.results[0],url:'https://other.example/article'};body.results=allExcluded?[other]:[body.results[0],other]
+ const input=create({send:async()=>new Response(JSON.stringify(body)),policy:{searchResultScope:'EXCLUDE_OUT_OF_SCOPE_V1',approvedDiscoveryUrls:[]}})
+ await executePublicResearchOperations(input)
+ expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
+ expect(input.execution.acquireWebsite.mock.calls[0][0].websiteUrl).toBe(url)
+ expect(input.complete.mock.calls[0][1]).toMatchObject({outcome:allExcluded?'EMPTY':'SUCCEEDED',mapping:{scopeDisposition:{excluded:[{url:other.url,reason:'HOSTNAME_OUTSIDE_APPROVED_SCOPE'}]}}})
+})
+
+
+test('native GitHub reserves one capture and keeps only hashes in the Run without credentials or metadata calls', async () => {
+  const identity = { contractVersion: 'public-research-github-capture.v1', owner: 'unit-owner', repository: 'unit-repo', path: 'README.md', commit: 'a'.repeat(40) }
+  const target = 'https://api.github.com/repos/unit-owner/unit-repo/contents/README.md?ref=' + 'a'.repeat(40)
+  const provenance = { category: 'GITHUB', unit: 'Unit-only pinned source' }
+  const material = { source: { sourceId: 'github_unit', publicResearchProvenance: provenance,
+    sourceCapture: { originalContentHash: sourceEvidenceHash('unit rendering') } }, evidenceObjects: [{}],
+    transportReceipt: { httpStatus: 200, transportOutcome: 'COMPLETE', bodyComplete: true, responseText: 'unit rendering', bytesRead: 14 } }
+  const input = create({ settings: { sources: ['GITHUB'], startingUrls: [target] },
+    policy: { selectedCategories: ['GITHUB'], startingUrls: [target], githubCapture: identity },
+    acquireWebsite: async options => { expect(options.nativeGithubCapture).toEqual(identity); return material } })
+  await executePublicResearchOperations(input)
+  expect(input.execution.resolveCredential).not.toHaveBeenCalled(); expect(input.execution.send).not.toHaveBeenCalled()
+  expect(input.reserve).toHaveBeenCalledTimes(1); expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
+  expect(input.complete).toHaveBeenCalledWith(0, expect.objectContaining({ outcome: 'SUCCEEDED',
+    receipt: expect.objectContaining({ contractVersion: 'public-research-github-receipt.v1', responseText: null,
+      responseTextHash: sourceEvidenceHash('unit rendering') }),
+    capture: expect.objectContaining({ provenanceHash: publicResearchHash(provenance) }) }))
+})
+
+test('native Industry reserves one capture and keeps only hashes in the Run without credentials or metadata calls', async () => {
+  const identity = { contractVersion: 'public-research-industry-capture.v1', reportUrl: 'https://www.gov.uk/government/statistics/unit-release/unit-release', reportingPeriodQuote: 'at the start of 2026', reportCaveatQuote: 'official statistics in development' }
+  const target = identity.reportUrl
+  const provenance = { category: 'INDUSTRY', unit: 'Unit-only pinned source' }
+  const material = { source: { sourceId: 'github_unit', publicResearchProvenance: provenance,
+    sourceCapture: { originalContentHash: sourceEvidenceHash('unit rendering') } }, evidenceObjects: [{}],
+    transportReceipt: { httpStatus: 200, transportOutcome: 'COMPLETE', bodyComplete: true, responseText: 'unit rendering', bytesRead: 14 } }
+  const input = create({ settings: { sources: ['INDUSTRY'], startingUrls: [target] },
+    policy: { selectedCategories: ['INDUSTRY'], startingUrls: [target], industryCapture: identity },
+    acquireWebsite: async options => { expect(options.nativeIndustryCapture).toEqual(identity); return material } })
+  await executePublicResearchOperations(input)
+  expect(input.execution.resolveCredential).not.toHaveBeenCalled(); expect(input.execution.send).not.toHaveBeenCalled()
+  expect(input.reserve).toHaveBeenCalledTimes(1); expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
+  expect(input.complete).toHaveBeenCalledWith(0, expect.objectContaining({ outcome: 'SUCCEEDED',
+    receipt: expect.objectContaining({ contractVersion: 'public-research-industry-receipt.v1', responseText: null,
+      responseTextHash: sourceEvidenceHash('unit rendering') }),
+    capture: expect.objectContaining({ provenanceHash: publicResearchHash(provenance) }) }))
+})
+
+
+test.each(['TIMEOUT', 'LIMIT_EXCEEDED'])('Industry keeps %s prefix hashes without automatic redispatch', async transportOutcome => {
+  const target = 'https://www.gov.uk/government/statistics/unit-release/unit-release'
+  const marker = { contractVersion: 'public-research-industry-capture.v1', reportUrl: target,
+    reportingPeriodQuote: 'at the start of 2026', reportCaveatQuote: 'official statistics in development' }
+  const input = create({ settings: { sources: ['INDUSTRY'], startingUrls: [target] },
+    policy: { selectedCategories: ['INDUSTRY'], startingUrls: [target], industryCapture: marker },
+    acquireWebsite: async () => { throw Object.assign(new Error('Unit transport stop'), { transportReceipt: {
+      httpStatus: 200, transportOutcome, bodyComplete: false, responseText: 'prefix', bytesRead: 6 } }) } })
+  await executePublicResearchOperations(input)
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1); expect(input.execution.send).not.toHaveBeenCalled()
+  expect(input.context.publicResearchMaySave).toBe(false); expect(input.context.publicResearchCaptures.size).toBe(0)
+  expect(input.complete.mock.calls[0][1]).toMatchObject({ receipt: { responseText: null, responseTextHash: sourceEvidenceHash('prefix'),
+    contractVersion: 'public-research-industry-receipt.v1', bodyComplete: false } })
+  expect(input.complete.mock.calls[0][1].capture).toBeUndefined()
+})
+test('Industry authority revoked after reservation stops the native GET', async () => {
+  const target = 'https://www.gov.uk/government/statistics/unit-release/unit-release'
+  const input = create({ settings: { sources: ['INDUSTRY'], startingUrls: [target] },
+    policy: { selectedCategories: ['INDUSTRY'], startingUrls: [target], industryCapture: {
+      contractVersion: 'public-research-industry-capture.v1', reportUrl: target,
+      reportingPeriodQuote: 'at the start of 2026', reportCaveatQuote: 'official statistics in development' } } })
   input.assertActive.mockImplementation(async () => { if (input.reserve.mock.calls.length) throw new Error('Unit authority revoked') })
   await expect(executePublicResearchOperations(input)).rejects.toThrow('Unit authority revoked')
   expect(input.execution.acquireWebsite).not.toHaveBeenCalled(); expect(input.execution.resolveCredential).not.toHaveBeenCalled()

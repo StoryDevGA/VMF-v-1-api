@@ -1,6 +1,6 @@
 import { expect, test } from '@jest/globals'
 import { buildPublicResearchPlan, selectPublicResearchWebsites, validatePublicResearchPlan,
-  publicResearchHash } from '../services/publicResearchContract.js'
+  publicResearchHash, publicResearchPageCategory } from '../services/publicResearchContract.js'
 
 const at = '2026-11-16T00:00:00.000Z', requestKey = '11111111-1111-4111-8111-111111111111'
 const scope = { customerId: '1'.repeat(24), tenantId: '2'.repeat(24), runtimeInstanceId: '3'.repeat(24), runtimeInstanceKey: 'research-r1' }
@@ -143,6 +143,56 @@ test('native News is an explicit single-article release without other category o
   expect(plan.newsCapture.contractVersion).toBe('public-research-news-capture.v1')
   expect(buildPublicResearchPlan(input())).not.toHaveProperty('newsCapture')
 })
+
+const combinedNewsInput = () => {
+  const args = newsInput()
+  args.configuration.settings.sources = ['WEBSITE', 'SEARCH', 'NEWS']
+  args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = [
+    'https://research.example/', 'https://research.example/about', 'https://research.example/news/article',
+  ]
+  args.policy.newsCapture = { contractVersion: 'public-research-news-capture.v2',
+    articleUrl: args.policy.approvedStartingUrls[2] }
+  args.policy.approvedTerms = ['public information']
+  Object.assign(args.policy.limits, { maxPages: 3, maxSearchRequests: 1, maxCostMicros: 8000, searchRequestCostMicros: 8000 })
+  return args
+}
+
+test('combined release explicitly assigns one News article while preserving Website and Search targets', () => {
+  const args = combinedNewsInput(), plan = buildPublicResearchPlan(args)
+  expect(validatePublicResearchPlan(plan)).toBe(plan)
+  expect(plan.newsCapture).toEqual(args.policy.newsCapture)
+  expect(selectPublicResearchWebsites(plan, [{ url: 'https://research.example/unapproved' }]).urls)
+    .toEqual(args.policy.approvedStartingUrls)
+})
+
+test('combined mapping follows the declared URL rather than a fixed News position', () => {
+  const args = combinedNewsInput(), targets = args.policy.approvedStartingUrls
+  targets.splice(1, 2, targets[2], targets[1])
+  const plan = buildPublicResearchPlan(args)
+  expect(targets.map(target => publicResearchPageCategory(plan, target))).toEqual(['WEBSITE', 'NEWS', 'WEBSITE'])
+  expect(() => publicResearchPageCategory(plan, 'https://research.example/not-approved')).toThrow()
+})
+
+test.each(['missing article', 'unlisted article', 'first URL is News', 'query', 'duplicate', 'wrong version',
+  'missing Search', 'registry', 'spare page', 'discovery', 'offline', 'traversal'])(
+  'combined release rejects ambiguous or expanded targets: %s', kind => {
+    const args = combinedNewsInput()
+    if (kind === 'missing article') delete args.policy.newsCapture.articleUrl
+    if (kind === 'unlisted article') args.policy.newsCapture.articleUrl = 'https://research.example/unlisted'
+    if (kind === 'first URL is News') args.policy.newsCapture.articleUrl = args.policy.approvedStartingUrls[0]
+    if (kind === 'query') args.policy.newsCapture.articleUrl += '?next=private'
+    if (kind === 'duplicate') args.policy.approvedStartingUrls[1] = args.policy.approvedStartingUrls[0]
+    if (kind === 'wrong version') args.policy.newsCapture.contractVersion = 'public-research-news-capture.v1'
+    if (kind === 'missing Search') args.configuration.settings.sources = ['WEBSITE', 'NEWS']
+    if (kind === 'registry') args.configuration.settings.sources.push('REGISTRY')
+    if (kind === 'spare page') {
+      args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = args.policy.approvedStartingUrls.filter(url => !url.endsWith('/about'))
+    }
+    if (kind === 'discovery') args.policy.approvedDiscoveryUrls = ['https://research.example/extra']
+    if (kind === 'offline') args.mode = 'OFFLINE'
+    if (kind === 'traversal') args.policy.websiteTraversal = { contractVersion: 'public-research-website-traversal.v1', maxDepth: 1, maxLinks: 100 }
+    invalid(args)
+  })
 test.each(['missing opt-in', 'offline', 'mixed', 'two pages', 'query', 'discovery', 'search budget', 'registry budget', 'cost', 'traversal', 'fixture'])(
   'rejects unsupported News scope: %s', kind => {
     const args = newsInput()
@@ -158,4 +208,86 @@ test.each(['missing opt-in', 'offline', 'mixed', 'two pages', 'query', 'discover
     if (kind === 'traversal') args.policy.websiteTraversal = { contractVersion: 'public-research-website-traversal.v1', maxDepth: 1, maxLinks: 100 }
     if (kind === 'fixture') args.fixture = { fixtureId: 'unit' }
     invalid(args)
+  })
+
+
+const scopePolicyInput=()=>{const args=input();args.mode='LIVE';args.policy.expiresAt='2099-01-01T00:00:00.000Z';args.searchConfigured=true;args.configuration.settings.sources=['WEBSITE','SEARCH'];args.policy.approvedDiscoveryUrls=[];delete args.policy.company;args.policy.searchResultScope='EXCLUDE_OUT_OF_SCOPE_V1';return args}
+test('explicit Search scope policy seals the new interpretation without adding capture targets',()=>{const args=scopePolicyInput();const plan=buildPublicResearchPlan(args);expect(plan.searchResultScope).toBe('EXCLUDE_OUT_OF_SCOPE_V1');expect(plan.startingUrls).toEqual(args.configuration.settings.startingUrls);expect(plan.approvedDiscoveryUrls).toEqual([])})
+test.each(['offline','no Search','discovered captures','unknown policy'])('refuses scope policy for %s',kind=>{const args=scopePolicyInput();if(kind==='offline')args.mode='OFFLINE';if(kind==='no Search')args.configuration.settings.sources=['WEBSITE'];if(kind==='discovered captures')args.policy.approvedDiscoveryUrls=['https://research.example/about'];if(kind==='unknown policy')args.policy.searchResultScope='UNKNOWN';invalid(args)})
+
+
+const githubUnitIdentity = { contractVersion: 'public-research-github-capture.v1', owner: 'unit-owner', repository: 'unit-repo', path: 'README.md', commit: 'a'.repeat(40) }
+const githubUnitUrl = 'https://api.github.com/repos/unit-owner/unit-repo/contents/README.md?ref=' + 'a'.repeat(40)
+const githubInput = () => {
+  const args = newsInput(); delete args.policy.newsCapture
+  args.configuration.settings.sources = ['GITHUB']; args.policy.githubCapture = { ...githubUnitIdentity }
+  args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = [githubUnitUrl]
+  return args
+}
+test('GitHub requires an explicit pinned native request and creates only one physical capture input', () => {
+  const plan = buildPublicResearchPlan(githubInput())
+  expect(validatePublicResearchPlan(plan)).toBe(plan)
+  expect(publicResearchPageCategory(plan, githubUnitUrl)).toBe('GITHUB')
+  expect(selectPublicResearchWebsites(plan).urls).toEqual([githubUnitUrl])
+  expect(() => publicResearchPageCategory(plan, githubUnitUrl + '&extra=1')).toThrow()
+  expect(buildPublicResearchPlan(input())).not.toHaveProperty('githubCapture')
+})
+test.each(['missing marker', 'branch', 'path', 'owner', 'URL', 'extra URL', 'mixed category', 'offline', 'search', 'cost', 'traversal', 'News'])(
+  'refuses invalid native GitHub plan: %s', kind => {
+    const args = githubInput()
+    if (kind === 'missing marker') delete args.policy.githubCapture
+    if (kind === 'branch') args.policy.githubCapture.commit = 'main'
+    if (kind === 'path') args.policy.githubCapture.path = '../LICENSE'
+    if (kind === 'owner') args.policy.githubCapture.owner = 'user/name'
+    if (kind === 'URL') args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = [githubUnitUrl + '&extra=1']
+    if (kind === 'extra URL') args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = [githubUnitUrl, 'https://elsewhere.example/']
+    if (kind === 'mixed category') args.configuration.settings.sources.push('WEBSITE')
+    if (kind === 'offline') args.mode = 'OFFLINE'
+    if (kind === 'search') args.policy.limits.maxSearchRequests = 1
+    if (kind === 'cost') args.policy.limits.maxCostMicros = 1
+    if (kind === 'traversal') args.policy.websiteTraversal = { contractVersion: 'public-research-website-traversal.v1', maxDepth: 1, maxLinks: 100 }
+    if (kind === 'News') args.policy.newsCapture = { contractVersion: 'public-research-news-capture.v1' }
+    expect(() => buildPublicResearchPlan(args)).toThrow()
+  })
+
+const industryUnitUrl = 'https://www.gov.uk/government/statistics/unit-release/unit-release'
+const industryInput = () => {
+  const args = newsInput(); delete args.policy.newsCapture
+  args.configuration.settings.sources = ['INDUSTRY']
+  args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = [industryUnitUrl]
+  args.policy.industryCapture = { contractVersion: 'public-research-industry-capture.v1', reportUrl: industryUnitUrl,
+    reportingPeriodQuote: 'at the start of 2026', reportCaveatQuote: 'official statistics in development' }
+  return args
+}
+test('Industry requires one explicit native publication marker and one physical capture', () => {
+  const plan = buildPublicResearchPlan(industryInput())
+  expect(validatePublicResearchPlan(plan)).toBe(plan)
+  expect(publicResearchPageCategory(plan, industryUnitUrl)).toBe('INDUSTRY')
+  expect(selectPublicResearchWebsites(plan).urls).toEqual([industryUnitUrl])
+  expect(() => publicResearchPageCategory(plan, industryUnitUrl + '?extra=1')).toThrow()
+  expect(buildPublicResearchPlan(input())).not.toHaveProperty('industryCapture')
+})
+test.each(['missing marker', 'empty period', 'empty caveat', 'extra marker field', 'foreign host', 'query', 'fragment', 'path',
+  'URL mismatch', 'extra URL', 'mixed category', 'offline', 'search', 'registry', 'cost', 'traversal', 'News', 'GitHub'])(
+  'Industry refuses expanded or unsupported plan: %s', kind => {
+    const args = industryInput(), marker = args.policy.industryCapture
+    if (kind === 'missing marker') delete args.policy.industryCapture
+    if (kind === 'empty period') marker.reportingPeriodQuote = ''
+    if (kind === 'empty caveat') marker.reportCaveatQuote = ''
+    if (kind === 'extra marker field') marker.unproved = true
+    if (kind === 'foreign host') marker.reportUrl = 'https://other.example/government/statistics/unit-release/unit-release'
+    if (kind === 'query') marker.reportUrl += '?extra=1'
+    if (kind === 'fragment') marker.reportUrl += '#context'
+    if (kind === 'path') marker.reportUrl = 'https://www.gov.uk/government/statistics/../private'
+    if (kind === 'URL mismatch') args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = [industryUnitUrl + '-other']
+    if (kind === 'extra URL') args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = [industryUnitUrl, industryUnitUrl + '-other']
+    if (kind === 'mixed category') args.configuration.settings.sources.push('WEBSITE')
+    if (kind === 'offline') args.mode = 'OFFLINE'
+    if (kind === 'search') args.policy.limits.maxSearchRequests = 1
+    if (kind === 'registry') args.policy.limits.maxRegistryRequests = 1
+    if (kind === 'cost') args.policy.limits.maxCostMicros = 1
+    if (kind === 'traversal') args.policy.websiteTraversal = { contractVersion: 'public-research-website-traversal.v1', maxDepth: 1, maxLinks: 100 }
+    if (kind === 'News') args.policy.newsCapture = { contractVersion: 'public-research-news-capture.v1' }
+    if (kind === 'GitHub') args.policy.githubCapture = { ...githubUnitIdentity }
+    expect(() => buildPublicResearchPlan(args)).toThrow()
   })

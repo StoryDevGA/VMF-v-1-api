@@ -1,4 +1,4 @@
-import { buildNativeNewsSource } from '../services/publicResearchSourceContract.js'
+import { buildNativeNewsSource, buildNativeGithubSource, buildNativeIndustrySource } from '../services/publicResearchSourceContract.js'
 import { expect, test } from '@jest/globals'
 import { ACQUISITION_HISTORY_PROJECTION, publicAcquisitionRun } from '../services/acquisitionRunService.js'
 import { buildPublicResearchPlan, initialPublicResearchState, publicResearchOperationId, publicResearchHash,
@@ -178,8 +178,9 @@ test('a complete parent captured at the total deadline stays partial when its ap
 
 
 // Unit samples only: exercise the public projection, never dispatch or persist.
-const discoveryRow = (results = [{ title: 'Unit title', url: 'https://unit.example/about', content: 'Unit snippet' }], httpStatus = 200) => {
+const discoveryRow = (results = [{ title: 'Unit title', url: 'https://unit.example/about', content: 'Unit snippet' }], httpStatus = 200, searchResultScope) => {
  const row = rowFor(['SEARCH', 'WEBSITE'], true), plan = row.publicResearch.plan
+ if (searchResultScope) plan.searchResultScope = searchResultScope
  const configuration = row.researchConfiguration
  Object.assign(configuration, { contractVersion: 'public-research-configuration.v1',
   scope: { customerId: row.customerId, tenantId: row.tenantId, runtimeInstanceId: row.runtimeInstanceId, runtimeInstanceKey: row.runtimeInstanceKey },
@@ -202,7 +203,7 @@ const discoveryRow = (results = [{ title: 'Unit title', url: 'https://unit.examp
  operation.operationId = publicResearchOperationId(row, operation)
  const body = JSON.stringify(httpStatus === 200 ? { query: prepared.query, request_id: 'unit-request', results, usage: { credits: 1 }, response_time: 0.01 } : {})
  Object.assign(operation.receipt, { httpStatus, responseText: body, responseTextHash: sourceEvidenceHash(body), bytesRead: Buffer.byteLength(body) })
- operation.mapping = adaptTavilySearchTransportResponse({ request, transport: operation.receipt })
+ operation.mapping = adaptTavilySearchTransportResponse({ request, transport: operation.receipt, searchResultScope: plan.searchResultScope })
  if (httpStatus !== 200) {
   row.publicResearch.operations.pop(); operation.outcome = 'FAILED'; row.status = 'FAILED'; row.canonicalSaved = false
   delete row.outputStateVersion; delete row.saveAuditId; delete row.saveAuditSignature; delete row.saveAuditSignatureVersion
@@ -297,6 +298,93 @@ const nativeNewsRow = () => {
   row.inputs = publicResearchInputDescriptors(plan); row.outcomes = buildPublicResearchOutcomes(row, true)
   return { row, source }
 }
+
+// Unit-only combined records: no persistence, provider request or human decision.
+const combinedResearchRow = (searchResultScope) => {
+  const row = discoveryRow(searchResultScope ? [{url:'https://unit.example/a',title:'A',content:'Unit'},{url:'https://other.example/b',title:'B',content:'Unit'}] : undefined, 200, searchResultScope), state = row.publicResearch, plan = state.plan, config = row.researchConfiguration
+  const targets = ['https://unit.example/', 'https://unit.example/about', 'https://unit.example/news']
+  config.settings.sources = ['WEBSITE', 'SEARCH', 'NEWS']; config.settings.startingUrls = targets
+  config.configurationHash = researchConfigurationHash(config)
+  plan.binding.configurationHash = plan.sourceAccess.configurationHash = config.configurationHash
+  plan.selectedCategories = [...config.settings.sources]; plan.startingUrls = targets; plan.limits.maxPages = targets.length
+  plan.newsCapture = { contractVersion: 'public-research-news-capture.v2', articleUrl: targets[2] }
+  const access = plan.sourceAccess.sources[0]
+  plan.sourceAccess.sources = targets.map(url => ({ ...structuredClone(access), url, basis: { ...structuredClone(access.basis), url } }))
+  const { planHash: previousHash, ...body } = plan; plan.planHash = publicResearchHash(body)
+  const website = state.operations[1], about = structuredClone(website), news = structuredClone(website)
+  about.ordinal = 2; about.inputIndex = 1; about.requestDescriptor.url = targets[1]; about.capture.sourceId = 'unit-about'
+  news.ordinal = 3; news.inputIndex = 2; news.category = 'NEWS'; news.requestDescriptor.url = targets[2]; news.capture.sourceId = 'unit-news'
+  const source = { sourceId: news.capture.sourceId, sourceType: 'WEBSITE', sourceRef: targets[2], contentHash: '',
+    sourceCapture: { sourceId: news.capture.sourceId, originalContentHash: '', capturedAt: news.completedAt } }
+  const html = '<script type="application/ld+json">' + JSON.stringify({ '@context': 'https://schema.org', '@type': 'NewsArticle',
+    mainEntityOfPage: { '@id': source.sourceRef }, name: 'Unit article', publisher: { '@type': 'Organization', name: 'Unit publisher' } }) + '</script>'
+  source.contentHash = source.sourceCapture.originalContentHash = news.capture.contentHash = news.receipt.responseTextHash = sourceEvidenceHash(html)
+  source.publicResearchProvenance = buildNativeNewsSource(source, html)
+  news.capture.provenanceHash = publicResearchHash(source.publicResearchProvenance)
+  news.receipt.contractVersion = 'public-research-news-receipt.v1'; news.receipt.bytesRead = Buffer.byteLength(html)
+  state.operations = [state.operations[0], website, about, news]
+  for (const operation of state.operations) {
+    operation.requestHash = publicResearchHash(operation.requestDescriptor)
+    operation.operationId = publicResearchOperationId(row, operation)
+  }
+  state.ledgerSequence = state.operations.length * 2; state.ledgerHash = publicResearchLedgerHash(state)
+  row.inputs = publicResearchInputDescriptors(plan); row.outcomes = buildPublicResearchOutcomes(row, true)
+  return { row, source }
+}
+
+test('one native combined receipt preserves Search metadata and distinct Website/News originals', () => {
+  const { row, source } = combinedResearchRow(), before = JSON.stringify(row)
+  const projected = publicAcquisitionRun(selectedHistoryFields(row))
+  expect(projected.discovery).toMatchObject({ originalEvidence: false, classification: 'DISCOVERY_METADATA_ONLY' })
+  expect(projected.publicResearch.newsCapture).toMatchObject({ articleUrl: source.sourceRef, inputIndex: 2 })
+  expect(projected.publicResearch.receipts.map(item => item.category)).toEqual(['SEARCH', 'WEBSITE', 'WEBSITE', 'NEWS'])
+  expect(projected.publicResearch.categories.find(item => item.key === 'WEBSITE')).toMatchObject({ evidenceObjectCount: 2, notAttemptedCount: 0 })
+  expect(projected.publicResearch.categories.find(item => item.key === 'NEWS')).toMatchObject({ evidenceObjectCount: 1, notAttemptedCount: 0 })
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, row.publicResearch.operations[3], source)).not.toThrow()
+  expect(JSON.stringify(row)).toBe(before)
+})
+
+test('combined Website source cannot inherit News publisher provenance', () => {
+  const { row, source } = combinedResearchRow(), operation = row.publicResearch.operations[1]
+  const website = { sourceId: operation.capture.sourceId, sourceType: 'WEBSITE', sourceRef: operation.requestDescriptor.url,
+    contentHash: operation.capture.contentHash }
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, operation, website)).not.toThrow()
+  website.publicResearchProvenance = source.publicResearchProvenance
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, operation, website)).toThrow()
+})
+
+test.each(['category', 'URL', 'index', 'duplicate target', 'missing provenance'])(
+  'combined history rejects a resealed %s mismatch', kind => {
+    const { row } = combinedResearchRow(), state = row.publicResearch, article = state.operations[3]
+    if (kind === 'category') article.category = 'WEBSITE'
+    if (kind === 'URL') article.requestDescriptor.url = state.plan.startingUrls[1]
+    if (kind === 'index') article.inputIndex = 1
+    if (kind === 'duplicate target') state.operations[2].inputIndex = 0
+    if (kind === 'missing provenance') delete article.capture.provenanceHash
+    article.requestHash = publicResearchHash(article.requestDescriptor)
+    article.operationId = publicResearchOperationId(row, article)
+    state.ledgerHash = publicResearchLedgerHash(state)
+    expect(() => validatePublicResearchRun(row)).toThrow()
+  })
+
+test('combined partial receipt identifies an unattempted News target without inventing a request', () => {
+  const { row } = combinedResearchRow(), state = row.publicResearch
+  state.operations.pop(); state.ledgerSequence = state.operations.length * 2; state.ledgerHash = publicResearchLedgerHash(state)
+  row.status = publicResearchTerminalStatus(state); row.outcomes = buildPublicResearchOutcomes(row, true)
+  expect(row.status).toBe('PARTIALLY_SUCCEEDED')
+  const summary = publicAcquisitionRun(selectedHistoryFields(row)).publicResearch
+  expect(summary.categories.find(item => item.key === 'NEWS')).toMatchObject({ status: 'NOT_ATTEMPTED', notAttemptedCount: 1, unknownCount: 0, failedCount: 0 })
+  expect(summary.receipts).toHaveLength(3)
+  expect(row.outcomes[3]).toMatchObject({ status: 'UNATTEMPTED', evidenceObjectCount: 0 })
+})
+
+test('combined history refuses a Succeeded claim while its News target was never attempted', () => {
+  const { row } = combinedResearchRow(), state = row.publicResearch
+  state.operations.pop(); state.ledgerSequence = state.operations.length * 2; state.ledgerHash = publicResearchLedgerHash(state)
+  row.outcomes = buildPublicResearchOutcomes(row, true)
+  expect(row.status).toBe('SUCCEEDED')
+  expect(() => validatePublicResearchRun(row)).toThrow()
+})
 test('native News category, minimized receipt and provenance hash survive actual history projection', () => {
   const { row, source } = nativeNewsRow(), before = JSON.stringify(row)
   const projected = publicAcquisitionRun(selectedHistoryFields(row))
@@ -347,4 +435,133 @@ test.each(['refused', 'unknown'])('native News history preserves %s without a tr
     failedCount: kind === 'refused' ? 1 : 0, unknownCount: kind === 'unknown' ? 1 : 0, evidenceObjectCount: 0 })
   expect(projected.outcomes).toEqual([expect.objectContaining({ kind: 'WEBSITE', inputIndex: 0, status: 'FAILED', evidenceObjectCount: 0 })])
   expect(JSON.stringify(row)).toBe(before)
+})
+
+
+test('scoped discovery projection revalidates actual body and preserves excluded and accepted provider positions',()=>{
+ const row=discoveryRow([{url:'https://unit.example/a',title:'A',content:'Unit'},{url:'https://other.example/b',title:'B',content:'Unit'},{url:'https://unit.example/c',title:'C',content:'Unit'}],200,'EXCLUDE_OUT_OF_SCOPE_V1')
+ const result=publicAcquisitionRun(row)
+ expect(result.discovery.items.map(item=>item.resultOrder)).toEqual([1,3])
+ expect(result.discovery.scopeDisposition).toMatchObject({receivedCount:3,excluded:[{url:'https://other.example/b',resultOrder:2}]})
+ expect(result.publicResearch.qualifications).toContain('SEARCH_OUT_OF_SCOPE_RESULTS_EXCLUDED')
+ row.publicResearch.operations[0].mapping.scopeDisposition.excluded[0].resultOrder=1;row.publicResearch.ledgerHash=publicResearchLedgerHash(row.publicResearch)
+ expect(()=>publicAcquisitionRun(row)).toThrow()
+})
+
+
+test('excluded Search plus incomplete News transport emits nine truthful qualifications',()=>{
+ const {row}=combinedResearchRow('EXCLUDE_OUT_OF_SCOPE_V1'),state=row.publicResearch,news=state.operations[3]
+ delete news.capture;news.outcome='FAILED';news.failureReason='PUBLIC_RESEARCH_TRANSPORT_INVALID'
+ Object.assign(news.receipt,{bodyComplete:false,transportOutcome:'TIMEOUT',responseTextHash:sourceEvidenceHash('prefix'),bytesRead:6})
+ state.ledgerHash=publicResearchLedgerHash(state);row.status=publicResearchTerminalStatus(state);row.outcomes=buildPublicResearchOutcomes(row,true)
+ const projected=publicAcquisitionRun(row)
+ expect(projected.status).toBe('PARTIALLY_SUCCEEDED');expect(projected.publicResearch.qualifications).toHaveLength(9)
+ expect(projected.publicResearch.qualifications).toContain('SEARCH_OUT_OF_SCOPE_RESULTS_EXCLUDED')
+ expect(projected.publicResearch.qualifications).toContain('RESPONSE_PREFIX_OR_WITHHELD_BODY')
+})
+
+
+const nativeGithubRow = () => {
+  const { row, source } = nativeNewsRow(), plan = row.publicResearch.plan, configuration = row.researchConfiguration
+  const identity = { contractVersion: 'public-research-github-capture.v1', owner: 'unit-owner', repository: 'unit-repo', path: 'README.md', commit: 'a'.repeat(40) }
+  const target = 'https://api.github.com/repos/unit-owner/unit-repo/contents/README.md?ref=' + 'a'.repeat(40)
+  delete plan.newsCapture; plan.githubCapture = identity; plan.selectedCategories = ['GITHUB']; plan.startingUrls = [target]; plan.hostname = 'api.github.com'
+  configuration.settings.sources = ['GITHUB']; configuration.settings.startingUrls = [target]
+  configuration.configurationHash = researchConfigurationHash(configuration)
+  plan.binding.configurationHash = plan.sourceAccess.configurationHash = configuration.configurationHash
+  plan.sourceAccess.sources[0].url = plan.sourceAccess.sources[0].basis.url = target
+  const { planHash, ...body } = plan; plan.planHash = publicResearchHash(body)
+  source.sourceRef = target; source.publicResearchProvenance = buildNativeGithubSource(source, identity)
+  const operation = row.publicResearch.operations[0]
+  operation.category = 'GITHUB'; operation.requestDescriptor.url = target; operation.requestHash = publicResearchHash(operation.requestDescriptor)
+  operation.receipt.contractVersion = 'public-research-github-receipt.v1'
+  operation.capture.provenanceHash = publicResearchHash(source.publicResearchProvenance)
+  operation.operationId = publicResearchOperationId(row, operation)
+  row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+  row.inputs = publicResearchInputDescriptors(plan); row.outcomes = buildPublicResearchOutcomes(row, true)
+  return { row, source }
+}
+test('native GitHub category, minimized receipt and source identity survive existing history projection', () => {
+  const { row, source } = nativeGithubRow()
+  const projected = publicAcquisitionRun(selectedHistoryFields(row))
+  expect(projected.publicResearch.githubCapture.commit).toBe('a'.repeat(40))
+  expect(projected.publicResearch.categories.find(category => category.key === 'GITHUB')).toMatchObject({ status: 'SUCCEEDED', evidenceObjectCount: 1 })
+  expect(projected.publicResearch.receipts[0]).toMatchObject({ category: 'GITHUB', bodyDisposition: 'NOT_RETAINED_IN_RUN',
+    provenanceHash: publicResearchHash(source.publicResearchProvenance) })
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, row.publicResearch.operations[0], source)).not.toThrow()
+})
+test.each(['missing marker', 'wrong target', 'missing provenance hash', 'unmarked receipt'])('rejects inconsistent native GitHub receipt %s', kind => {
+  const { row } = nativeGithubRow(), operation = row.publicResearch.operations[0]
+  if (kind === 'missing marker') delete row.publicResearch.plan.githubCapture
+  if (kind === 'wrong target') operation.requestDescriptor.url += '&extra=1'
+  if (kind === 'missing provenance hash') delete operation.capture.provenanceHash
+  if (kind === 'unmarked receipt') delete operation.receipt.contractVersion
+  operation.requestHash = publicResearchHash(operation.requestDescriptor); operation.operationId = publicResearchOperationId(row, operation)
+  const { planHash, ...body } = row.publicResearch.plan; row.publicResearch.plan.planHash = publicResearchHash(body)
+  row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+  expect(() => validatePublicResearchState(row.publicResearch)).toThrow()
+})
+
+const industryUnitUrl = 'https://www.gov.uk/government/statistics/unit-release/unit-release'
+const industryUnitMarker = { contractVersion: 'public-research-industry-capture.v1', reportUrl: industryUnitUrl,
+  reportingPeriodQuote: 'at the start of 2026', reportCaveatQuote: 'official statistics in development' }
+const industryUnitHtml = '<link rel="canonical" href="' + industryUnitUrl + '">'
+  + '<meta property="og:title" content="Unit statistical publication"><meta property="og:url" content="' + industryUnitUrl + '">'
+  + '<meta name="govuk:format" content="html_publication"><meta name="govuk:schema-name" content="html_publication">'
+  + '<meta name="govuk:primary-publishing-organisation" content="Unit department"><meta name="govuk:first-published-at" content="2026-11-05T08:50:47+00:00">'
+  + '<meta name="govuk:content-id" content="11111111-1111-4111-8111-111111111111">'
+  + '<h1>Unit statistical publication</h1><p>Unit business counts at the start of 2026 are attributed estimates, with official statistics in development. Other measures need their own footnotes.</p>'
+const nativeIndustryRow = () => {
+  const { row, source } = nativeNewsRow(), plan = row.publicResearch.plan, configuration = row.researchConfiguration
+  delete plan.newsCapture; plan.industryCapture = { ...industryUnitMarker }; plan.selectedCategories = ['INDUSTRY']
+  plan.startingUrls = [industryUnitUrl]; plan.hostname = 'www.gov.uk'
+  configuration.settings.sources = ['INDUSTRY']; configuration.settings.startingUrls = [industryUnitUrl]
+  configuration.configurationHash = researchConfigurationHash(configuration)
+  plan.binding.configurationHash = plan.sourceAccess.configurationHash = configuration.configurationHash
+  plan.sourceAccess.sources[0].url = plan.sourceAccess.sources[0].basis.url = industryUnitUrl
+  const { planHash, ...body } = plan; plan.planHash = publicResearchHash(body)
+  const text = 'Unit report at the start of 2026 uses official statistics in development'
+  source.sourceRef = source.finalUrl = industryUnitUrl; source.contentHash = sourceEvidenceHash(industryUnitHtml)
+  Object.assign(source.sourceCapture, { originalContentHash: source.contentHash, captureTextHash: sourceEvidenceHash(text), textLength: text.length })
+  source.publicResearchProvenance = buildNativeIndustrySource(source, industryUnitHtml, text, industryUnitMarker)
+  const operation = row.publicResearch.operations[0]
+  operation.category = 'INDUSTRY'; operation.requestDescriptor.url = industryUnitUrl
+  operation.requestHash = publicResearchHash(operation.requestDescriptor)
+  Object.assign(operation.receipt, { contractVersion: 'public-research-industry-receipt.v1', responseTextHash: source.contentHash, bytesRead: Buffer.byteLength(industryUnitHtml) })
+  operation.capture.contentHash = source.contentHash; operation.capture.provenanceHash = publicResearchHash(source.publicResearchProvenance)
+  operation.operationId = publicResearchOperationId(row, operation); row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+  row.inputs = publicResearchInputDescriptors(plan); row.outcomes = buildPublicResearchOutcomes(row, true)
+  return { row, source }
+}
+test('Industry minimized Run and source metadata survive current history projection', () => {
+  const { row, source } = nativeIndustryRow(), projected = publicAcquisitionRun(selectedHistoryFields(row))
+  expect(projected.publicResearch.industryCapture).toEqual(industryUnitMarker)
+  expect(projected.publicResearch.categories.find(c => c.key === 'INDUSTRY')).toMatchObject({ status: 'SUCCEEDED', evidenceObjectCount: 1 })
+  expect(projected.publicResearch.receipts[0]).toMatchObject({ category: 'INDUSTRY', bodyDisposition: 'NOT_RETAINED_IN_RUN', provenanceHash: publicResearchHash(source.publicResearchProvenance) })
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, row.publicResearch.operations[0], source)).not.toThrow()
+})
+test.each(['missing marker', 'wrong target', 'missing provenance hash', 'unmarked receipt'])(
+  'Industry refuses inconsistent saved Run: %s', kind => {
+    const { row } = nativeIndustryRow(), operation = row.publicResearch.operations[0]
+    if (kind === 'missing marker') delete row.publicResearch.plan.industryCapture
+    if (kind === 'wrong target') operation.requestDescriptor.url += '?extra=1'
+    if (kind === 'missing provenance hash') delete operation.capture.provenanceHash
+    if (kind === 'unmarked receipt') delete operation.receipt.contractVersion
+    operation.requestHash = publicResearchHash(operation.requestDescriptor); operation.operationId = publicResearchOperationId(row, operation)
+    const { planHash, ...body } = row.publicResearch.plan; row.publicResearch.plan.planHash = publicResearchHash(body)
+    row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+    expect(() => validatePublicResearchState(row.publicResearch)).toThrow()
+  })
+test.each(['reportingPeriodQuote', 'reportCaveatQuote'])('Industry source scope remains bound to plan: %s', key => {
+  const { row, source } = nativeIndustryRow(), operation = row.publicResearch.operations[0]
+  source.publicResearchProvenance[key] = 'Other nominated text'; operation.capture.provenanceHash = publicResearchHash(source.publicResearchProvenance)
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, operation, source)).toThrow()
+})
+
+test('Industry successful Run requires canonical material to have been saved', () => {
+  const { row } = nativeIndustryRow()
+  row.canonicalSaved = false
+  delete row.outputStateVersion; delete row.saveAuditId; delete row.saveAuditSignature; delete row.saveAuditSignatureVersion
+  row.outcomes = buildPublicResearchOutcomes(row, false)
+  expect(() => validatePublicResearchRun(row)).toThrow()
 })

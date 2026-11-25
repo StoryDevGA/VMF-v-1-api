@@ -213,3 +213,85 @@ test.each(['sourceId', 'originalContentHash', 'requestedUrl', 'retrievedAt'])('n
   source.publicResearchProvenance[key] = key === 'originalContentHash' ? 'sha256:' + 'f'.repeat(64) : 'changed'
   expect(() => projectPublicResearchSource(source)).toThrow()
 })
+
+
+const githubUnitIdentity = { contractVersion: 'public-research-github-capture.v1', owner: 'unit-owner', repository: 'unit-repo', path: 'README.md', commit: 'a'.repeat(40) }
+const githubUnitUrl = 'https://api.github.com/repos/unit-owner/unit-repo/contents/README.md?ref=' + 'a'.repeat(40)
+const buildGithub = () => buildWebsiteDiscoveryEvidenceFromDecodedHtml({
+  html: newsHtml(newsMetadata()), normalizedUrl: githubUnitUrl, finalUrl: githubUnitUrl,
+  acquisitionProfile: 'STANDARD', acquiredAt: at, recordSourceCapture: true, nativeGithubCapture: githubUnitIdentity,
+})
+test('native GitHub retains its pinned API-rendering identity in both source copies with pending exact support', () => {
+  const material = buildGithub(), provenance = projectPublicResearchSource(material.source).publicResearchProvenance
+  expect(provenance).toMatchObject({ contractVersion: 'public-research-source.v3', category: 'GITHUB', provider: 'GITHUB_CONTENTS',
+    commit: 'a'.repeat(40), publishedAt: null, metadataMethod: 'GITHUB_CONTENTS_RENDERED_HTML' })
+  expect(material.source.label).toBe('GitHub README · unit-owner/unit-repo')
+  expect(material.sourceRegistryEntry.label).toBe(material.source.label)
+  expect(material.sourceRegistryEntry.publicResearchProvenance).toEqual(provenance)
+  expect(() => assertPublicResearchSourcePairs([material.source], [material.sourceRegistryEntry])).not.toThrow()
+  expect(material.evidenceObjects.every(item => item.reviewStatus === 'PENDING'
+    && item.evidenceSupport.originalContentHash === provenance.originalContentHash)).toBe(true)
+})
+test.each(['owner', 'repository', 'path', 'commit', 'canonicalUrl', 'requestedUrl', 'apiVersion', 'originalContentHash', 'retrievedAt'])(
+  'GitHub provenance rejects changed pinned binding: %s', field => {
+    const source = buildGithub().source; source.publicResearchProvenance[field] = 'changed'
+    expect(() => projectPublicResearchSource(source)).toThrow()
+  })
+
+// Invented report material is confined to this unit suite.
+const industryUnitUrl = 'https://www.gov.uk/government/statistics/unit-release/unit-release'
+const industryUnitMarker = { contractVersion: 'public-research-industry-capture.v1', reportUrl: industryUnitUrl,
+  reportingPeriodQuote: 'at the start of 2026', reportCaveatQuote: 'official statistics in development' }
+const industryMeta = () => ({ 'og:title': 'Unit statistical publication', 'og:url': industryUnitUrl,
+  'govuk:format': 'html_publication', 'govuk:schema-name': 'html_publication',
+  'govuk:primary-publishing-organisation': 'Unit department', 'govuk:first-published-at': '2026-11-05T08:50:47+00:00',
+  'govuk:content-id': '11111111-1111-4111-8111-111111111111' })
+const industryHtml = (meta = industryMeta()) => '<link rel="canonical" href="' + industryUnitUrl + '">'
+  + Object.entries(meta).map(([name, content]) => '<meta name="' + name + '" content="' + content + '">').join('')
+  + '<h1>Unit statistical publication</h1><p>Unit business counts at the start of 2026 are attributed estimates, with official statistics in development. Other measures use earlier periods and require their footnotes.</p>'
+const buildIndustry = (html = industryHtml(), marker = industryUnitMarker) => buildWebsiteDiscoveryEvidenceFromDecodedHtml({
+  html, normalizedUrl: industryUnitUrl, finalUrl: industryUnitUrl, acquiredAt: at, acquisitionProfile: 'STANDARD',
+  recordSourceCapture: true, nativeIndustryCapture: marker })
+test('Industry keeps actual metadata and nominated period/caveat text separate from company facts', () => {
+  const material = buildIndustry(), value = projectPublicResearchSource(material.source).publicResearchProvenance
+  expect(value).toMatchObject({ contractVersion: 'public-research-source.v4', category: 'INDUSTRY', publisher: 'Unit department',
+    publishedAt: '2026-11-05T08:50:47+00:00', reportingPeriodQuote: industryUnitMarker.reportingPeriodQuote,
+    reportCaveatQuote: industryUnitMarker.reportCaveatQuote, scopeMethod: 'NOMINATED_QUOTES_MATCHED_CAPTURE_TEXT' })
+  expect(material.source.label).toBe('Industry report · Unit statistical publication')
+  expect(material.sourceRegistryEntry.label).toBe(material.source.label)
+  expect(material.sourceRegistryEntry.publicResearchProvenance).toEqual(value)
+  expect(() => assertPublicResearchSourcePairs([material.source], [material.sourceRegistryEntry])).not.toThrow()
+  expect(material.evidenceObjects.every(e => e.reviewStatus === 'PENDING' && e.evidenceSupport.originalContentHash === value.originalContentHash)).toBe(true)
+})
+test.each(Object.keys(industryMeta()))('Industry refuses missing or duplicate required metadata: %s', name => {
+  const meta = industryMeta(); delete meta[name]
+  expect(() => buildIndustry(industryHtml(meta))).toThrow()
+  expect(() => buildIndustry(industryHtml() + '<meta name="' + name + '" content="duplicate">')).toThrow()
+})
+test.each(['canonical missing', 'canonical duplicate', 'canonical foreign', 'URL', 'date', 'content ID', 'format',
+  'period absent', 'caveat absent', 'oversize', 'GitHub mixed', 'News mixed', 'fixture mixed'])(
+  'Industry refuses unproved metadata or mixed mode: %s', kind => {
+    const meta = industryMeta()
+    if (kind === 'URL') meta['og:url'] = 'https://elsewhere.example/report'
+    if (kind === 'date') meta['govuk:first-published-at'] = 'unknown'
+    if (kind === 'content ID') meta['govuk:content-id'] = 'not-an-id'
+    if (kind === 'format') meta['govuk:format'] = 'news_article'
+    let html = industryHtml(meta), marker = { ...industryUnitMarker }
+    if (kind === 'canonical missing') html = html.replace(/<link[^>]*>/, '')
+    if (kind === 'canonical duplicate') html += '<link rel="canonical" href="' + industryUnitUrl + '">'
+    if (kind === 'canonical foreign') html = html.replace('rel="canonical" href="' + industryUnitUrl, 'rel="canonical" href="https://elsewhere.example/report')
+    if (kind === 'period absent') marker.reportingPeriodQuote = 'at the start of 1900'
+    if (kind === 'caveat absent') marker.reportCaveatQuote = 'independently certified'
+    if (kind === 'oversize') html += ' '.repeat(320001)
+    if (kind.endsWith('mixed')) {
+      expect(() => buildWebsiteDiscoveryEvidenceFromDecodedHtml({ html, normalizedUrl: industryUnitUrl, finalUrl: industryUnitUrl,
+        acquiredAt: at, acquisitionProfile: 'STANDARD', recordSourceCapture: true, nativeIndustryCapture: marker,
+        ...(kind === 'GitHub mixed' ? { nativeGithubCapture: githubUnitIdentity } : kind === 'News mixed'
+          ? { nativeNewsCapture: true } : { researchSource: researchSourceFor(coverageSources[0]) }) })).toThrow()
+    } else expect(() => buildIndustry(html, marker)).toThrow()
+  })
+test.each(['sourceId', 'originalContentHash', 'canonicalUrl', 'requestedUrl', 'retrievedAt', 'publicationContentId'])(
+  'Industry projection rejects inconsistent binding: %s', key => {
+    const source = buildIndustry().source; source.publicResearchProvenance[key] = 'changed'
+    expect(() => projectPublicResearchSource(source)).toThrow()
+  })

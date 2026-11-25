@@ -781,3 +781,31 @@ test.each(['SEARCH kind', 'receipt fields'])('legacy Run grammar rejects new %s 
   if (kind === 'receipt fields') { row.inputs.pop(); row.outcomes.pop(); row.receiptRecorded = true }
   await expect(new RuntimeAcquisitionRun(row).validate()).rejects.toThrow()
 })
+
+
+test('explicit native scope policy records safe excluded links and original result order', () => {
+  const transport=nativeTavilyTransport(body=>{const first=body.results[0];body.results=[first,{...first,url:'https://other.example/article'},{...first,url:'https://controlled-capture.example/second'}]})
+  const result=adaptTavilySearchTransportResponse({request:nativeTavilyRequest(),transport,searchResultScope:'EXCLUDE_OUT_OF_SCOPE_V1'})
+  expect(result.status).toBe('SUCCESS')
+  expect(result.items.map(item=>item.resultId)).toEqual(['tavily-result-1','tavily-result-3'])
+  expect(result.scopeDisposition).toEqual({contractVersion:'public-research-search-scope.v1',approvedHostname:'controlled-capture.example',receivedCount:3,excluded:[{url:'https://other.example/article',resultOrder:2,reason:'HOSTNAME_OUTSIDE_APPROVED_SCOPE'}]})
+  expect(result.qualifications).toContain('SEARCH_OUT_OF_SCOPE_RESULTS_EXCLUDED')
+  expect(()=>adaptTavilySearchTransportResponse({request:nativeTavilyRequest(),transport})).toThrow()
+})
+
+
+test.each([0,1,4])('scope disposition truthfully records %s excluded results and no in-scope originals', count=>{
+ const transport=nativeTavilyTransport(body=>{body.results=Array.from({length:count},(_,i)=>({...body.results[0],url:'https://other.example/page-'+i}))})
+ const result=adaptTavilySearchTransportResponse({request:nativeTavilyRequest(),transport,searchResultScope:'EXCLUDE_OUT_OF_SCOPE_V1'})
+ expect(result.status).toBe('EMPTY');expect(result.items).toEqual([]);expect(result.scopeDisposition.receivedCount).toBe(count)
+ expect(result.scopeDisposition.excluded).toHaveLength(count)
+})
+test.each(['https://127.0.0.1/a','https://user:password@other.example/','https://other.example/?token=private','http://localhost/a','javascript:alert(1)'])('scope policy still rejects unsafe result %s',url=>{
+ const transport=nativeTavilyTransport(body=>{body.results[0].url=url})
+ expect(()=>adaptTavilySearchTransportResponse({request:nativeTavilyRequest(),transport,searchResultScope:'EXCLUDE_OUT_OF_SCOPE_V1'})).toThrow()
+})
+test('scope policy rejects duplicate excluded results before filtering and unknown policy',()=>{
+ const transport=nativeTavilyTransport(body=>{const item={...body.results[0],url:'https://other.example/a'};body.results=[item,item]})
+ expect(()=>adaptTavilySearchTransportResponse({request:nativeTavilyRequest(),transport,searchResultScope:'EXCLUDE_OUT_OF_SCOPE_V1'})).toThrow()
+ expect(()=>adaptTavilySearchTransportResponse({request:nativeTavilyRequest(),transport:nativeTavilyTransport(),searchResultScope:'UNKNOWN'})).toThrow()
+})

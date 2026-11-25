@@ -99,7 +99,8 @@ export const buildRuntimeStateNativeCreationFrameworkState = ({ frameworkPackage
   }
   return declarations.length ? {
     sections,
-    evidence_pack: { sourceRegistry: [], evidenceObjects: [] },
+    // A genuinely new workspace has no prior decisions; legacy absence stays unknown.
+    evidence_pack: { sourceRegistry: [], evidenceObjects: [], contradictionReviews: [] },
     intelligence_graph: { graphVersion: stateVersion, nodes: [], edges: [] },
   } : { sections: {}, evidence_pack: {} }
 }

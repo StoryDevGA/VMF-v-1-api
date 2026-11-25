@@ -6,7 +6,7 @@ import { acquirePublicResearchFixturePages, extractPublicResearchPageLinks } fro
 import { acquireWebsiteFixtureEvidence } from './discoveryIntelligenceService.js'
 import { sourceEvidenceHash } from './sourceEvidenceContract.js'
 import { buildPublicResearchPlan, publicResearchFailure, publicResearchHash, selectPublicResearchWebsites,
-  isCoverageFixtureSelector, isCoverageFixturePlan, isCategoryFixturePlan, WEBSITE_HASH_RECEIPT_VERSION, NEWS_HASH_RECEIPT_VERSION } from './publicResearchContract.js'
+  isCoverageFixtureSelector, isCoverageFixturePlan, isCategoryFixturePlan, publicResearchPageCategory, WEBSITE_HASH_RECEIPT_VERSION, NEWS_HASH_RECEIPT_VERSION, GITHUB_HASH_RECEIPT_VERSION, INDUSTRY_HASH_RECEIPT_VERSION } from './publicResearchContract.js'
 import { readPublicResearchOperatingPolicy, resolvePublicResearchCredential } from '../config/publicResearchProvider.js'
 import { prepareTavilySearchRequest, prepareCompaniesHouseProfileRequest, validatePublicResearchSourceUrl,
   adaptTavilySearchTransportResponse, adaptCompaniesHouseProfileTransportResponse } from './publicResearchResponseContract.js'
@@ -51,7 +51,7 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
         publicResearchFailure('PUBLIC_RESEARCH_POLICY_BINDING_MISMATCH')
     } }
   }
-  if (mode === 'LIVE' && configuration.settings.sources.some(key => ['WEBSITE', 'NEWS'].includes(key))
+  if (mode === 'LIVE' && configuration.settings.sources.some(key => ['WEBSITE', 'NEWS', 'GITHUB', 'INDUSTRY'].includes(key))
     && ['companyName', 'marketRegion', 'targetOffer'].some(key => !configuration.context?.[key]?.trim()))
     publicResearchFailure('RESEARCH_CONTEXT_INCOMPLETE')
   let policy, asset
@@ -68,13 +68,13 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
     requestKey: payload.requestKey, mode, searchConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
     ...(mode === 'OFFLINE' ? { fixture: payload.publicResearch.fixture } : {}) })
   for (const url of [...plan.startingUrls, ...plan.approvedDiscoveryUrls]) validatePublicResearchSourceUrl(url)
-  if (mode === 'LIVE' && plan.selectedCategories.some(key => ['WEBSITE', 'NEWS'].includes(key)))
+  if (mode === 'LIVE' && plan.selectedCategories.some(key => ['WEBSITE', 'NEWS', 'GITHUB', 'INDUSTRY'].includes(key)))
     assertPublicResearchCaptureAccess(plan.sourceAccess, [...plan.startingUrls, ...plan.approvedDiscoveryUrls])
   if (mode === 'LIVE') {
     const { assertNativeOriginalRetentionReady } = await import('./publicResearchOriginalRetentionService.js')
     await assertNativeOriginalRetentionReady(plan)
   }
-  if (!plan.selectedCategories.includes('SEARCH') && !plan.selectedCategories.some(key => ['WEBSITE', 'NEWS'].includes(key)) && !plan.registry.applicable)
+  if (!plan.selectedCategories.includes('SEARCH') && !plan.selectedCategories.some(key => ['WEBSITE', 'NEWS', 'GITHUB', 'INDUSTRY'].includes(key)) && !plan.registry.applicable)
     publicResearchFailure('UK_REGISTRY_NOT_APPLICABLE')
   return { plan, asset, controlledContext, configuration,
     resolveCredential: dependencies.resolveCredential || resolvePublicResearchCredential,
@@ -90,7 +90,7 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
       } else {
         const current = (dependencies.readPolicy || readPublicResearchOperatingPolicy)()
         if (!current || publicResearchHash(current) !== plan.policyHash) publicResearchFailure('PUBLIC_RESEARCH_POLICY_CHANGED')
-        if (plan.selectedCategories.some(key => ['WEBSITE', 'NEWS'].includes(key))) assertPublicResearchCaptureAccess(assessPublicResearchSourceAccess({
+        if (plan.selectedCategories.some(key => ['WEBSITE', 'NEWS', 'GITHUB', 'INDUSTRY'].includes(key))) assertPublicResearchCaptureAccess(assessPublicResearchSourceAccess({
           configuration: { ...configuration, settings: { ...configuration.settings,
             startingUrls: [...new Set([...plan.startingUrls, ...plan.approvedDiscoveryUrls])] } },
           policy: current, scope: { customerId: plan.binding.customerId, tenantId: plan.binding.tenantId }, providerConfigured: true,
@@ -133,7 +133,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     if (time <= 0 || bytes <= 0) { stopped = true; publicResearchFailure('PUBLIC_RESEARCH_LIMIT_EXCEEDED') }
     const operationName = category === 'SEARCH' ? 'TAVILY_SEARCH' : 'COMPANIES_HOUSE_PROFILE'
     const options = { mode: plan.mode, send: execution.send }
-    if (plan.mode === 'LIVE' && !['WEBSITE', 'NEWS'].includes(category)) Object.assign(options, {
+    if (plan.mode === 'LIVE' && !['WEBSITE', 'NEWS', 'GITHUB', 'INDUSTRY'].includes(category)) Object.assign(options, {
       credential: execution.resolveCredential(operationName), authorization: { operation: operationName,
         approvalRef: plan.approvalRef, releaseRef: plan.releaseId, credentialOwner: plan.credentialOwner,
         spendOwner: plan.spendOwner, expiresAt: plan.expiresAt } })
@@ -156,7 +156,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     options.limits = { maxResponseBytes: Math.min(plan.limits.maxJsonBytes, dispatchBytes),
       timeoutMs: Math.min(plan.mode === 'OFFLINE' ? 1000 : 60000, plan.limits.maxRequestMs, dispatchTime) }
     const begin = performance.now()
-    const bodyReceiptVersion = plan.mode !== 'LIVE' ? null : category === 'NEWS' ? NEWS_HASH_RECEIPT_VERSION
+    const bodyReceiptVersion = plan.mode !== 'LIVE' ? null : category === 'INDUSTRY' ? INDUSTRY_HASH_RECEIPT_VERSION : category === 'GITHUB' ? GITHUB_HASH_RECEIPT_VERSION : category === 'NEWS' ? NEWS_HASH_RECEIPT_VERSION
       : category === 'WEBSITE' ? WEBSITE_HASH_RECEIPT_VERSION : null
     let result, receipt, mapping, capture, outcome, failureReason
     try {
@@ -189,7 +189,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
       const transport = await executeTavilySearchTransport(searchRequest, { ...options,
         ...(plan.mode === 'OFFLINE' ? { send: async () => new Response(JSON.stringify(execution.asset.search)) } : {}) })
       let mapping
-      try { mapping = adaptTavilySearchTransportResponse({ request: searchRequest, transport }) }
+      try { mapping = adaptTavilySearchTransportResponse({ request: searchRequest, transport, searchResultScope: plan.searchResultScope }) }
       catch { return { transport, outcome: 'FAILED', failureReason: 'PUBLIC_RESEARCH_RESPONSE_INVALID' } }
       discovery = mapping.items
       return { transport, mapping, outcome: mapping.status === 'SUCCESS' ? 'SUCCEEDED' : mapping.status === 'EMPTY' ? 'EMPTY'
@@ -203,7 +203,8 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     const { url, discovery: linkDiscovery } = pages[index]
     validatePublicResearchSourceUrl(url)
     if (plan.mode === 'LIVE') assertPublicResearchCaptureAccess(plan.sourceAccess, [url])
-    const pageResult = await perform({ category: plan.newsCapture ? 'NEWS' : 'WEBSITE', inputIndex: index, descriptor: { method: 'GET', url }, discovery: linkDiscovery, run: async (_options, limits) => {
+    const category = publicResearchPageCategory(plan, url)
+    const pageResult = await perform({ category, inputIndex: index, descriptor: { method: 'GET', url }, discovery: linkDiscovery, run: async (_options, limits) => {
       const at = new Date().toISOString()
       let material, transport
       if (plan.mode === 'OFFLINE') {
@@ -216,7 +217,9 @@ export const executePublicResearchOperations = async ({ context, execution, rese
       } else {
         const acquired = await execution.acquireWebsite({ websiteUrl: url, acquiredAt: at, acquisitionProfile: execution.configuration.coverage,
           recordSourceCapture: true, retainOriginalBytes: true, researchTransport: limits,
-          ...(plan.newsCapture ? { nativeNewsCapture: true } : {}),
+          ...(category === 'NEWS' ? { nativeNewsCapture: true } : {}),
+          ...(category === 'GITHUB' ? { nativeGithubCapture: plan.githubCapture } : {}),
+          ...(category === 'INDUSTRY' ? { nativeIndustryCapture: plan.industryCapture } : {}),
           acquisitionIdentity: { runId: context.runId, attemptId: context.executionAttemptId, inputIndex: index } })
         transport = acquired.transportReceipt
         // Keep the acquired object identity used by the existing retained-byte owner.
@@ -242,7 +245,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
         ...(selected.limitReached && index === selected.urls.length - 1 ? { failureReason: 'PUBLIC_RESEARCH_PAGE_LIMIT_REACHED' } : {}),
         capture: { sourceId: material.source.sourceId, contentHash: material.source.sourceCapture.originalContentHash,
           evidenceObjectCount: material.evidenceObjects.length,
-          ...(plan.newsCapture ? { provenanceHash: publicResearchHash(material.source.publicResearchProvenance) } : {}) } }
+          ...(['NEWS', 'GITHUB', 'INDUSTRY'].includes(category) ? { provenanceHash: publicResearchHash(material.source.publicResearchProvenance) } : {}) } }
     } })
     if (stopped) break
     if (pageResult?.linkedUrls) for (const child of pageResult.linkedUrls) pages.push({ url: child, discovery: {

@@ -3,6 +3,7 @@ import { CONTROLLED_REPLAY_BINDINGS, verifyProviderFreeSearchReceiptScope } from
 import { resolveControlledReplayAcquisition, assertControlledReplayCurrent, PROVIDER_FREE_SEARCH_FIXTURE,
   loadProviderFreeSearchFixture, PUBLIC_RESEARCH_FIXTURE, assertPublicResearchFixtureExecution } from './controlledReplayAcquisitionService.js'
 import { resolvePublicResearchExecution } from './publicResearchOrchestrationService.js'
+import { isCombinedPublicResearchPlan } from './publicResearchContract.js'
 import { readPublicResearchOperatingPolicy } from '../config/publicResearchProvider.js'
 import { assertProviderFreeSearchStartAction } from './runtimeActionExecutionService.js'
 import { randomUUID } from 'node:crypto'
@@ -131,11 +132,14 @@ const researchStartFor = async ({ runtime, configuration, basis, canEdit, curren
     } else {
       const policy = readPublicResearchOperatingPolicy()
       if (!policy) return blocked('OPERATING_APPROVAL_NOT_RECORDED')
-      await resolvePublicResearchExecution({ configuration, runtimeInstance: runtime, actorUserId: args.actorUserId, session,
+      const execution = await resolvePublicResearchExecution({ configuration, runtimeInstance: runtime, actorUserId: args.actorUserId, session,
         payload: { requestKey: policy.releaseId, expectedUpdatedAt: basis.updatedAt, researchConfiguration: selector,
           publicResearch: { mode: 'LIVE', releaseId: policy.releaseId } } })
       return { contractVersion: 'public-research-start.v1', eligible: true, mode: 'LIVE', liveExecutionEnabled: true,
-        classification: 'NATIVE_PUBLIC_RESEARCH', actorUserId: String(args.actorUserId), scope: scopeFor(runtime), basis, selector, requestKey: policy.releaseId }
+        classification: 'NATIVE_PUBLIC_RESEARCH', actorUserId: String(args.actorUserId), scope: scopeFor(runtime), basis, selector, requestKey: policy.releaseId,
+        ...(isCombinedPublicResearchPlan(execution.plan) ? { newsCapture: execution.plan.newsCapture } : {}),
+        ...(execution.plan.githubCapture ? { githubCapture: execution.plan.githubCapture } : {}),
+        ...(execution.plan.industryCapture ? { industryCapture: execution.plan.industryCapture } : {}) }
     }
     return { contractVersion: 'public-research-start.v1', eligible: true, mode: 'OFFLINE', liveExecutionEnabled: false,
       classification: 'CONTROLLED_PROVIDER_FREE_RESEARCH', actorUserId: String(args.actorUserId), scope: scopeFor(runtime), basis,

@@ -267,8 +267,8 @@ export const prepareTavilyFixtureRequest = args => {
 
 // Legacy fixture receipts reconstruct the exact-query mapping. Only the native
 // v2 adapter opts into the observed omission of the approved leading site filter.
-const mapTavilyBody = (input, hostname, query, allowSiteOperatorOmission = false) => {
-  let status, items = [], failedCount = 0, unknownCount = 0, providerRequestId = null, responseTime = null, credits = null, queryBinding
+const mapTavilyBody = (input, hostname, query, allowSiteOperatorOmission = false, excludeOutOfScope = false) => {
+  let status, items = [], failedCount = 0, unknownCount = 0, providerRequestId = null, responseTime = null, credits = null, queryBinding, scopeDisposition
     if (input.transportOutcome === 'TIMEOUT') {
       status = 'UNAVAILABLE'; failedCount = 1; unknownCount = 1
     } else if (input.httpStatus !== 200) {
@@ -282,11 +282,16 @@ const mapTavilyBody = (input, hostname, query, allowSiteOperatorOmission = false
         submittedQuery: query, providerQuery: body.query,
         normalization: body.query === query ? 'EXACT' : 'LEADING_APPROVED_SITE_OPERATOR_REMOVED' }
       providerRequestId = body.request_id; responseTime = Number(body.response_time); credits = body.usage.credits
-      items = body.results.map((item, index) => {
+      const returned = body.results.map((item, index) => {
         const url = publicUrl(item.url)
-        if (new URL(url).hostname !== hostname) fail()
+        if (!excludeOutOfScope && new URL(url).hostname !== hostname) fail()
         return { resultId: `tavily-result-${index + 1}`, url, title: item.title, snippet: item.content }
       })
+      if (new Set(returned.map(item => item.url)).size !== returned.length) fail()
+      items = excludeOutOfScope ? returned.filter(item => new URL(item.url).hostname === hostname) : returned
+      if (excludeOutOfScope) scopeDisposition = { contractVersion: 'public-research-search-scope.v1', approvedHostname: hostname,
+        receivedCount: returned.length, excluded: returned.flatMap((item, index) => new URL(item.url).hostname === hostname ? []
+          : [{ url: item.url, resultOrder: index + 1, reason: 'HOSTNAME_OUTSIDE_APPROVED_SCOPE' }]) }
       if (input.transportOutcome === 'PARTIAL') {
         if (!items.length) fail()
         status = 'PARTIAL'; unknownCount = 1
@@ -294,7 +299,7 @@ const mapTavilyBody = (input, hostname, query, allowSiteOperatorOmission = false
     }
   if (new Set(items.map(item => item.url)).size !== items.length) fail()
   return { status, items, failedCount, unknownCount, providerRequestId, responseTime, credits,
-    ...(queryBinding ? { queryBinding } : {}) }
+    ...(queryBinding ? { queryBinding } : {}), ...(scopeDisposition ? { scopeDisposition } : {}) }
 }
 
 /** Caller-supplied synthetic metadata only: no transport, saved Run or retry authority. */
@@ -323,12 +328,15 @@ export const prepareTavilySearchFixture = args => {
 
 // Actual transport adaptation shares body validation, without fixture authority,
 // fake limits, or a synthetic binding being presented as native evidence.
-export const adaptTavilySearchTransportResponse = ({ request, transport }) => {
+export const adaptTavilySearchTransportResponse = ({ request, transport, searchResultScope }) => {
   try {
     const { hostname, query } = prepareTavilySearchRequest(request)
     assertObservedTransport(transport)
-    return { ...mapTavilyBody(transport, hostname, query, true), classification: 'DISCOVERY_ONLY',
-      qualifications: ['SEARCH_METADATA_NOT_ORIGINAL_EVIDENCE', 'COVERAGE_NOT_ESTABLISHED'] }
+    if (searchResultScope !== undefined && searchResultScope !== 'EXCLUDE_OUT_OF_SCOPE_V1') fail()
+    const mapping = mapTavilyBody(transport, hostname, query, true, searchResultScope !== undefined)
+    return { ...mapping, classification: 'DISCOVERY_ONLY',
+      qualifications: ['SEARCH_METADATA_NOT_ORIGINAL_EVIDENCE', 'COVERAGE_NOT_ESTABLISHED',
+        ...(mapping.scopeDisposition?.excluded.length ? ['SEARCH_OUT_OF_SCOPE_RESULTS_EXCLUDED'] : [])] }
   } catch { fail() }
 }
 

@@ -106,3 +106,24 @@ test('News capture uses the same exact scoped source authorization, never checkb
   expect(() => assertPublicResearchCaptureAccess(allowed, [url])).not.toThrow()
   expect(status(assess({ configuration: newsConfiguration, policy: { captureAuthorizations: [grant({ decision: 'RESTRICTED' })] } }))).toBe('CAPTURE_RESTRICTED')
 })
+
+
+test('GitHub capture uses the same exact current scoped source permission fence', () => {
+  const githubConfiguration = { ...configuration, settings: { ...configuration.settings, sources: ['GITHUB'] } }
+  expect(status(assess({ configuration: githubConfiguration, policy: { captureAuthorizations: [] } }))).toBe('AUTHORIZATION_REQUIRED')
+  const allowed = assess({ configuration: githubConfiguration, policy: { captureAuthorizations: [grant()] } })
+  expect(status(allowed)).toBe('CAPTURE_ALLOWED')
+  expect(() => assertPublicResearchCaptureAccess(allowed, [url])).not.toThrow()
+})
+
+test('Industry selection still requires current exact source permission and retention', () => {
+  const selected = { ...configuration, settings: { ...configuration.settings, sources: ['INDUSTRY'] } }
+  expect(status(assess({ configuration: selected }))).toBe('AUTHORIZATION_REQUIRED')
+  const allowed = assess({ configuration: selected, policy: { captureAuthorizations: [grant()] } })
+  expect(status(allowed)).toBe('CAPTURE_ALLOWED')
+  expect(() => assertPublicResearchCaptureAccess(allowed, [url])).not.toThrow()
+  for (const patch of [{ decision: 'RESTRICTED' }, { retentionAllowed: false }, { reviewBy: '2025-01-01T00:00:00.000Z' }]) {
+    const blocked = assess({ configuration: selected, policy: { captureAuthorizations: [grant(patch)] } })
+    expect(() => assertPublicResearchCaptureAccess(blocked, [url])).toThrow()
+  }
+})
