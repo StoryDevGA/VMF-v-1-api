@@ -1,7 +1,8 @@
+import { buildNativeNewsSource } from '../services/publicResearchSourceContract.js'
 import { expect, test } from '@jest/globals'
 import { ACQUISITION_HISTORY_PROJECTION, publicAcquisitionRun } from '../services/acquisitionRunService.js'
 import { buildPublicResearchPlan, initialPublicResearchState, publicResearchOperationId, publicResearchHash,
- publicResearchLedgerHash, publicResearchInputDescriptors, buildPublicResearchOutcomes, validatePublicResearchRun, validatePublicResearchState, publicResearchTerminalStatus, publicPublicResearchSummary, WEBSITE_HASH_RECEIPT_VERSION } from '../services/publicResearchContract.js'
+ publicResearchLedgerHash, publicResearchInputDescriptors, buildPublicResearchOutcomes, validatePublicResearchRun, validatePublicResearchState, publicResearchTerminalStatus, publicPublicResearchSummary, WEBSITE_HASH_RECEIPT_VERSION, assertPublicResearchCaptureSource } from '../services/publicResearchContract.js'
 import { sourceEvidenceHash } from '../services/sourceEvidenceContract.js'
 import { researchConfigurationHash, configurationPurpose } from '../services/researchConfigurationContract.js'
 import { prepareTavilySearchRequest, adaptTavilySearchTransportResponse } from '../services/publicResearchResponseContract.js'
@@ -265,4 +266,85 @@ test.each([null, 200, 429].flatMap(httpStatus => [false, true].map(cancelled => 
  expect(projected.publicResearch.categories.find(category => category.key === 'SEARCH'))
   .toMatchObject({ status: cancelled ? 'CANCELLED' : 'UNKNOWN', unknownCount: 1 })
  expect(JSON.stringify(row)).toBe(before)
+})
+
+
+const nativeNewsRow = () => {
+  const row = discoveryRow(), plan = row.publicResearch.plan, configuration = row.researchConfiguration
+  configuration.settings.sources = ['NEWS']; configuration.configurationHash = researchConfigurationHash(configuration)
+  plan.binding.configurationHash = plan.sourceAccess.configurationHash = configuration.configurationHash
+  plan.sourceAccess.search.status = 'NOT_APPLICABLE'; plan.selectedCategories = ['NEWS']; plan.approvedTerms = []
+  plan.newsCapture = { contractVersion: 'public-research-news-capture.v1' }
+  Object.assign(plan.limits, { maxSearchRequests: 0, maxRegistryRequests: 0, maxPages: 1,
+    maxCostMicros: 0, searchRequestCostMicros: 0, registryRequestCostMicros: 0 })
+  const { planHash: oldHash, ...body } = plan; plan.planHash = publicResearchHash(body)
+  const operation = row.publicResearch.operations[1]
+  Object.assign(operation, { ordinal: 0, category: 'NEWS' })
+  operation.receipt.contractVersion = 'public-research-news-receipt.v1'
+  const source = { sourceId: operation.capture.sourceId, sourceType: 'WEBSITE', sourceRef: 'https://unit.example/',
+    contentHash: operation.capture.contentHash, sourceCapture: { sourceId: operation.capture.sourceId,
+      originalContentHash: operation.capture.contentHash, capturedAt: operation.completedAt } }
+  const html = '<script type="application/ld+json">' + JSON.stringify({
+    '@context': 'https://schema.org', '@type': 'NewsArticle', mainEntityOfPage: { '@id': source.sourceRef },
+    name: 'Unit article', publisher: { '@type': 'Organization', name: 'Unit publisher' } }) + '</script>'
+  source.contentHash = source.sourceCapture.originalContentHash = operation.capture.contentHash = operation.receipt.responseTextHash = sourceEvidenceHash(html)
+  operation.receipt.bytesRead = Buffer.byteLength(html)
+  source.publicResearchProvenance = buildNativeNewsSource(source, html)
+  operation.capture.provenanceHash = publicResearchHash(source.publicResearchProvenance)
+  operation.operationId = publicResearchOperationId(row, operation)
+  row.publicResearch.operations = [operation]; row.publicResearch.ledgerSequence = 2
+  row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+  row.inputs = publicResearchInputDescriptors(plan); row.outcomes = buildPublicResearchOutcomes(row, true)
+  return { row, source }
+}
+test('native News category, minimized receipt and provenance hash survive actual history projection', () => {
+  const { row, source } = nativeNewsRow(), before = JSON.stringify(row)
+  const projected = publicAcquisitionRun(selectedHistoryFields(row))
+  expect(projected.publicResearch.categories.find(category => category.key === 'NEWS')).toMatchObject({ status: 'SUCCEEDED', evidenceObjectCount: 1 })
+  expect(projected.publicResearch.receipts[0]).toMatchObject({ category: 'NEWS', bodyDisposition: 'NOT_RETAINED_IN_RUN',
+    provenanceHash: publicResearchHash(source.publicResearchProvenance) })
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, row.publicResearch.operations[0], source)).not.toThrow()
+  expect(JSON.stringify(row)).toBe(before)
+})
+test.each(['missing opt-in', 'unmarked body', 'missing provenance hash', 'wrong URL', 'wrong category'])(
+  'rejects inconsistent native News receipt: %s', kind => {
+    const { row } = nativeNewsRow(), operation = row.publicResearch.operations[0]
+    if (kind === 'missing opt-in') delete row.publicResearch.plan.newsCapture
+    if (kind === 'unmarked body') delete operation.receipt.contractVersion
+    if (kind === 'missing provenance hash') delete operation.capture.provenanceHash
+    if (kind === 'wrong URL') operation.requestDescriptor.url = 'https://unit.example/other'
+    if (kind === 'wrong category') operation.category = 'WEBSITE'
+    operation.requestHash = publicResearchHash(operation.requestDescriptor); operation.operationId = publicResearchOperationId(row, operation)
+    const { planHash, ...body } = row.publicResearch.plan; row.publicResearch.plan.planHash = publicResearchHash(body)
+    row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+    expect(() => validatePublicResearchState(row.publicResearch)).toThrow()
+  })
+test.each(['publisher', 'sourceId', 'requestedUrl'])('canonical save refuses changed News %s in either source copy', field => {
+  const { row, source } = nativeNewsRow()
+  source.publicResearchProvenance[field] = 'changed'
+  expect(() => assertPublicResearchCaptureSource(row.publicResearch.plan, row.publicResearch.operations[0], source)).toThrow()
+})
+
+
+// Null transport is an actual public-projection shape, not a response body.
+test.each(['refused', 'unknown'])('native News history preserves %s without a transport receipt', kind => {
+  const { row } = nativeNewsRow(), operation = row.publicResearch.operations[0]
+  Object.assign(operation, { outcome: kind === 'refused' ? 'FAILED' : 'UNKNOWN',
+    failureReason: kind === 'refused' ? 'PUBLIC_RESEARCH_NOT_ATTEMPTED' : 'PUBLIC_RESEARCH_OPERATION_FAILED', receipt: null })
+  delete operation.capture
+  row.status = 'FAILED'; row.canonicalSaved = false
+  for (const field of ['outputStateVersion', 'saveAuditId', 'saveAuditSignature', 'saveAuditSignatureVersion']) delete row[field]
+  row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+  row.outcomes = buildPublicResearchOutcomes(row, false)
+  const before = JSON.stringify(row), projected = publicAcquisitionRun(selectedHistoryFields(row))
+  expect(projected.publicResearch.receipts[0]).toMatchObject({ category: 'NEWS', phase: 'RECORDED',
+    httpStatus: null, responseTextHash: null, providerRequestId: null, sourceId: null,
+    bytesRead: 0, elapsedMs: 0, evidenceObjectCount: 0 })
+  expect(projected.publicResearch.receipts[0]).not.toHaveProperty('bodyDisposition')
+  expect(projected.publicResearch.receipts[0]).not.toHaveProperty('provenanceHash')
+  expect(projected.publicResearch.categories.find(category => category.key === 'NEWS')).toMatchObject({
+    status: kind === 'refused' ? 'FAILED' : 'UNKNOWN', completedCount: 1,
+    failedCount: kind === 'refused' ? 1 : 0, unknownCount: kind === 'unknown' ? 1 : 0, evidenceObjectCount: 0 })
+  expect(projected.outcomes).toEqual([expect.objectContaining({ kind: 'WEBSITE', inputIndex: 0, status: 'FAILED', evidenceObjectCount: 0 })])
+  expect(JSON.stringify(row)).toBe(before)
 })

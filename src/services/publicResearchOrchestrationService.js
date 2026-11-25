@@ -6,7 +6,7 @@ import { acquirePublicResearchFixturePages, extractPublicResearchPageLinks } fro
 import { acquireWebsiteFixtureEvidence } from './discoveryIntelligenceService.js'
 import { sourceEvidenceHash } from './sourceEvidenceContract.js'
 import { buildPublicResearchPlan, publicResearchFailure, publicResearchHash, selectPublicResearchWebsites,
-  isCoverageFixtureSelector, isCoverageFixturePlan, isCategoryFixturePlan, WEBSITE_HASH_RECEIPT_VERSION } from './publicResearchContract.js'
+  isCoverageFixtureSelector, isCoverageFixturePlan, isCategoryFixturePlan, WEBSITE_HASH_RECEIPT_VERSION, NEWS_HASH_RECEIPT_VERSION } from './publicResearchContract.js'
 import { readPublicResearchOperatingPolicy, resolvePublicResearchCredential } from '../config/publicResearchProvider.js'
 import { prepareTavilySearchRequest, prepareCompaniesHouseProfileRequest, validatePublicResearchSourceUrl,
   adaptTavilySearchTransportResponse, adaptCompaniesHouseProfileTransportResponse } from './publicResearchResponseContract.js'
@@ -51,7 +51,7 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
         publicResearchFailure('PUBLIC_RESEARCH_POLICY_BINDING_MISMATCH')
     } }
   }
-  if (mode === 'LIVE' && configuration.settings.sources.includes('WEBSITE')
+  if (mode === 'LIVE' && configuration.settings.sources.some(key => ['WEBSITE', 'NEWS'].includes(key))
     && ['companyName', 'marketRegion', 'targetOffer'].some(key => !configuration.context?.[key]?.trim()))
     publicResearchFailure('RESEARCH_CONTEXT_INCOMPLETE')
   let policy, asset
@@ -68,13 +68,13 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
     requestKey: payload.requestKey, mode, searchConfigured: Boolean(process.env.TAVILY_API_KEY?.trim()),
     ...(mode === 'OFFLINE' ? { fixture: payload.publicResearch.fixture } : {}) })
   for (const url of [...plan.startingUrls, ...plan.approvedDiscoveryUrls]) validatePublicResearchSourceUrl(url)
-  if (mode === 'LIVE' && plan.selectedCategories.includes('WEBSITE'))
+  if (mode === 'LIVE' && plan.selectedCategories.some(key => ['WEBSITE', 'NEWS'].includes(key)))
     assertPublicResearchCaptureAccess(plan.sourceAccess, [...plan.startingUrls, ...plan.approvedDiscoveryUrls])
   if (mode === 'LIVE') {
     const { assertNativeOriginalRetentionReady } = await import('./publicResearchOriginalRetentionService.js')
     await assertNativeOriginalRetentionReady(plan)
   }
-  if (!plan.selectedCategories.includes('SEARCH') && !plan.selectedCategories.includes('WEBSITE') && !plan.registry.applicable)
+  if (!plan.selectedCategories.includes('SEARCH') && !plan.selectedCategories.some(key => ['WEBSITE', 'NEWS'].includes(key)) && !plan.registry.applicable)
     publicResearchFailure('UK_REGISTRY_NOT_APPLICABLE')
   return { plan, asset, controlledContext, configuration,
     resolveCredential: dependencies.resolveCredential || resolvePublicResearchCredential,
@@ -90,7 +90,7 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
       } else {
         const current = (dependencies.readPolicy || readPublicResearchOperatingPolicy)()
         if (!current || publicResearchHash(current) !== plan.policyHash) publicResearchFailure('PUBLIC_RESEARCH_POLICY_CHANGED')
-        if (plan.selectedCategories.includes('WEBSITE')) assertPublicResearchCaptureAccess(assessPublicResearchSourceAccess({
+        if (plan.selectedCategories.some(key => ['WEBSITE', 'NEWS'].includes(key))) assertPublicResearchCaptureAccess(assessPublicResearchSourceAccess({
           configuration: { ...configuration, settings: { ...configuration.settings,
             startingUrls: [...new Set([...plan.startingUrls, ...plan.approvedDiscoveryUrls])] } },
           policy: current, scope: { customerId: plan.binding.customerId, tenantId: plan.binding.tenantId }, providerConfigured: true,
@@ -100,11 +100,11 @@ export const resolvePublicResearchExecution = async (args, dependencies = {}) =>
     }, session }
 }
 
-const responseReceipt = (response, elapsedMs, hashOnly = false) => ({
-  ...(hashOnly ? { contractVersion: WEBSITE_HASH_RECEIPT_VERSION } : {}), httpStatus: response.observedHttpStatus ?? response.httpStatus ?? null,
-  responseText: hashOnly ? null : response.responseText ?? null,
+const responseReceipt = (response, elapsedMs, bodyReceiptVersion = null) => ({
+  ...(bodyReceiptVersion ? { contractVersion: bodyReceiptVersion } : {}), httpStatus: response.observedHttpStatus ?? response.httpStatus ?? null,
+  responseText: bodyReceiptVersion ? null : response.responseText ?? null,
   responseTextHash: response.responseText === null || response.responseText === undefined ? null
-    : hashOnly ? sourceEvidenceHash(response.responseText) : response.responseTextHash || sourceEvidenceHash(response.responseText),
+    : bodyReceiptVersion ? sourceEvidenceHash(response.responseText) : response.responseTextHash || sourceEvidenceHash(response.responseText),
   bytesRead: response.bytesRead || 0, elapsedMs,
   transportOutcome: response.transportOutcome || 'COMPLETE',
   bodyComplete: response.bodyComplete ?? response.transportOutcome === 'COMPLETE' })
@@ -133,7 +133,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     if (time <= 0 || bytes <= 0) { stopped = true; publicResearchFailure('PUBLIC_RESEARCH_LIMIT_EXCEEDED') }
     const operationName = category === 'SEARCH' ? 'TAVILY_SEARCH' : 'COMPANIES_HOUSE_PROFILE'
     const options = { mode: plan.mode, send: execution.send }
-    if (plan.mode === 'LIVE' && category !== 'WEBSITE') Object.assign(options, {
+    if (plan.mode === 'LIVE' && !['WEBSITE', 'NEWS'].includes(category)) Object.assign(options, {
       credential: execution.resolveCredential(operationName), authorization: { operation: operationName,
         approvalRef: plan.approvalRef, releaseRef: plan.releaseId, credentialOwner: plan.credentialOwner,
         spendOwner: plan.spendOwner, expiresAt: plan.expiresAt } })
@@ -156,12 +156,14 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     options.limits = { maxResponseBytes: Math.min(plan.limits.maxJsonBytes, dispatchBytes),
       timeoutMs: Math.min(plan.mode === 'OFFLINE' ? 1000 : 60000, plan.limits.maxRequestMs, dispatchTime) }
     const begin = performance.now()
+    const bodyReceiptVersion = plan.mode !== 'LIVE' ? null : category === 'NEWS' ? NEWS_HASH_RECEIPT_VERSION
+      : category === 'WEBSITE' ? WEBSITE_HASH_RECEIPT_VERSION : null
     let result, receipt, mapping, capture, outcome, failureReason
     try {
       result = await run(options, { maxResponseBytes: Math.min(plan.limits.maxPageBytes, dispatchBytes),
         timeoutMs: Math.min(6000, plan.limits.maxRequestMs, dispatchTime) })
       const elapsed = Math.max(0, Math.ceil(performance.now() - begin))
-      receipt = responseReceipt(result.transport || result, elapsed, plan.mode === 'LIVE' && category === 'WEBSITE')
+      receipt = responseReceipt(result.transport || result, elapsed, bodyReceiptVersion)
       if (result.linkScan) receipt.linkScan = result.linkScan
       mapping = result.mapping
       capture = result.capture
@@ -171,7 +173,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
         outcome = 'PARTIAL'; failureReason = 'PUBLIC_RESEARCH_LIMIT_EXCEEDED'
       }
     } catch (error) {
-      receipt = error?.transportReceipt ? responseReceipt(error.transportReceipt, Math.max(0, Math.ceil(performance.now() - begin)), plan.mode === 'LIVE' && category === 'WEBSITE') : null
+      receipt = error?.transportReceipt ? responseReceipt(error.transportReceipt, Math.max(0, Math.ceil(performance.now() - begin)), bodyReceiptVersion) : null
       failureReason = safeReason(error?.details?.reason)
       outcome = receipt?.transportOutcome === 'LIMIT_EXCEEDED' ? 'FAILED' : 'UNKNOWN'
     }
@@ -201,7 +203,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
     const { url, discovery: linkDiscovery } = pages[index]
     validatePublicResearchSourceUrl(url)
     if (plan.mode === 'LIVE') assertPublicResearchCaptureAccess(plan.sourceAccess, [url])
-    const pageResult = await perform({ category: 'WEBSITE', inputIndex: index, descriptor: { method: 'GET', url }, discovery: linkDiscovery, run: async (_options, limits) => {
+    const pageResult = await perform({ category: plan.newsCapture ? 'NEWS' : 'WEBSITE', inputIndex: index, descriptor: { method: 'GET', url }, discovery: linkDiscovery, run: async (_options, limits) => {
       const at = new Date().toISOString()
       let material, transport
       if (plan.mode === 'OFFLINE') {
@@ -214,6 +216,7 @@ export const executePublicResearchOperations = async ({ context, execution, rese
       } else {
         const acquired = await execution.acquireWebsite({ websiteUrl: url, acquiredAt: at, acquisitionProfile: execution.configuration.coverage,
           recordSourceCapture: true, retainOriginalBytes: true, researchTransport: limits,
+          ...(plan.newsCapture ? { nativeNewsCapture: true } : {}),
           acquisitionIdentity: { runId: context.runId, attemptId: context.executionAttemptId, inputIndex: index } })
         transport = acquired.transportReceipt
         // Keep the acquired object identity used by the existing retained-byte owner.
@@ -238,7 +241,8 @@ export const executePublicResearchOperations = async ({ context, execution, rese
       return { transport, ...(linkScan ? { linkScan, linkedUrls } : {}), outcome: selected.limitReached && index === selected.urls.length - 1 ? 'PARTIAL' : 'SUCCEEDED',
         ...(selected.limitReached && index === selected.urls.length - 1 ? { failureReason: 'PUBLIC_RESEARCH_PAGE_LIMIT_REACHED' } : {}),
         capture: { sourceId: material.source.sourceId, contentHash: material.source.sourceCapture.originalContentHash,
-          evidenceObjectCount: material.evidenceObjects.length } }
+          evidenceObjectCount: material.evidenceObjects.length,
+          ...(plan.newsCapture ? { provenanceHash: publicResearchHash(material.source.publicResearchProvenance) } : {}) } }
     } })
     if (stopped) break
     if (pageResult?.linkedUrls) for (const child of pageResult.linkedUrls) pages.push({ url: child, discovery: {

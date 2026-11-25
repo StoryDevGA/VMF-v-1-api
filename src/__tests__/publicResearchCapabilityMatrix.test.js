@@ -5,7 +5,7 @@ import { researchAvailability } from '../services/researchConfigurationContract.
 const basis = { stateVersion: 'fixture-state', updatedAt: '2026-11-23T00:00:00.000Z' }
 const stages = { WEBSITE: 'NATIVE_GATED', SEARCH: 'NATIVE_GATED', REGISTRY: 'SEPARATE_SPRINT',
   GITHUB: 'INTERNAL_FIXTURE_ONLY', LINKEDIN: 'UNAVAILABLE', SOCIAL: 'UNAVAILABLE',
-  NEWS: 'INTERNAL_FIXTURE_ONLY', REVIEWS: 'UNAVAILABLE', INDUSTRY: 'UNAVAILABLE' }
+  NEWS: 'NATIVE_GATED', REVIEWS: 'UNAVAILABLE', INDUSTRY: 'UNAVAILABLE' }
 const configuration = { configurationVersion: 'fixture-version', configurationHash: 'fixture-hash', saveAuditId: 'fixture-audit',
   scope: {}, context: {}, settings: { sources: ['WEBSITE', 'SEARCH', 'GITHUB', 'NEWS'], countryCode: '' } }
 

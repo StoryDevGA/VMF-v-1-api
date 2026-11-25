@@ -427,7 +427,7 @@ export const readNativeOriginalCaptureRun = async ({ runtime, actorUserId, scope
     executionAttemptId: receipt.attemptId, actorUserId: new mongoose.Types.ObjectId(actorUserId) }, deadline, session)
   await verifyPublicResearchRow(row, deadline, session)
   const plan = row.publicResearch.plan
-  const operations = row.publicResearch.operations.filter(operation => operation.category === 'WEBSITE'
+  const operations = row.publicResearch.operations.filter(operation => operation.category === (plan.newsCapture ? 'NEWS' : 'WEBSITE')
     && operation.inputIndex === receipt.inputIndex && operation.requestDescriptor.method === 'GET'
     && operation.requestDescriptor.url === url && operation.capture?.sourceId === capture.sourceId)
   if (!terminal(row) || !row.canonicalSaved || plan.mode !== 'LIVE' || operations.length !== 1

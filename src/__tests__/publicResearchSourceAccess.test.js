@@ -96,3 +96,13 @@ test('publisher attribution is optional for historical grants and strict when re
     { licenceUrl: 'https://unit.example/#fragment' }, { statement: '' }, { injected: true }])
     expect(captureAuthorizationSchema.safeParse(grant({ attribution: { ...attribution, ...patch } })).success).toBe(false)
 })
+
+
+test('News capture uses the same exact scoped source authorization, never checkbox permission', () => {
+  const newsConfiguration = { ...configuration, settings: { ...configuration.settings, sources: ['NEWS'] } }
+  expect(status(assess({ configuration: newsConfiguration }))).toBe('AUTHORIZATION_REQUIRED')
+  const allowed = assess({ configuration: newsConfiguration, policy: { captureAuthorizations: [grant()] } })
+  expect(status(allowed)).toBe('CAPTURE_ALLOWED')
+  expect(() => assertPublicResearchCaptureAccess(allowed, [url])).not.toThrow()
+  expect(status(assess({ configuration: newsConfiguration, policy: { captureAuthorizations: [grant({ decision: 'RESTRICTED' })] } }))).toBe('CAPTURE_RESTRICTED')
+})

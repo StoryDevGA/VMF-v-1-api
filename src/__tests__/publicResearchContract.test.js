@@ -124,3 +124,38 @@ test.each(['offline', 'search', 'two starts', 'foreign origin', 'query', 'no chi
     if (kind === 'scan cap') args.policy.websiteTraversal.maxLinks = 101
     invalid(args)
   })
+
+
+const newsInput = () => {
+  const args = input(); args.mode = 'LIVE'; args.policy.expiresAt = '2099-01-01T00:00:00.000Z'
+  args.configuration.settings.sources = ['NEWS']
+  args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = ['https://research.example/news/article']
+  Object.assign(args.policy, { newsCapture: { contractVersion: 'public-research-news-capture.v1' }, approvedDiscoveryUrls: [], approvedTerms: [] })
+  delete args.policy.company
+  Object.assign(args.policy.limits, { maxPages: 1, maxSearchRequests: 0, maxRegistryRequests: 0, maxCostMicros: 0,
+    searchRequestCostMicros: 0, registryRequestCostMicros: 0 })
+  return args
+}
+test('native News is an explicit single-article release without other category operations', () => {
+  const args = newsInput(), plan = buildPublicResearchPlan(args)
+  expect(validatePublicResearchPlan(plan)).toBe(plan)
+  expect(plan.selectedCategories).toEqual(['NEWS'])
+  expect(plan.newsCapture.contractVersion).toBe('public-research-news-capture.v1')
+  expect(buildPublicResearchPlan(input())).not.toHaveProperty('newsCapture')
+})
+test.each(['missing opt-in', 'offline', 'mixed', 'two pages', 'query', 'discovery', 'search budget', 'registry budget', 'cost', 'traversal', 'fixture'])(
+  'rejects unsupported News scope: %s', kind => {
+    const args = newsInput()
+    if (kind === 'missing opt-in') delete args.policy.newsCapture
+    if (kind === 'offline') args.mode = 'OFFLINE'
+    if (kind === 'mixed') args.configuration.settings.sources.push('WEBSITE')
+    if (kind === 'two pages') args.policy.limits.maxPages = 2
+    if (kind === 'query') args.configuration.settings.startingUrls = args.policy.approvedStartingUrls = ['https://research.example/news/article?next=other']
+    if (kind === 'discovery') args.policy.approvedDiscoveryUrls = ['https://research.example/other']
+    if (kind === 'search budget') args.policy.limits.maxSearchRequests = 1
+    if (kind === 'registry budget') args.policy.limits.maxRegistryRequests = 1
+    if (kind === 'cost') args.policy.limits.maxCostMicros = 1
+    if (kind === 'traversal') args.policy.websiteTraversal = { contractVersion: 'public-research-website-traversal.v1', maxDepth: 1, maxLinks: 100 }
+    if (kind === 'fixture') args.fixture = { fixtureId: 'unit' }
+    invalid(args)
+  })

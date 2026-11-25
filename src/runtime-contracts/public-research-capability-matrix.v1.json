@@ -39,9 +39,9 @@
     },
     {
       "key": "NEWS",
-      "implementation": "INTERNAL_FIXTURE_ONLY",
-      "method": "News originals",
-      "limitation": "Original capture has been tested with synthetic material. News retrieval cannot yet run from Configure and Start."
+      "implementation": "NATIVE_GATED",
+      "method": "Approved News article",
+      "limitation": "Captures one expressly permitted HTML NewsArticle with recorded publisher metadata. A News-only operating release is required. No links, private access or independent verification."
     },
     {
       "key": "REVIEWS",

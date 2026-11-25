@@ -1,3 +1,4 @@
+import { publicResearchHash } from '../services/publicResearchContract.js'
 import { assessPublicResearchSourceAccess } from '../services/publicResearchSourceAccessContract.js'
 import { expect, jest, test } from '@jest/globals'
 import { performance } from 'node:perf_hooks'
@@ -361,4 +362,42 @@ test('loss of authority after the parent stops child dispatch without inventing 
   await expect(executePublicResearchOperations(input)).rejects.toThrow('Unit permission changed')
   expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
   expect(input.reserve).toHaveBeenCalledTimes(1)
+})
+
+
+test('native News uses the existing HTML owner once, with no search or registry credential', async () => {
+  const provenance = { category: 'NEWS', unit: 'Unit-only source metadata' }
+  const material = { source: { sourceId: 'news-unit', publicResearchProvenance: provenance,
+    sourceCapture: { originalContentHash: sourceEvidenceHash('unit article') } }, evidenceObjects: [{}],
+    transportReceipt: { httpStatus: 200, transportOutcome: 'COMPLETE', bodyComplete: true,
+      responseText: 'unit article', bytesRead: 12 } }
+  const input = create({ settings: { sources: ['NEWS'] }, policy: { selectedCategories: ['NEWS'],
+    newsCapture: { contractVersion: 'public-research-news-capture.v1' } }, acquireWebsite: async options => {
+      expect(options.nativeNewsCapture).toBe(true); return material
+    } })
+  await executePublicResearchOperations(input)
+  expect(input.execution.send).not.toHaveBeenCalled(); expect(input.execution.resolveCredential).not.toHaveBeenCalled()
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1)
+  expect(input.complete).toHaveBeenCalledWith(0, expect.objectContaining({ outcome: 'SUCCEEDED',
+    receipt: expect.objectContaining({ contractVersion: 'public-research-news-receipt.v1', responseText: null,
+      responseTextHash: sourceEvidenceHash('unit article') }), capture: expect.objectContaining({ provenanceHash: publicResearchHash(provenance) }) }))
+  expect(input.context.publicResearchCaptures.get(url)).toBe(material)
+})
+test.each(['TIMEOUT', 'LIMIT_EXCEEDED'])('News preserves a %s prefix receipt without retry or invented original', async transportOutcome => {
+  const input = create({ policy: { selectedCategories: ['NEWS'], newsCapture: { contractVersion: 'public-research-news-capture.v1' } },
+    acquireWebsite: async () => { throw Object.assign(new Error('Unit transport stop'), { transportReceipt: {
+      httpStatus: 200, transportOutcome, bodyComplete: false, responseText: 'prefix', bytesRead: 6 } }) } })
+  await executePublicResearchOperations(input)
+  expect(input.execution.acquireWebsite).toHaveBeenCalledTimes(1); expect(input.execution.send).not.toHaveBeenCalled()
+  expect(input.context.publicResearchMaySave).toBe(false); expect(input.context.publicResearchCaptures.size).toBe(0)
+  expect(input.complete.mock.calls[0][1]).toMatchObject({ receipt: { responseText: null, responseTextHash: sourceEvidenceHash('prefix'),
+    contractVersion: 'public-research-news-receipt.v1', bodyComplete: false } })
+  expect(input.complete.mock.calls[0][1].capture).toBeUndefined()
+})
+test('revoked News authority after reservation stops HTML dispatch', async () => {
+  const input = create({ policy: { selectedCategories: ['NEWS'], newsCapture: { contractVersion: 'public-research-news-capture.v1' } } })
+  input.assertActive.mockImplementation(async () => { if (input.reserve.mock.calls.length) throw new Error('Unit authority revoked') })
+  await expect(executePublicResearchOperations(input)).rejects.toThrow('Unit authority revoked')
+  expect(input.execution.acquireWebsite).not.toHaveBeenCalled(); expect(input.execution.resolveCredential).not.toHaveBeenCalled()
+  expect(input.complete).toHaveBeenCalledWith(0, { outcome: 'FAILED', failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null })
 })

@@ -167,3 +167,49 @@ test('refuses a differing response URL even when transport reports HTTP 200', as
   expect(globalThis.fetch).toHaveBeenCalledTimes(1)
 })
 
+
+
+// Native metadata samples exist only inside this unit suite.
+const newsMetadata = () => ({ '@context': 'https://schema.org', '@type': 'NewsArticle',
+  mainEntityOfPage: { '@id': 'https://unit.example/news' }, name: 'Unit article', publisher: { '@type': 'Organization', name: 'Unit publisher' },
+  author: { '@type': 'Organization', name: 'Unit author' }, datePublished: '2026-11-18T09:00:07+00:00' })
+const newsHtml = metadata => '<title>Unit article</title><meta name="description" content="A unit article describing a published announcement for review."><body><p>A unit article has readable material supporting its source assertion.</p><script type="application/ld+json">'
+  + JSON.stringify(metadata) + '</script></body>'
+const buildNews = (html = newsHtml(newsMetadata())) => buildWebsiteDiscoveryEvidenceFromDecodedHtml({
+  html, normalizedUrl: 'https://unit.example/news', finalUrl: 'https://unit.example/news', acquisitionProfile: 'STANDARD',
+  acquiredAt: at, recordSourceCapture: true, nativeNewsCapture: true })
+test('native article provenance comes from captured metadata and survives both source projections', () => {
+  const material = buildNews(), provenance = projectPublicResearchSource(material.source).publicResearchProvenance
+  expect(provenance).toMatchObject({ contractVersion: 'public-research-source.v2', mode: 'LIVE_PUBLIC_WEB', category: 'NEWS',
+    publisher: 'Unit publisher', author: 'Unit author', publishedAt: '2026-11-18T09:00:07+00:00',
+    currentness: 'PUBLISHER_ASSERTED_NOT_INDEPENDENTLY_VERIFIED' })
+  expect(material.sourceRegistryEntry.publicResearchProvenance).toEqual(provenance)
+  expect(() => assertPublicResearchSourcePairs([material.source], [material.sourceRegistryEntry])).not.toThrow()
+  expect(material.evidenceObjects.every(item => item.reviewStatus === 'PENDING' && item.evidenceSupport.originalContentHash === provenance.originalContentHash)).toBe(true)
+})
+test('missing article author and publication time stay explicit unknowns', () => {
+  const metadata = newsMetadata(); delete metadata.author; delete metadata.datePublished
+  expect(buildNews(newsHtml(metadata)).source.publicResearchProvenance).toMatchObject({ author: null, publishedAt: null })
+})
+test.each(['missing', 'malformed', 'duplicate', 'foreign identity', 'publisher', 'date', 'oversize', 'fixture mixed'])(
+  'refuses unsupported News metadata: %s', kind => {
+    const metadata = newsMetadata()
+    if (kind === 'foreign identity') metadata.mainEntityOfPage['@id'] = 'https://elsewhere.example/news'
+    if (kind === 'publisher') delete metadata.publisher
+    if (kind === 'date') metadata.datePublished = 'not recorded as a date'
+    let html = newsHtml(metadata)
+    if (kind === 'missing') html = '<title>No article metadata</title><p>A readable unit article lacks publisher metadata.</p>'
+    if (kind === 'malformed') html = html.replace(JSON.stringify(metadata), '{')
+    if (kind === 'duplicate') html += '<script type="application/ld+json">' + JSON.stringify(metadata) + '</script>'
+    if (kind === 'oversize') html += ' '.repeat(320001)
+    if (kind === 'fixture mixed') {
+      expect(() => buildWebsiteDiscoveryEvidenceFromDecodedHtml({ html, normalizedUrl: 'https://unit.example/news',
+        finalUrl: 'https://unit.example/news', acquiredAt: at, recordSourceCapture: true, nativeNewsCapture: true,
+        researchSource: researchSourceFor(coverageSources[0]) })).toThrow()
+    } else expect(() => buildNews(html)).toThrow()
+  })
+test.each(['sourceId', 'originalContentHash', 'requestedUrl', 'retrievedAt'])('native provenance rejects changed binding %s', key => {
+  const source = buildNews().source
+  source.publicResearchProvenance[key] = key === 'originalContentHash' ? 'sha256:' + 'f'.repeat(64) : 'changed'
+  expect(() => projectPublicResearchSource(source)).toThrow()
+})

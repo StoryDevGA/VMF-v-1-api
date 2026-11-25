@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { researchSourceInputSchema, buildPublicResearchSource, projectPublicResearchSource,
+import { researchSourceInputSchema, buildPublicResearchSource, buildNativeNewsSource, projectPublicResearchSource,
   assertPublicResearchSourcePairs } from './publicResearchSourceContract.js'
 import { originalSourceLocator, projectOriginalContentReference, originalHash, requireOriginal, decodeOriginalInput } from './evidenceOriginalContentContract.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
@@ -2349,7 +2349,7 @@ export const buildControlledReplayEvidenceFromDecodedHtml = ({ html, descriptor,
 
 export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
   html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt,
-  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit, researchSource,
+  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture = false,
 } = {}) => {
   if (typeof recordSourceCapture !== 'boolean') throw new Error('Website source capture mode must be a boolean.')
   if (typeof html !== 'string') throw new Error('Website decoded HTML must be a string.')
@@ -2421,11 +2421,12 @@ export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
     contentCharacterLimit: characterLimit,
   }
 
-  if (researchSource !== undefined) {
+  if (nativeNewsCapture && researchSource !== undefined) throw new Error('Public-source capture modes cannot be combined.')
+  if (researchSource !== undefined || nativeNewsCapture) {
     if (evidenceObjects.some(row => !row.evidenceSupport)) {
       throw new Error('Public-source provenance requires exact support for every candidate.')
     }
-    const provenance = buildPublicResearchSource(source, researchSource)
+    const provenance = nativeNewsCapture ? buildNativeNewsSource(source, html) : buildPublicResearchSource(source, researchSource)
     source.publicResearchProvenance = provenance
     sourceRegistryEntry.publicResearchProvenance = structuredClone(provenance)
   }
@@ -2450,6 +2451,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   acquisitionIdentity,
   researchTransport,
   researchSource,
+  nativeNewsCapture = false,
   observeResearchTransport,
   signal,
   fixtureHtml,
@@ -2526,7 +2528,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
       throw new Error('Website research response was unsuccessful or partial.')
     const material = buildWebsiteDiscoveryEvidenceFromDecodedHtml({
       html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt, recordSourceCapture,
-      contentTruncated, charactersRead, characterLimit, researchSource,
+      contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture,
     })
     if (acquisitionIdentity) {
       for (const source of [material.source, material.sourceRegistryEntry]) {

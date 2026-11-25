@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { parse } from 'parse5'
 
 export const PUBLIC_RESEARCH_SOURCE_VERSION = 'public-research-source.v1'
 const text = max => z.string().trim().min(1).max(max)
@@ -28,11 +29,21 @@ const schema = researchSourceInputSchema.extend({
   requestedUrl: url, finalUrl: url, retrievedAt: date,
   currentness: z.literal('SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS'),
 }).strict()
+const nativeNewsSchema = z.object({
+  contractVersion: z.literal('public-research-source.v2'),
+  mode: z.literal('LIVE_PUBLIC_WEB'), provider: z.literal('PUBLIC_HTTPS'), category: z.literal('NEWS'),
+  metadataMethod: z.literal('NEWSARTICLE_JSON_LD'),
+  title: text(500), publisher: text(255), author: text(255).nullable(),
+  publishedAt: z.string().datetime({ offset: true }).nullable(),
+  currentness: z.literal('PUBLISHER_ASSERTED_NOT_INDEPENDENTLY_VERIFIED'),
+  permittedInterpretation: text(2000), prohibitedInterpretation: text(2000), limitations: text(2000),
+  sourceId: text(240), originalContentHash: hash, requestedUrl: url, finalUrl: url, retrievedAt: date,
+}).strict()
 const fail = () => { throw Object.assign(new Error('Recorded public-source provenance is invalid.'), {
   code: 'PUBLIC_RESEARCH_SOURCE_INVALID', status: 409,
 }) }
 export const validatePublicResearchSource = (value, source) => {
-  const parsed = schema.safeParse(value)
+  const parsed = (value?.contractVersion === 'public-research-source.v2' ? nativeNewsSchema : schema).safeParse(value)
   if (!parsed.success) fail()
   const result = parsed.data, capture = source?.sourceCapture
   const locator = source?.sourceRef ?? source?.url
@@ -53,6 +64,40 @@ export const buildPublicResearchSource = (source, input) => {
     sourceId: source.sourceId, originalContentHash: source.contentHash,
     requestedUrl: source.sourceRef ?? source.url, finalUrl: source.finalUrl ?? source.sourceRef ?? source.url,
     retrievedAt: source.sourceCapture?.capturedAt, currentness: 'SYNTHETIC_FIXTURE_NOT_LIVE_CURRENTNESS',
+  }, source)
+}
+
+// Read publisher assertions from the exact captured HTML. Never execute scripts
+// or fetch metadata links; unsupported or conflicting metadata refuses capture.
+export const buildNativeNewsSource = (source, html) => {
+  if (typeof html !== 'string' || Buffer.byteLength(html) > 320000) fail()
+  const articles = [], pending = [parse(html)]
+  while (pending.length) {
+    const node = pending.pop()
+    if (node.tagName === 'script' && node.attrs?.some(attribute => attribute.name === 'type'
+      && attribute.value.trim().toLowerCase() === 'application/ld+json')) {
+      let value
+      try { value = JSON.parse((node.childNodes || []).map(child => child.value || '').join('')) }
+      catch { fail() }
+      if (value?.['@type'] === 'NewsArticle') articles.push(value)
+    }
+    if (node.childNodes) pending.push(...node.childNodes)
+  }
+  const article = articles[0], locator = source?.sourceRef ?? source?.url
+  if (articles.length !== 1 || article.mainEntityOfPage?.['@id'] !== locator
+    || !['http://schema.org', 'https://schema.org'].includes(article['@context'])
+    || article.publisher?.['@type'] !== 'Organization') fail()
+  return validatePublicResearchSource({
+    contractVersion: 'public-research-source.v2', mode: 'LIVE_PUBLIC_WEB', provider: 'PUBLIC_HTTPS', category: 'NEWS',
+    metadataMethod: 'NEWSARTICLE_JSON_LD', title: article.headline ?? article.name,
+    publisher: article.publisher.name, author: article.author === undefined ? null : article.author?.name,
+    publishedAt: article.datePublished === undefined ? null : article.datePublished,
+    currentness: 'PUBLISHER_ASSERTED_NOT_INDEPENDENTLY_VERIFIED',
+    permittedInterpretation: 'Attribute statements to this captured article and its recorded publisher.',
+    prohibitedInterpretation: 'Do not infer independent verification, a confirmed company identity, currentness or verified customer outcomes.',
+    limitations: 'Article content, authorship and publication metadata are publisher assertions. Independent reporting is not established.',
+    sourceId: source.sourceId, originalContentHash: source.contentHash, requestedUrl: locator,
+    finalUrl: source.finalUrl ?? locator, retrievedAt: source.sourceCapture?.capturedAt,
   }, source)
 }
 
