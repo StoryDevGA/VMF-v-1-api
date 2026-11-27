@@ -22,6 +22,7 @@ import {
 } from '../constants/runtimeOutcomeStudio.js'
 import { RUNTIME_INSTANCE_STATUSES, RUNTIME_TYPES } from '../models/RuntimeInstance.js'
 import { createBodyValidator, createParamsValidator, createQueryValidator } from './shared.js'
+import { customerReportUrlSchema, customerSuppliedResearchInputSchema, validateCustomerReportSubmission } from '../services/customerSuppliedResearchContract.js'
 import { evidenceDraftQualificationRequestSchema } from '../services/evidenceDraftQualification.js'
 import { parsePostLockEvidenceListQuery, isPostLockEvidenceListError } from '../services/postLockEvidenceListContract.js'
 
@@ -452,6 +453,8 @@ const discoveryAcquisitionProfileSchema = z
   )
 
 const updateDiscoveryInputsSchema = z.object({
+  customerReportUrl: customerReportUrlSchema.optional(),
+  customerSuppliedResearch: customerSuppliedResearchInputSchema.optional(),
   requestKey: acquisitionRequestKeySchema.optional(),
   predecessorRunId: acquisitionRequestKeySchema.optional(),
   inputs: discoveryInputsSchema,
@@ -490,7 +493,14 @@ const updateDiscoveryInputsSchema = z.object({
       .optional(),
   }).strict().superRefine(validateDocumentSourcePayload)).max(5, 'documentSources must contain 5 documents or fewer').optional(),
   expectedUpdatedAt: expectedUpdatedAtSchema,
-}).strict()
+}).strict().superRefine((value, context) => {
+  if (value.customerReportUrl !== undefined && value.customerSuppliedResearch === undefined) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['customerReportUrl'], message: 'A report URL requires customer-supplied research declarations.' })
+  }
+  try { validateCustomerReportSubmission(value) }
+  catch { context.addIssue({ code: z.ZodIssueCode.custom, path: ['customerSuppliedResearch'],
+    message: 'Supply one supported report file or direct HTTPS report URL with its declared provenance using Standard acquisition.' }) }
+})
 
 const sectionEvidenceDocumentSourceSchema = z.object({
   fileName: z

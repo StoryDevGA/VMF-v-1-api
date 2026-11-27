@@ -15,6 +15,7 @@ import { hashSectionInput } from '../services/runtimeSectionModelService.js'
 import { hashSectionHistoryPair } from '../services/runtimeSectionHistoryContract.js'
 import { ingestUploadedDocumentDiscoveryEvidence } from '../services/discoveryIntelligenceService.js'
 import { createRuntimeStateLegacySourceRowSet } from '../services/runtimeStateLegacyMapper.js'
+import { serializeRuntimeStateLegacyDomains } from '../services/runtimeStateCanonicalSerializer.js'
 import { snapshotHash } from '../utils/outcomeEvidenceSnapshot.js'
 import { contradictionReviewRequestHash, getDiscoveryContradictionReview } from '../services/discoveryContradictionReviewService.js'
 import { postLockSubmissionId, postLockRequestDigest, postLockSourceHash } from '../services/postLockEvidenceIntakeContract.js'
@@ -80,6 +81,8 @@ const {
   listRuntimeStateSources,
   __testables,
 } = await import('../services/runtimeStateRepository.js')
+const { buildRuntimeStateNativeCreationFrameworkState, stageRuntimeStateNativeInitialization } =
+  await import('../services/runtimeStateNativeInitializationService.js')
 
 const RUNTIME_ID = '507f1f77bcf86cd799439011'
 const cachedProofDirectory = process.env.VMF_SNAPSHOT_RECOVERY_CACHED_PROOF_DIR
@@ -868,6 +871,103 @@ describe('SS-042 bounded canonical source reads', () => {
       code: RUNTIME_STATE_V2_ERROR_CODES.EVIDENCE_SOURCE_CURRENTNESS_INVALID,
     })
   })
+})
+
+describe('native initialization empty evidence readback', () => {
+  const input = { scopes: SCOPES, runtimeInstanceId: RUNTIME_ID }
+  const version = 'rsv2:123e4567-e89b-42d3-a456-426614174701'
+  const at = '2026-11-26T12:00:00.000Z'
+  const frameworkPackage = { frameworkKey: 'VMF', sections: [
+    { sectionKey: 'customer-context', runtimePath: 'framework_state.sections.customer_context' },
+  ] }
+  // Unit-only writer dependencies. No collection, session or transaction is real.
+  const setup = async (packageNative = false) => {
+    const control = makeControl({ stateVersion: version, updatedAt: at })
+    getRuntimeInstance.mockResolvedValue(control)
+    const frameworkState = packageNative
+      ? buildRuntimeStateNativeCreationFrameworkState({ frameworkPackage, stateVersion: version })
+      : { sections: {}, evidence_pack: {} }
+    const runtime = { _id: new mongoose.Types.ObjectId(RUNTIME_ID), runtimeInstanceKey: control.runtimeInstanceKey,
+      customerId: new mongoose.Types.ObjectId(CUSTOMER_ID), tenantId: new mongoose.Types.ObjectId(TENANT_ID),
+      stateVersion: version, framework_state: frameworkState }
+    const session = { unitOnly: true }, save = jest.fn().mockResolvedValue(undefined)
+    const Receipt = jest.fn().mockImplementation(payload => ({ ...payload, receiptId: RUNTIME_ID, save }))
+    const receipt = await stageRuntimeStateNativeInitialization({ runtimeInstance: runtime, session, now: new Date(at),
+      ...(packageNative ? { frameworkPackage } : {}),
+      dependencies: { RuntimeStateMigrationReceipt: Receipt,
+        RuntimeStateSection: { insertMany: jest.fn().mockResolvedValue([]) } } })
+    expect(save).toHaveBeenCalledWith({ session })
+    const stored = { receipts: [receipt] }
+    const receipts = { find: jest.fn(filter => makeCursor(stored.receipts.filter(row =>
+      ['customerId', 'tenantId', 'runtimeInstanceId', 'runtimeInstanceKey', 'assignedStateVersion']
+        .every(key => String(row[key]) === String(filter[key]))))) }
+    const evidence = { find: jest.fn().mockReturnValue(makeCursor([])), countDocuments: jest.fn().mockResolvedValue(0) }
+    const sources = { find: jest.fn().mockReturnValue(makeCursor([])) }
+    collections.set('runtime_state_migration_receipts', receipts)
+    collections.set(RUNTIME_STATE_V2_COLLECTIONS.EVIDENCE_OBJECTS, evidence)
+    collections.set(RUNTIME_STATE_V2_COLLECTIONS.EVIDENCE_SOURCES, sources)
+    return { control, frameworkState, receipt, stored, receipts, evidence, sources }
+  }
+
+  test('returns verified empty unfiltered evidence for the package-native writer receipt with known-empty review history', async () => {
+    const { frameworkState, receipts, receipt } = await setup(true)
+    expect(frameworkState.evidence_pack.contradictionReviews).toEqual([])
+    const before = JSON.stringify(receipt)
+    const result = await listRuntimeStateEvidenceObjects(input)
+    expect(result).toMatchObject({ evidenceObjects: [], sourceRegistry: [], total: 0, stateVersion: version,
+      pageReceipt: { result: 'EMPTY_PAGE' } })
+    const filter = receipts.find.mock.calls[0][0]
+    expect(filter.runtimeInstanceKey).toBe('runtime-one')
+    expect(filter.assignedStateVersion).toBe(version)
+    for (const [key, value] of Object.entries({ customerId: CUSTOMER_ID, tenantId: TENANT_ID, runtimeInstanceId: RUNTIME_ID })) {
+      expect(String(filter[key])).toBe(value)
+    }
+    expect(JSON.stringify(receipt)).toBe(before)
+  })
+  test('keeps the legacy native writer empty receipt readable without inventing decision history', async () => {
+    const { receipt, frameworkState } = await setup()
+    const before = JSON.stringify(receipt)
+    expect(frameworkState.evidence_pack).not.toHaveProperty('contradictionReviews')
+    expect(receipt.logicalSources.find(row => row.logicalPath === 'framework_state.evidence_pack').recordCount).toBe(0)
+    expect(await listRuntimeStateEvidenceObjects(input)).toMatchObject({ evidenceObjects: [], total: 0,
+      pageReceipt: { result: 'EMPTY_PAGE' } })
+    expect(JSON.stringify(receipt)).toBe(before)
+  })
+  test.each(['extra metadata', 'nonempty history'])('rejects an unsupported pristine hash: %s', async kind => {
+    const { receipt } = await setup(true)
+    const pack = { sourceRegistry: [], evidenceObjects: [], contradictionReviews: [] }
+    if (kind === 'extra metadata') pack.unknownMetadata = []
+    else pack.contradictionReviews = [{ contradictionId: 'unit-only-history' }]
+    const unsupported = serializeRuntimeStateLegacyDomains({ rawBsonBytes: 0, sections: {}, evidencePack: pack,
+      intelligenceGraph: { graphVersion: version, nodes: [], edges: [] } })
+    receipt.logicalSources.find(row => row.logicalPath === 'framework_state.evidence_pack').sourceHash = unsupported.domains.evidencePack.sourceHash
+    await expect(listRuntimeStateEvidenceObjects(input)).rejects.toMatchObject({ code: RUNTIME_STATE_V2_ERROR_CODES.EVIDENCE_MISSING })
+  })
+  test.each(['missing receipt', 'duplicate receipt', 'foreign tenant', 'stale assigned version', 'wrong digest',
+    'wrong binding', 'nonzero records', 'wrong collections', 'existing source', 'existing evidence', 'positive count', 'capped count',
+    'changed current version', 'changed current timestamp'])(
+    'does not turn missing or inconsistent data into empty evidence: %s', async kind => {
+      const { receipt, stored, evidence, sources, control } = await setup()
+      const domain = receipt.logicalSources.find(row => row.logicalPath === 'framework_state.evidence_pack')
+      if (kind === 'missing receipt') stored.receipts = []
+      if (kind === 'duplicate receipt') stored.receipts.push(receipt)
+      if (kind === 'foreign tenant') receipt.tenantId = new mongoose.Types.ObjectId('507f1f77bcf86cd799439099')
+      if (kind === 'stale assigned version') receipt.assignedStateVersion = 'rsv2:123e4567-e89b-42d3-a456-426614174702'
+      if (kind === 'wrong digest') receipt.scopeDigest = `sha256:${'0'.repeat(64)}`
+      if (kind === 'wrong binding') receipt.targetSelectionRef.bindingRef = 'native-runtime:other-runtime'
+      if (kind === 'nonzero records') domain.recordCount = 1
+      if (kind === 'wrong collections') domain.targetCollections = ['runtime_evidence_objects']
+      if (kind === 'existing source') sources.find.mockReturnValue(makeCursor([{ sourceId: 'unit-existing-source' }]))
+      if (kind === 'existing evidence') evidence.find.mockReturnValueOnce(makeCursor([])).mockReturnValue(makeCursor([{ evidenceObjectId: 'unit-existing-evidence' }]))
+      if (kind === 'positive count') evidence.countDocuments.mockResolvedValue(1)
+      if (kind === 'capped count') evidence.countDocuments.mockResolvedValue(RUNTIME_STATE_V2_EVIDENCE_COUNT_LIMIT)
+      if (kind === 'changed current version' || kind === 'changed current timestamp') {
+        getRuntimeInstance.mockResolvedValueOnce(control).mockResolvedValue({ ...control,
+          ...(kind === 'changed current version' ? { stateVersion: 'rsv2:123e4567-e89b-42d3-a456-426614174702' }
+            : { updatedAt: '2026-11-26T12:00:01.000Z' }) })
+      }
+      await expect(listRuntimeStateEvidenceObjects(input)).rejects.toMatchObject({ code: RUNTIME_STATE_V2_ERROR_CODES.EVIDENCE_MISSING })
+    })
 })
 
 describe('legacy evidence snapshot recorded-membership boundary', () => {

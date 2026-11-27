@@ -4,6 +4,7 @@ import { validateStoredResearchConfiguration, validateResearchRunConfiguration, 
   validateProviderFreeSearchReceipt, providerFreeSearchRecordHash, hashProviderFreeSearchValue, hashProviderFreeSearchDescriptor,
   providerFreeSearchStatus, publicProviderFreeSearchReceipt, providerFreeSearchAuditBinding } from './researchConfigurationContract.js'
 import { z } from 'zod'
+import { readCustomerResearchDeclaration, projectCustomerSuppliedResearch, readCustomerReportFailureReason } from './customerSuppliedResearchContract.js'
 import { prepareTavilyFixtureRequest, prepareTavilySearchFixture, prepareTavilySearchRequest,
   adaptTavilySearchTransportResponse } from './publicResearchResponseContract.js'
 import { verifyProviderFreeSearchReceiptScope } from '../constants/controlledReplayBindings.js'
@@ -94,6 +95,9 @@ export const acquisitionRequestFingerprint = ({ payload = {}, actionKey, actorUs
     fileName: normalizeDocumentFileName(input.fileName), mimeType: input.mimeType || '', assetType: input.assetType || 'CUSTOMER_DOCUMENT',
     sizeBytes: input.sizeBytes ?? null, contentHash: documentHash(input) })),
   predecessorRunId: payload.predecessorRunId || null,
+  ...(payload.customerReportUrl !== undefined ? { customerReportUrl: payload.customerReportUrl } : {}),
+  ...(payload.customerSuppliedResearch !== undefined
+    ? { customerSuppliedResearch: readCustomerResearchDeclaration(payload.customerSuppliedResearch) } : {}),
   })
 }
 
@@ -181,6 +185,9 @@ const requireIndexes = async deadline => {
   }
 }
 const recordedAudit = async ({ context, phase, session, extra = {} }) => {
+  const reportHash = context.row?.customerSuppliedResearchHash
+    ?? (context.payload?.customerSuppliedResearch !== undefined
+      ? snapshotHash(readCustomerResearchDeclaration(context.payload.customerSuppliedResearch)) : undefined)
   const controlledDescriptor = context.controlledContext ? assertResolvedControlledReplay(context.controlledContext).descriptor
     : context.row?.contractVersion === CONTROLLED_ACQUISITION_RUN_VERSION ? validateControlledReplayRunIdentity(context.row) : undefined
   const audit = await auditService.log({ actorUserId: context.actorUserId,
@@ -189,6 +196,7 @@ const recordedAudit = async ({ context, phase, session, extra = {} }) => {
     scope: { ...context.scope, runtimeInstanceKey: context.runtime.runtimeInstanceKey },
     diff: { runId: context.runId, executionAttemptId: context.executionAttemptId, phase,
       requestFingerprint: context.requestFingerprint,
+      ...(reportHash !== undefined ? { customerSuppliedResearchHash: reportHash } : {}),
       ...(context.payload?.predecessorExecutionAttemptId || context.row?.predecessorExecutionAttemptId ? { researchRetry: {
         predecessorRunId: context.payload?.predecessorRunId || context.row.predecessorRunId,
         predecessorExecutionAttemptId: context.payload?.predecessorExecutionAttemptId || context.row.predecessorExecutionAttemptId } } : {}),
@@ -247,7 +255,8 @@ const verifiedAudit = async (row, auditId, phase, deadline, session = null) => {
     action: auditService.AUDIT_ACTIONS.RUNTIME_ACQUISITION_RECORDED }).setOptions(session ? { maxTimeMS: budget.maxTimeMS, session } : budget)
   if (!audit || !audit.verifySignature() || audit.diff?.runId !== row.runId
     || audit.diff.executionAttemptId !== row.executionAttemptId || audit.diff.phase !== phase
-    || audit.diff.requestFingerprint !== row.requestFingerprint)
+    || audit.diff.requestFingerprint !== row.requestFingerprint
+    || audit.diff.customerSuppliedResearchHash !== row.customerSuppliedResearchHash)
     fail('ACQUISITION_RECEIPT_UNVERIFIED', 'Acquisition receipt audit could not be verified. Refresh.', 503, row.runId)
   if (row.contractVersion === CONTROLLED_ACQUISITION_RUN_VERSION
     && (audit.diff.controlledRun === undefined || snapshotHash(audit.diff.controlledRun) !== snapshotHash({ contractVersion: row.contractVersion,
@@ -439,6 +448,27 @@ export const readNativeOriginalCaptureRun = async ({ runtime, actorUserId, scope
     fail('ACQUISITION_RECEIPT_UNVERIFIED', 'The original capture could not be verified.', 503, row.runId)
   return row
 }
+export const readCustomerSuppliedCaptureRun = async ({ runtime, actorUserId, scopes, source, permission, session }) => {
+  await assertFreshPublicResearchPermission({ runtime, actorUserId, scopes, permission, session })
+  const provenance = projectCustomerSuppliedResearch(source).customerSuppliedResearch
+  if (!provenance) fail('ACQUISITION_RECEIPT_UNVERIFIED', 'Customer report provenance is unavailable.', 503)
+  const deadline = Date.now() + 6000
+  const row = await readExact({ ...scopeFor(runtime), runId: provenance.runId, executionAttemptId: provenance.attemptId,
+    actorUserId: new mongoose.Types.ObjectId(provenance.suppliedBy) }, deadline, session)
+  if (!row || !terminal(row) || !row.canonicalSaved || row.actionKey !== 'SAVE_DISCOVERY_INPUTS'
+    || row.contractVersion !== ACQUISITION_RUN_VERSION
+    || row.customerSuppliedResearchHash !== snapshotHash(provenance.declaration))
+    fail('ACQUISITION_RECEIPT_UNVERIFIED', 'The customer report acquisition could not be verified.', 503, provenance.runId)
+  await verifyTerminal(row, deadline, session)
+  const items = row.outcomes.filter(item => item.kind === 'DOCUMENT')
+  const inputs = row.inputs.filter(item => item.kind === 'DOCUMENT')
+  if (items.length !== 1 || items[0].status !== 'SUCCEEDED' || items[0].inputIndex !== 0
+    || items[0].sourceId !== provenance.sourceId || `sha256:${items[0].contentHash}` !== provenance.originalByteHash
+    || inputs.length !== 1 || inputs[0].inputIndex !== 0
+    || inputs[0].contentHash !== (provenance.delivery ? snapshotHash(provenance.delivery.url) : provenance.originalByteHash.slice(7)))
+    fail('ACQUISITION_RECEIPT_UNVERIFIED', 'The customer report does not match its saved outcome.', 503, row.runId)
+  return row
+}
 const activePublicResearchRow = async (context, session) => {
   const row = await readExact(identity(context), Date.now() + 6000, session)
   await verifyPublicResearchRow(row, Date.now() + 6000, session)
@@ -576,11 +606,14 @@ export const startAcquisitionRun = async (context, inputs) => {
   const plan = combined ? { profile: context.researchConfiguration.coverage }
     : controlled ? { profile: context.payload.acquisitionProfile || 'STANDARD' }
     : planDiscoveryAcquisition({ inputs, acquisitionProfile: context.payload.acquisitionProfile,
+      customerSuppliedResearch: context.payload.customerSuppliedResearch,
       previousEvidencePack: context.runtime.framework_state?.evidence_pack || {} })
   context.plan = plan
   context.basisStateVersion = requireCanonicalRuntimeStateVersion(context.runtime)
   const documents = (context.payload.documentSources || []).map((input, inputIndex) =>
     ({ kind: 'DOCUMENT', inputIndex, contentHash: documentHash(input) }))
+  if (context.payload.customerReportUrl !== undefined) documents.push({ kind: 'DOCUMENT', inputIndex: 0,
+    contentHash: snapshotHash(context.payload.customerReportUrl) })
   const descriptors = combined ? publicResearchInputDescriptors(combined.plan, controlled?.descriptor)
     : controlled ? [{ kind: 'CONTROLLED', inputIndex: 0, contentHash: controlled.descriptor.binding.fixture.htmlSha256 }]
     : [{ kind: 'BRIEF', inputIndex: 0, contentHash: snapshotHash(plan.normalizedInputs) },
@@ -590,6 +623,8 @@ export const startAcquisitionRun = async (context, inputs) => {
     rootRuntimeInstanceKey: context.runtime.revision?.rootRuntimeInstanceKey || context.runtime.runtimeInstanceKey,
     runId: context.runId, requestKey: context.requestKey, executionAttemptId: context.executionAttemptId,
     requestFingerprint: context.requestFingerprint, plannerFingerprint: snapshotHash({ plan, descriptors }),
+    ...(context.payload.customerSuppliedResearch !== undefined ? { customerSuppliedResearchHash:
+      snapshotHash(readCustomerResearchDeclaration(context.payload.customerSuppliedResearch)) } : {}),
     contractVersion: combined ? publicResearchRunVersionFor(combined.plan) : controlled ? CONTROLLED_ACQUISITION_RUN_VERSION : ACQUISITION_RUN_VERSION,
     plannerVersion: combined ? combined.plan.contractVersion : controlled ? CONTROLLED_ACQUISITION_PLANNER_VERSION : ACQUISITION_PLANNER_VERSION,
     ...(combined ? { publicResearch: context.publicResearch } : {}),
@@ -749,7 +784,9 @@ export const buildAcquisitionRunOutcomes = (context, pack, error) => {
           if (source.sourceType !== 'WEBSITE' || source.type !== 'WEBSITE_ACQUISITION'
             || source.adapter !== 'website-html-fetch-v1' || snapshotHash(source.url) !== descriptor.contentHash) invalid()
         } else if (source.sourceType !== 'UPLOADED_DOCUMENT' || source.type !== 'UPLOADED_DOCUMENT'
-          || source.documentStatus !== 'PROCESSED' || hash !== descriptor.contentHash
+          || source.documentStatus !== 'PROCESSED'
+          || (projectCustomerSuppliedResearch(source).customerSuppliedResearch?.delivery
+            ? snapshotHash(source.customerSuppliedResearch.delivery.url) : hash) !== descriptor.contentHash
           || source.documentHash !== item.documentHash || source.valueHash !== item.documentHash) invalid()
       }
     }
@@ -765,12 +802,13 @@ export const buildAcquisitionRunOutcomes = (context, pack, error) => {
     const source = pack?.lineage?.sources?.find(source => source.sourceId === item.sourceId)
     const contentHash = String(input.kind === 'DOCUMENT' ? item.documentHash || '' : source?.valueHash || '').replace(/^sha256:/, '')
     if (pack && item.status === 'SUCCEEDED' && (!/^[a-f0-9]{64}$/.test(contentHash)
-      || input.kind === 'DOCUMENT' && contentHash !== input.contentHash))
+      || input.kind === 'DOCUMENT' && (projectCustomerSuppliedResearch(source).customerSuppliedResearch?.delivery
+        ? snapshotHash(source.customerSuppliedResearch.delivery.url) : contentHash) !== input.contentHash))
       fail('ACQUISITION_OUTCOME_INVALID', 'Actual acquired content does not match its execution basis.', 409, context.runId)
     return { kind: input.kind, inputIndex: input.inputIndex, status: item.status, ...(item.sourceId ? { sourceId: item.sourceId } : {}),
       ...(item.status === 'SUCCEEDED' && /^[a-f0-9]{64}$/.test(contentHash) ? { contentHash } : {}),
       evidenceObjectCount: item.status === 'SUCCEEDED' ? item.evidenceObjectCount : 0,
-      ...(item.status === 'FAILED' ? { reason: input.kind === 'WEBSITE' ? 'WEBSITE_ACQUISITION_FAILED' : 'DOCUMENT_EXTRACTION_FAILED' } : {}) }
+      ...(item.status === 'FAILED' ? { reason: input.kind === 'WEBSITE' ? 'WEBSITE_ACQUISITION_FAILED' : context.payload?.customerReportUrl !== undefined ? readCustomerReportFailureReason(item.reason) : 'DOCUMENT_EXTRACTION_FAILED' } : {}) }
   })
 }
 export const bindAcquisitionSourceProcessing = (context, pack) => {
@@ -1042,7 +1080,7 @@ const loadReadContext = async (args, deadline) => {
 }
 const requestLookupFilter = args => args.query?.requestKey ? { requestKey: args.query.requestKey, actorUserId: new mongoose.Types.ObjectId(args.actorUserId) } : {}
 export const ACQUISITION_HISTORY_PROJECTION = Object.freeze(Object.fromEntries(['contractVersion', 'plannerVersion', 'controlledReplayProvenance', 'researchConfiguration', 'executionAttemptId', 'runId', 'requestKey', 'customerId', 'tenantId', 'runtimeInstanceId',
-    'runtimeInstanceKey', 'rootRuntimeInstanceKey', 'actorUserId', 'authority', 'actionKey', 'acquisitionProfile', 'basisStateVersion',
+    'runtimeInstanceKey', 'rootRuntimeInstanceKey', 'actorUserId', 'authority', 'actionKey', 'acquisitionProfile', 'basisStateVersion', 'customerSuppliedResearchHash',
     'basisUpdatedAt', 'active', 'status', 'createdAt', 'startedAt', 'completedAt', 'predecessorRunId', 'predecessorExecutionAttemptId', 'canonicalSaved', 'outputStateVersion',
     'outcomes.kind', 'outcomes.inputIndex', 'outcomes.status', 'outcomes.sourceId', 'outcomes.evidenceObjectCount', 'outcomes.contentHash', 'outcomes.reason',
     'admissionAuditId', 'startAuditId', 'startAuditSignatureVersion', 'terminalAuditId', 'terminalAuditSignatureVersion', 'saveAuditId', 'saveAuditSignature', 'saveAuditSignatureVersion', 'reason', 'providerFreeSearch', 'receiptRecorded', 'publicResearch', 'inputs'].map(key => [key, 1])))

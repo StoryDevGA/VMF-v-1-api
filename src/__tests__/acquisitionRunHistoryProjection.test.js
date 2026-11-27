@@ -90,6 +90,30 @@ test('marked website receipts survive history projection without storing the dec
  expect(publicPublicResearchSummary(rowFor(['WEBSITE'])).receipts[0]).not.toHaveProperty('bodyDisposition')
 })
 
+test.each([['COMPLETE', true], ['LIMIT_EXCEEDED', false], ['TIMEOUT', false], ['FAILED', false]])(
+ 'projects the saved transport observation %s without inferring or changing it', (transportOutcome, bodyComplete) => {
+ const row = rowFor(['WEBSITE'], true), operation = row.publicResearch.operations[0]
+ Object.assign(operation.receipt, { transportOutcome, bodyComplete })
+ if (!bodyComplete) { operation.outcome = 'FAILED'; delete operation.capture }
+ row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+ const before = JSON.stringify(row)
+ const receipt = publicPublicResearchSummary(row).receipts[0]
+ expect(receipt).toMatchObject({ transportOutcome, bodyComplete, bodyDisposition: 'NOT_RETAINED_IN_RUN' })
+ expect(receipt).not.toHaveProperty('responseText')
+ expect(JSON.stringify(row)).toBe(before)
+})
+
+test('does not manufacture transport observations before a receipt is recorded', () => {
+ const row = rowFor(['WEBSITE']), operation = row.publicResearch.operations[0]
+ Object.assign(operation, { phase: 'DISPATCHING', receipt: null })
+ delete operation.completedAt; delete operation.outcome; delete operation.capture
+ row.publicResearch.ledgerSequence = 1
+ row.publicResearch.ledgerHash = publicResearchLedgerHash(row.publicResearch)
+ const receipt = publicPublicResearchSummary(row).receipts[0]
+ expect(receipt).not.toHaveProperty('transportOutcome')
+ expect(receipt).not.toHaveProperty('bodyComplete')
+})
+
 test.each(['unmarked hash','retained body','unknown version','unknown field','search marker','offline marker','missing grant',
  'consent grant','missing attribution','wrong scope','wrong URL','capture hash','partial capture hash','incomplete capture','HTTP error capture','ledger tamper'])(
  'rejects invalid minimized receipt: %s', kind => {

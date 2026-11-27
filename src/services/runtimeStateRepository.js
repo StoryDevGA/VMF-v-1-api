@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
 import { projectPublicResearchSource } from './publicResearchSourceContract.js'
 import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { createHash } from 'node:crypto'
@@ -270,6 +271,7 @@ const RUNTIME_STATE_V2_EVIDENCE_SOURCE_PROJECTION = Object.freeze({
   sourceCapture: 1,
   originalContentRef: 1,
   publicResearchProvenance: 1,
+  customerSuppliedResearch: 1,
   controlledReplayProvenance: 1,
   verificationContext: 1,
   acquisitionStatus: 1,
@@ -1253,8 +1255,9 @@ const serializeEvidenceSource = (row, stateVersion) => {
     sourceRef,
     ...projectOriginalContentReference(row, row),
     ...projectPublicResearchSource(row),
+    ...projectCustomerSuppliedResearch(row),
     ...(sourceType === 'WEBSITE' && sourceRef ? { url: sourceRef } : {}),
-    ...(sourceType === 'UPLOADED_DOCUMENT' && sourceRef ? { fileName: sourceRef } : {}),
+    ...(sourceType === 'UPLOADED_DOCUMENT' && sourceRef ? { fileName: row.customerSuppliedResearch?.delivery?.fileName || sourceRef } : {}),
     contentHash: normalizeText(row.contentHash),
     sourceCapture: row.sourceCapture !== undefined ? validateSourceCapture(row.sourceCapture,
       { sourceId: row.sourceId, contentHash: row.contentHash }) : null,
@@ -1736,15 +1739,18 @@ const hasNativeInitialEmptyEvidence = async (control, totalReceipt, args) => {
   const digest = `sha256:${createHash('sha256').update([control.customerId, control.tenantId,
     control.id, control.runtimeInstanceKey].map(String).join('\n')).digest('hex')}`
   const domains = receipt.logicalSources
-  const emptyHash = serializeRuntimeStateLegacyDomains({ rawBsonBytes: 0, sections: {},
-    evidencePack: { sourceRegistry: [], evidenceObjects: [] },
-    intelligenceGraph: { graphVersion: 'initial-empty', nodes: [], edges: [] } }).domains.evidencePack.sourceHash
+  // Native creation records known-empty history; older initialization omitted it.
+  const emptyHashes = new Set([
+    { sourceRegistry: [], evidenceObjects: [] },
+    { sourceRegistry: [], evidenceObjects: [], contradictionReviews: [] },
+  ].map(evidencePack => serializeRuntimeStateLegacyDomains({ rawBsonBytes: 0, sections: {}, evidencePack,
+    intelligenceGraph: { graphVersion: 'initial-empty', nodes: [], edges: [] } }).domains.evidencePack.sourceHash))
   const empty = Array.isArray(domains) && domains.filter(row => row.logicalPath === 'framework_state.evidence_pack')
   if (receipt.operationType !== 'NATIVE_INITIALIZATION' || receipt.status !== 'VERIFIED'
     || receipt.scopeDigest !== digest || receipt.idempotencyKey !== `ss014:native-initialization:${digest}`
     || receipt.targetSelectionRef?.scopeDigest !== digest
     || receipt.targetSelectionRef?.bindingRef !== `native-runtime:${control.runtimeInstanceKey}`
-    || !empty || empty.length !== 1 || empty[0].recordCount !== 0 || empty[0].sourceHash !== emptyHash
+    || !empty || empty.length !== 1 || empty[0].recordCount !== 0 || !emptyHashes.has(empty[0].sourceHash)
     || JSON.stringify(empty[0].targetCollections) !== JSON.stringify(['runtime_evidence_sources', 'runtime_evidence_objects'])) return false
   const current = await getControl(args)
   return current.stateVersion === control.stateVersion && String(current.updatedAt) === String(control.updatedAt)

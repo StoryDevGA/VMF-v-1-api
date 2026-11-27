@@ -8,7 +8,7 @@ const tesseract = require('tesseract.js')
 const originalCreateWorker = tesseract.createWorker
 const createWorker = jest.fn()
 tesseract.createWorker = createWorker
-const { ingestUploadedDocumentDiscoveryEvidence } = await import('../services/discoveryIntelligenceService.js')
+const { ingestUploadedDocumentDiscoveryEvidence, readCustomerReportCitations } = await import('../services/discoveryIntelligenceService.js')
 const originalOcr = process.env.STORYLINEOS_PDF_OCR_ENABLED
 const fact = 'The synthetic business provides workflow monitoring services to test customers in the United Kingdom.'
 const deferred = () => {
@@ -192,5 +192,21 @@ test('normal OCR fallback retains extraction metadata and cleans up both resourc
   expect(result.sources[0]).toMatchObject({ extractionMethod: 'PDF_OCR', ingestionMode: 'OCR_FALLBACK', ocrPagesProcessed: 1 })
   expect(actualWorker.terminate).toHaveBeenCalledTimes(1)
   expect(document.destroy).toHaveBeenCalledTimes(1)
+  expect(jest.getTimerCount()).toBe(0)
+})
+
+// AM02 citations use the same PDF loader but own and cancel its pending task.
+test.each(['complete','stall','reject','throw'])('citation deadline cancels pending PDF task when destroy %s',async behavior=>{
+  const loading=deferred(),destroy=cleanup(behavior),document=pdf()
+  getDocument.mockReturnValue({promise:loading.promise,destroy})
+  const result=readCustomerReportCitations({buffer:Buffer.from('%PDF-1.4 unit-only'),fileName:'unit.pdf'})
+  let settled=false;result.then(()=>{settled=true})
+  await jest.advanceTimersByTimeAsync(4999);expect(settled).toBe(false)
+  await jest.advanceTimersByTimeAsync(1)
+  expect(await result).toMatchObject({status:'UNAVAILABLE',method:'UNAVAILABLE',entries:[]})
+  expect(destroy).toHaveBeenCalledTimes(1)
+  loading.resolve(document);await jest.advanceTimersByTimeAsync(0)
+  expect(document.getPage).not.toHaveBeenCalled();expect(document.destroy).toHaveBeenCalledTimes(1)
+  expect(await result).toMatchObject({status:'UNAVAILABLE',entries:[]})
   expect(jest.getTimerCount()).toBe(0)
 })

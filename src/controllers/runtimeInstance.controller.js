@@ -709,7 +709,7 @@ export const updateRuntimeDiscoveryInputs = async (req, res, next) => {
     const discovery = await updateRuntimeDiscoveryInputsRecord({
       actorUserId: req.context?.userId || req.userId,
       auditRequest: req,
-      scopes: process.env.FS006_ORIGINAL_FIXTURE_ENABLED === 'true'
+      scopes: req.body?.customerSuppliedResearch !== undefined || process.env.FS006_ORIGINAL_FIXTURE_ENABLED === 'true'
         ? buildRuntimeStateRequestScopes({ scopes: req.scopes, query: req.query }) : req.scopes,
       runtimeInstanceId: req.params.runtimeInstanceId,
       payload: req.body,

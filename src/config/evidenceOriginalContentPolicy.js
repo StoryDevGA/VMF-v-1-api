@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { originalBindingSchema, originalInputKindSchema, originalHash, originalPolicyReferenceSchema,
-  requireOriginal } from '../services/evidenceOriginalContentContract.js'
+  requireOriginal, customerOriginalPolicyReference } from '../services/evidenceOriginalContentContract.js'
+import { projectCustomerSuppliedResearch } from '../services/customerSuppliedResearchContract.js'
 
 const profile = z.object({ actorUserId: z.string().regex(/^[a-f0-9]{24}$/), binding: originalBindingSchema,
   inputKind: originalInputKindSchema, byteHash: z.string().regex(/^sha256:[a-f0-9]{64}$/),
@@ -29,4 +30,18 @@ export const resolveOriginalFixturePolicy = (request, values = process.env) => {
     effectiveEnvironment: policy.effectiveEnvironment, effectiveDate: policy.effectiveDate, retentionDays: policy.retentionDays,
     policyHash: originalHash(policy) })
   return { reference, generation: reference.policyHash, profile: matches[0] }
+}
+
+// AM02 authorises customer-supplied files in Dev/Test. The rights reference is a
+// customer declaration, never publisher permission or a fixture-profile grant.
+export const resolveCustomerOriginalPolicy = ({ ref, source, action, actorUserId, acquiredDocumentBinding }, values = process.env) => {
+  requireOriginal(values.APP_ENV === 'development' && values.NODE_ENV === 'development', 'ENVIRONMENT_DENIED', 403)
+  const provenance = projectCustomerSuppliedResearch(source).customerSuppliedResearch
+  requireOriginal(provenance && ['retain', 'read'].includes(action), 'CUSTOMER_POLICY_INVALID')
+  if (action === 'retain') requireOriginal(acquiredDocumentBinding
+    && String(actorUserId) === provenance.suppliedBy
+    && originalHash(acquiredDocumentBinding.customerSuppliedResearch) === originalHash(provenance), 'RETENTION_DENIED', 403)
+  const reference = customerOriginalPolicyReference({ ...ref, provenance })
+  if (action === 'read') requireOriginal(originalHash(ref.policy) === originalHash(reference), 'CUSTOMER_POLICY_INVALID')
+  return { reference, generation: reference.policyHash }
 }

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { captureAuthorizationSchema } from './publicResearchSourceAccessContract.js'
 import { validateSourceCapture } from './sourceEvidenceContract.js'
+import { customerSuppliedResearchSchema, projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
 
 export const ORIGINAL_REFERENCE_VERSION = 'evidence-original-reference.v1'
 export const ORIGINAL_CHUNK_BYTES = 256 * 1024
@@ -19,7 +20,10 @@ export const originalPolicyReferenceSchema = z.object({ policyId: z.literal('FS-
     capture: z.unknown().transform((value, context) => {
       try { return validateSourceCapture(value) }
       catch { context.addIssue({ code: 'custom', message: 'Invalid recorded source capture' }); return z.NEVER }
-    }) }).strict().optional() }).strict()
+    }) }).strict().optional(),
+  customerSuppliedResearch: z.object({ amendment: z.literal('SS-058-AM02'),
+    provenance: customerSuppliedResearchSchema }).strict().optional(),
+}).strict().refine(value => !(value.nativeResearch && value.customerSuppliedResearch))
 export const originalBindingSchema = z.object({ customerId: id, tenantId: id, runtimeInstanceId: id,
   runtimeInstanceKey: text(160), revisionNumber: z.number().int().positive().safe(), sourceId: text(240),
   sourceContentHash: hash.nullable(), sourceLocator: text(2000) }).strict()
@@ -68,6 +72,18 @@ export const nativeOriginalPolicyReference = ({ binding, inputKind, byteHash, gr
     && Date.parse(capture.capturedAt) < Date.parse(grant.reviewBy), 'NATIVE_POLICY_INVALID')
   return originalPolicyReferenceSchema.parse({ ...baseline, policyHash: originalHash({ ...baseline, binding, inputKind, byteHash }) })
 }
+export const customerOriginalPolicyReference = ({ binding, inputKind, byteHash, provenance }) => {
+  const recorded = customerSuppliedResearchSchema.parse(provenance)
+  requireOriginal(inputKind === (recorded.delivery ? 'PUBLIC_URL' : 'UPLOADED_FILE') && binding.sourceId === recorded.sourceId
+    && binding.sourceContentHash === byteHash && byteHash === recorded.originalByteHash, 'CUSTOMER_POLICY_INVALID')
+  if (recorded.delivery) requireOriginal(binding.sourceLocator === recorded.delivery.url
+    && binding.customerId === recorded.delivery.authorization.scope.customerId
+    && binding.tenantId === recorded.delivery.authorization.scope.tenantId, 'CUSTOMER_POLICY_INVALID')
+  const baseline = { policyId: 'FS-006', policyVersion: '0.2', effectiveEnvironment: 'DEVELOPMENT_TEST',
+    effectiveDate: '2026-11-19', retentionDays: 30,
+    customerSuppliedResearch: { amendment: 'SS-058-AM02', provenance: recorded } }
+  return originalPolicyReferenceSchema.parse({ ...baseline, policyHash: originalHash({ ...baseline, binding, inputKind, byteHash }) })
+}
 export const originalIdentity = ({ binding, inputKind, byteHash }) => `original_${originalHash({
   contractVersion: 'evidence-original-identity.v1', binding: Object.fromEntries(
     ['customerId', 'tenantId', 'runtimeInstanceId', 'runtimeInstanceKey', 'revisionNumber', 'sourceId'].map(key => [key, binding[key]])),
@@ -75,6 +91,21 @@ export const originalIdentity = ({ binding, inputKind, byteHash }) => `original_
 }).slice(7)}`
 export const originalSourceLocator = source => String(source.sourceRef ?? source.url ?? source.fileRef
   ?? (source.sourceType === 'UPLOADED_DOCUMENT' ? source.fileName : '') ?? '').trim()
+
+// Validate the complete proposed reference against actual acquired material
+// before a canonical source save. This creates no retention record or receipt.
+export const assertCustomerReportOriginalFits = (source, runtime) => {
+  const provenance = projectCustomerSuppliedResearch(source).customerSuppliedResearch
+  requireOriginal(provenance, 'CUSTOMER_POLICY_INVALID')
+  const binding = { customerId: String(runtime.customerId), tenantId: String(runtime.tenantId),
+    runtimeInstanceId: String(runtime._id || runtime.id), runtimeInstanceKey: runtime.runtimeInstanceKey,
+    revisionNumber: runtime.revision?.revisionNumber, sourceId: source.sourceId,
+    sourceContentHash: source.contentHash, sourceLocator: originalSourceLocator(source) }
+  const prepared = { binding, inputKind: provenance.delivery ? 'PUBLIC_URL' : 'UPLOADED_FILE', byteHash: source.contentHash }
+  return assertOriginalContentReference({ contractVersion: ORIGINAL_REFERENCE_VERSION, ...prepared,
+    originalId: originalIdentity(prepared), byteLength: source.sizeBytes, acquiredAt: source.capturedAt || source.lastAcquisitionAt,
+    policy: customerOriginalPolicyReference({ ...prepared, provenance }), parent: null }, { source })
+}
 
 export const assertOriginalContentReference = (ref, { source, scope } = {}) => {
   requireOriginal(plain(ref) && Buffer.byteLength(JSON.stringify(ref)) <= 8192, 'REFERENCE_INVALID')
@@ -87,11 +118,18 @@ export const assertOriginalContentReference = (ref, { source, scope } = {}) => {
     const { grant, capture } = result.policy.nativeResearch
     requireOriginal(result.policy.policyHash === nativeOriginalPolicyReference({ ...result, grant, capture }).policyHash, 'NATIVE_POLICY_INVALID')
   }
+  if (result.policy.customerSuppliedResearch) {
+    requireOriginal(originalHash(result.policy) === originalHash(customerOriginalPolicyReference({ ...result,
+      provenance: result.policy.customerSuppliedResearch.provenance })), 'CUSTOMER_POLICY_INVALID')
+  }
   if (source !== undefined) requireOriginal(source && result.binding.sourceId === source.sourceId
     && result.binding.sourceContentHash === (source.contentHash ?? null)
     && result.binding.sourceLocator === originalSourceLocator(source), 'SOURCE_BINDING_INVALID')
   if (source !== undefined && result.policy.nativeResearch) requireOriginal(
     originalHash(result.policy.nativeResearch.capture) === originalHash(source.sourceCapture), 'SOURCE_BINDING_INVALID')
+  if (source !== undefined && result.policy.customerSuppliedResearch) requireOriginal(
+    originalHash(projectCustomerSuppliedResearch(source).customerSuppliedResearch)
+      === originalHash(result.policy.customerSuppliedResearch.provenance), 'SOURCE_BINDING_INVALID')
   if (scope !== undefined) for (const field of ['customerId', 'tenantId', 'runtimeInstanceId', 'runtimeInstanceKey', 'revisionNumber']) {
     if (scope[field] !== undefined) requireOriginal(String(result.binding[field]) === String(scope[field]), 'SCOPE_INVALID')
   }

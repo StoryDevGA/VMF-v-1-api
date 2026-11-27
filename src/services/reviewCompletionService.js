@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
 import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { readContradictionReviewBasis, reconcileContradictionReviewBasis } from './contradictionReviewBasis.js'
 import mongoose from 'mongoose'
@@ -48,7 +49,7 @@ const semanticEvidence = (row) => ({ ...Object.fromEntries(['evidenceObjectId', 
   'evidenceSupport', 'reviewRationale']
   .map((field) => [field, row[field] ?? null])), ...projectNeutralQualification(row) })
 const semanticSource = (row) => ({ ...Object.fromEntries(['sourceId', 'sourceType', 'sourceRef', 'lineageRef', 'contentHash', 'sourceCapture']
-  .map((field) => [field, row[field] ?? null])), ...projectOriginalContentReference(row) })
+  .map((field) => [field, row[field] ?? null])), ...projectOriginalContentReference(row), ...projectCustomerSuppliedResearch(row) })
 
 // Server-only minimal projections reuse the complete SS-040 inventory scan. UI filters never enter this read.
 const compile = async (runtime, session, deadline, readBudget) => {
@@ -116,7 +117,7 @@ const compile = async (runtime, session, deadline, readBudget) => {
     readPage: async (kind, after, limit) => {
       const rows = await models[kind].find({ ...filter, ...(after ? { _id: { $gt: after } } : {}) })
         .select(kind === 'evidence' ? 'customerId tenantId runtimeInstanceId runtimeInstanceKey stateVersion sourceStateVersion sourceHash migrationReceiptId current isCurrent status stateStatus evidenceObjectId sourceId sourceType lineageRef extractedFact reviewStatus acceptanceState validationStatus contentHash truthHash lineageHash evidenceSupport reviewRationale acceptedBy acceptanceTimestamp rejectedBy rejectionTimestamp neutralQualification'
-          : 'customerId tenantId runtimeInstanceId runtimeInstanceKey stateVersion sourceStateVersion sourceHash migrationReceiptId current isCurrent status stateStatus sourceId sourceType sourceRef lineageRef contentHash sourceCapture originalContentRef')
+          : 'customerId tenantId runtimeInstanceId runtimeInstanceKey stateVersion sourceStateVersion sourceHash migrationReceiptId current isCurrent status stateStatus sourceId sourceType sourceRef lineageRef contentHash sourceCapture originalContentRef customerSuppliedResearch')
         .sort({ _id: 1 }).limit(limit).batchSize(limit).session(session).setOptions(readOptions(deadline, readBudget)).lean()
       bound(rows)
       return rows.map((row) => {

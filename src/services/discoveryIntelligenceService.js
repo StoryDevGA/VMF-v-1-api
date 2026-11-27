@@ -1,6 +1,7 @@
 import { industryCaptureSchema } from './publicResearchIndustryContract.js'
 import { githubCaptureSchema, githubCaptureRequestUrl, githubCaptureHeaders } from './publicResearchGithubContract.js'
 import crypto from 'node:crypto'
+import { buildCustomerSuppliedResearch, projectCustomerSuppliedResearch, customerReportCitationsSchema } from './customerSuppliedResearchContract.js'
 import { researchSourceInputSchema, buildPublicResearchSource, buildNativeGithubSource, buildNativeIndustrySource, buildNativeNewsSource, projectPublicResearchSource,
   assertPublicResearchSourcePairs } from './publicResearchSourceContract.js'
 import { originalSourceLocator, projectOriginalContentReference, originalHash, requireOriginal, decodeOriginalInput } from './evidenceOriginalContentContract.js'
@@ -579,7 +580,7 @@ class PdfOcrCanvasFactory {
 const isPdfOcrEnabled = () =>
   String(process.env.STORYLINEOS_PDF_OCR_ENABLED || 'true').trim().toLowerCase() !== 'false'
 
-const loadPdfDocument = (buffer, options = {}) => pdfjs.getDocument({
+const createPdfLoadingTask = (buffer, options = {}) => pdfjs.getDocument({
   data: new Uint8Array(buffer),
   cMapPacked: true,
   cMapUrl: PDF_CMAP_URL,
@@ -590,7 +591,8 @@ const loadPdfDocument = (buffer, options = {}) => pdfjs.getDocument({
   useWorkerFetch: false,
   verbosity: pdfjs.VerbosityLevel.ERRORS,
   ...options,
-}).promise
+})
+const loadPdfDocument = (buffer, options = {}) => createPdfLoadingTask(buffer, options).promise
 
 const withTimeout = async ({ promise, timeoutMs, timeoutMessage, onTimeout }) => {
   let timeoutId
@@ -1098,7 +1100,7 @@ export const readAcquiredDocumentMaterials = batch => {
 
 const websiteOriginalBinding = material => ({ sourceId: material.sourceRegistryEntry.sourceId,
   contentHash: material.sourceRegistryEntry.contentHash, locator: originalSourceLocator(material.sourceRegistryEntry),
-  sourceCapture: material.sourceRegistryEntry.sourceCapture })
+  sourceCapture: material.sourceRegistryEntry.sourceCapture, ...projectCustomerSuppliedResearch(material.sourceRegistryEntry) })
 
 // Exact Fetch Response.body bytes (after HTTP content decoding), never a DTO field.
 export const readAcquiredWebsiteOriginal = material => {
@@ -1426,17 +1428,20 @@ const classifyWebsiteSegment = (segment) => {
   }
 }
 
-const extractDocumentSegments = (text, { documentType = '', prioritizeQuality = false, retainCaptureSegment = false } = {}) => {
+const extractDocumentSegments = (text, { documentType = '', prioritizeQuality = false, retainCaptureSegment = false, completeSentences = false } = {}) => {
   const sourceText = normalizeDocumentExtractionText(text)
   if (!sourceText) return []
   const isPresentationText = String(documentType || '').trim().toUpperCase() === 'PPTX'
 
   const sentenceSegments = sourceText
-    .split(/(?<=[.!?])\s+|[\n\r]+/)
+    // Reports keep soft line breaks inside the literal supporting span.
+    .split(completeSentences ? /(?<=[.!?]["'”’)\]]?)\s+|\n{2,}/ : /(?<=[.!?])\s+|[\n\r]+/)
     .map((raw) => ({ raw: raw.trim(), display: sanitizeFact(raw) }))
     .filter(({ display }) => display.length >= 18 && display.length <= 320)
+    .filter(({ raw }) => !completeSentences || /[.!?]["'”’)\]]?$/.test(raw)
+      && sourceText.indexOf(raw, sourceText.indexOf(raw) + 1) === -1)
 
-  const fallbackSegments = sourceText
+  const fallbackSegments = completeSentences ? [] : sourceText
     .split(/\s{2,}|[;|•]+/)
     .map((raw) => ({ raw: raw.trim(), display: sanitizeFact(raw) }))
     .filter(({ display }) => display.length >= 18 && display.length <= 320)
@@ -1989,9 +1994,9 @@ const inflateZipEntryDataAsync = async ({ compressedData, compressionMethod, unc
   return data
 }
 
-const readPptxXmlEntries = async (buffer) => {
+const readBoundedOfficeXmlEntries = async (buffer, allowEntry = isAllowedPptxXmlEntry, assertActive = () => {}) => {
   const descriptors = readBoundedZipEntryDescriptorsFromCentralDirectory(buffer, {
-    allowEntry: isAllowedPptxXmlEntry,
+    allowEntry,
     maxEntries: DOCUMENT_ACQUISITION_LIMITS.maxPptxZipEntries,
     maxCompressedEntryBytes: DOCUMENT_ACQUISITION_LIMITS.maxPptxCompressedEntryBytes,
     maxUncompressedEntryBytes: DOCUMENT_ACQUISITION_LIMITS.maxPptxUncompressedEntryBytes,
@@ -2007,7 +2012,9 @@ const readPptxXmlEntries = async (buffer) => {
   const entries = []
   let totalUncompressedBytes = 0
   for (const descriptor of descriptors) {
+    assertActive()
     const data = await inflateZipEntryDataAsync(descriptor)
+    assertActive()
     totalUncompressedBytes += data.length
     if (totalUncompressedBytes > DOCUMENT_ACQUISITION_LIMITS.maxPptxUncompressedBytes) {
       throw new Error(PPTX_ZIP_LIMIT_ERROR)
@@ -2073,7 +2080,7 @@ const getPptxSlideNumber = (fileName = '') => {
 }
 
 const extractPowerPointTextWithoutTimeout = async (buffer) => {
-  const entries = await readPptxXmlEntries(buffer)
+  const entries = await readBoundedOfficeXmlEntries(buffer)
   const entryByName = new Map(entries.map((entry) => [entry.fileName, entry]))
   if (!entryByName.has('[Content_Types].xml') || !entryByName.has('ppt/presentation.xml')) {
     throw new Error(PPTX_MALFORMED_ERROR)
@@ -2188,6 +2195,117 @@ const extractDocumentText = async ({ buffer, documentType }) => {
     ingestionMode: 'UNSUPPORTED',
     text: '',
   }
+}
+
+// Read only citation metadata from already verified retained bytes. This never
+// fetches a target, reruns OCR, modifies capture text or creates evidence.
+export const readCustomerReportCitations = async ({ buffer, fileName }) => {
+  const originalByteHash = `sha256:${hashBuffer(buffer)}`
+  const entries = [], seen = new Set(), resource = { cancelled: false, document: null, loading: null }
+  let method = 'UNAVAILABLE', locationsInspected = 0, limitReached = false
+  const cancel = () => {
+    resource.cancelled = true
+    const loading = resource.loading; resource.loading = null
+    initiatePdfCleanup(loading, 'destroy'); initiatePdfCleanup(resource.document, 'destroy')
+  }
+  const active = () => { if (resource.cancelled) throw new Error('Citation read expired.') }
+  const add = (url, location, origin) => {
+    active()
+    if (typeof url !== 'string' || url.length > 500 || seen.has(url)) return
+    try { const target = new URL(url); if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return } catch { return }
+    if (entries.length >= 20) { limitReached = true; return }
+    seen.add(url); entries.push({ url, location, origin })
+  }
+  const textLinks = (text, location) => {
+    if (text.length > 80000) limitReached = true
+    let count = 0
+    // Preserve literal tokens. Do not guess punctuation or resolve relative links.
+    for (const match of text.slice(0, 80000).matchAll(/https?:\/\/[^\s<>"']+/gi)) {
+      if (++count > 1000) { limitReached = true; break }
+      add(match[0], location, 'TEXT_URL')
+    }
+  }
+  const xmlLinks = (xml, relationships, location) => {
+    const ids = new Set(); let count = 0
+    for (const match of xml.matchAll(/<(?:w:hyperlink|a:hlinkClick|a:hlinkMouseOver)\b([^>]*)>/gi)) {
+      if (++count > 1000) { limitReached = true; break }
+      const id = getXmlAttribute(match[1], 'r:id'); if (id) ids.add(id)
+    }
+    count = 0
+    for (const match of relationships.matchAll(/<Relationship\b([^>]*)\/?>/gi)) {
+      if (++count > 1000) { limitReached = true; break }
+      if (!ids.has(getXmlAttribute(match[1], 'Id')) || getXmlAttribute(match[1], 'TargetMode').toLowerCase() !== 'external'
+        || !getXmlAttribute(match[1], 'Type').toLowerCase().endsWith('/hyperlink')) continue
+      add(getXmlAttribute(match[1], 'Target'), location, 'HYPERLINK')
+    }
+  }
+  const inspect = async () => {
+    const type = getDocumentType({ fileName })
+    if (type === 'TXT') {
+      method = 'TXT_TEXT'; locationsInspected = 1
+      textLinks(new TextDecoder('utf-8', { fatal: true }).decode(buffer), 'Report text')
+    } else if (type === 'DOCX' || type === 'PPTX') {
+      method = type === 'DOCX' ? 'DOCX_MAIN_DOCUMENT' : 'PPTX_SLIDES_AND_NOTES'
+      const allowed = name => type === 'DOCX' ? ['word/document.xml', 'word/_rels/document.xml.rels'].includes(name)
+        : /^ppt\/(?:slides|notesSlides)\/(?:_rels\/)?(?:slide|notesSlide)\d+\.xml(?:\.rels)?$/.test(name)
+      const parts = await readBoundedOfficeXmlEntries(buffer, allowed, active); active()
+      const byName = new Map(parts.map(part => [part.fileName, part.data.toString('utf8')]))
+      let documents = parts.filter(part => part.fileName === 'word/document.xml')
+      if (type === 'PPTX') {
+        const slides = parts.filter(part => /^ppt\/slides\/slide\d+\.xml$/.test(part.fileName))
+          .sort((a, b) => getPptxSlideNumber(a.fileName) - getPptxSlideNumber(b.fileName))
+        if (slides.length > 60) limitReached = true
+        const selected = slides.slice(0, 60), noteTargets = new Set()
+        for (const slide of selected) {
+          const rels = byName.get(slide.fileName.replace(/\/([^/]+)$/, '/_rels/$1.rels')) || ''
+          for (const name of getPresentationRelationshipTargets({ baseFileName: slide.fileName, relationshipXml: rels, targetType: 'notesSlide' })) noteTargets.add(name)
+        }
+        const notes = parts.filter(part => noteTargets.has(part.fileName))
+        if (notes.length > 60) limitReached = true
+        documents = [...selected, ...notes.slice(0, 60)]
+      }
+      if (!documents.length) throw new Error('Report XML unavailable.')
+      if (documents.length > 120) limitReached = true
+      for (const part of documents.slice(0, 120)) {
+        active(); locationsInspected++
+        const xml = byName.get(part.fileName), location = type === 'DOCX' ? 'Main document' : part.fileName
+        textLinks(stripXmlToText(xml), location)
+        const relationshipName = part.fileName.replace(/\/([^/]+)$/, '/_rels/$1.rels')
+        xmlLinks(xml, byName.get(relationshipName) || '', location)
+      }
+    } else if (type === 'PDF') {
+      method = 'PDF_TEXT_AND_LINKS'
+      resource.loading = createPdfLoadingTask(buffer)
+      const document = await resource.loading.promise; resource.loading = null; resource.document = document
+      try {
+        active()
+        if (document.numPages > 10) limitReached = true
+        for (let number = 1; number <= Math.min(document.numPages, 10); number++) {
+          active(); const page = await document.getPage(number); active()
+          const text = await page.getTextContent(); active()
+          textLinks((text.items || []).map(item => item.str || '').join(' '), `Page ${number}`)
+          const annotations = await page.getAnnotations({ intent: 'display' }); active()
+          if (annotations.length > 1000) limitReached = true
+          for (const annotation of annotations.slice(0, 1000)) if (annotation.subtype === 'Link') add(annotation.url, `Page ${number}`, 'HYPERLINK')
+          locationsInspected++
+        }
+      } finally { initiatePdfCleanup(document, 'destroy'); resource.document = null }
+    } else throw new Error('Unsupported report.')
+  }
+  try {
+    await withTimeout({ promise: inspect(), timeoutMs: 5000, timeoutMessage: 'Citation inspection timed out.',
+      onTimeout: cancel })
+    return customerReportCitationsSchema.parse({ contractVersion: 'customer-report-citations.v1', originalByteHash,
+      status: 'PARTIAL', method, locationsInspected, limitReached, entries,
+      limitations: ['Links are report metadata, not retrieved sources or independently verified support.',
+        'Only supported text and referenced links are inspected; headers, footnotes, images, handwriting and other locations may be missing.',
+        'Literal URL-like text can include punctuation. Relative, unsupported or credentialed links are not resolved or displayed.',
+        'Repeated identical targets are shown once at their first found location. Inspect the original for the complete report.'] })
+  } catch {
+    return customerReportCitationsSchema.parse({ contractVersion: 'customer-report-citations.v1', originalByteHash,
+      status: 'UNAVAILABLE', method: 'UNAVAILABLE', locationsInspected: 0, limitReached: false, entries: [],
+      limitations: ['Citation extraction was unavailable. Inspect the retained original; no absence of citations is established.'] })
+  } finally { cancel() }
 }
 
 const buildDocumentEvidenceObjects = ({
@@ -2639,6 +2757,7 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
   batchOutcomes = false,
   retainOriginalBytes = false,
   acquisitionIdentity,
+  customerSuppliedResearch,
 } = {}) => {
   const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
   if (typeof retainOriginalBytes !== 'boolean' || retainOriginalBytes && (!batchOutcomes
@@ -2646,6 +2765,8 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     || !uuid.test(acquisitionIdentity.runId) || !uuid.test(acquisitionIdentity.attemptId))
     || !retainOriginalBytes && acquisitionIdentity !== undefined) throw new Error('Document original capture options are invalid.')
   const originalMaterials = []
+  if (customerSuppliedResearch !== undefined && (!retainOriginalBytes || documentSources.length !== 1))
+    throw new Error('Customer-supplied research requires one retained document.')
   if (batchOutcomes && (!Array.isArray(documentSources)
     || documentSources.length > DOCUMENT_ACQUISITION_LIMITS.maxDocuments)) {
     throw new Error('Document acquisition requires at most five inputs.')
@@ -2707,8 +2828,9 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     const recordsSourceCapture = batchOutcomes && (retainOriginalBytes || ['TXT', 'DOCX'].includes(documentType))
     const segments = extractDocumentSegments(extraction.text, {
       documentType,
-      prioritizeQuality: extraction.extractionMethod === 'PDF_OCR',
+      prioritizeQuality: Boolean(customerSuppliedResearch) || extraction.extractionMethod === 'PDF_OCR',
       retainCaptureSegment: recordsSourceCapture,
+      completeSentences: Boolean(customerSuppliedResearch),
     })
 
     if (segments.length === 0 && !batchOutcomes) {
@@ -2720,12 +2842,18 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
       fileName,
       documentHash,
       index,
+      ...(customerSuppliedResearch ? { runId: acquisitionIdentity.runId } : {}),
     })}`
     const captureText = normalizeDocumentExtractionText(extraction.text)
     const sourceCapture = recordsSourceCapture ? buildSourceCapture({ sourceId,
       originalContentHash: documentHash, captureText, adapter: extraction.adapter,
       extractionMethod: extraction.extractionMethod, capturedAt, inputIndex: index,
       ...(retainOriginalBytes ? { runId: acquisitionIdentity.runId, attemptId: acquisitionIdentity.attemptId } : {}) }) : undefined
+    const report = customerSuppliedResearch ? { customerSuppliedResearch: buildCustomerSuppliedResearch({
+      ...customerSuppliedResearch, sourceId, suppliedAt: capturedAt, originalByteHash: documentHash,
+      runId: acquisitionIdentity.runId, attemptId: acquisitionIdentity.attemptId,
+      ...(customerSuppliedResearch.delivery ? { delivery: customerSuppliedResearch.delivery } : {}),
+    }) } : {}
     const evidenceObjects = buildDocumentEvidenceObjects({
       acquisitionProfile,
       assetType,
@@ -2742,7 +2870,7 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
       throw new Error(`Uploaded document ${fileName} did not produce reviewable evidence.`)
     }
 
-    const label = `${formatDocumentAssetLabel(assetType)}: ${fileName}`
+    const label = `${customerSuppliedResearch ? 'Customer-supplied research' : formatDocumentAssetLabel(assetType)}: ${fileName}`
     const source = {
       sourceId,
       documentId: sourceId,
@@ -2772,6 +2900,8 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
       lineageRef: `lineage:${sourceId}`,
       adapter: extraction.adapter || `document-${documentType.toLowerCase()}-text-extraction-v1`,
       ...(sourceCapture ? { sourceCapture, contentHash: documentHash } : {}),
+      ...report,
+      ...(report.customerSuppliedResearch?.delivery ? { sourceRef: report.customerSuppliedResearch.delivery.url } : {}),
       ...buildAdditionalExtractionMetadata(extraction),
     }
     const sourceRegistryEntry = {
@@ -2802,6 +2932,8 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
       uploadedAt: capturedAt,
       adapter: extraction.adapter || `document-${documentType.toLowerCase()}-text-extraction-v1`,
       ...(sourceCapture ? { sourceCapture: validateSourceCapture(sourceCapture), contentHash: documentHash } : {}),
+      ...report,
+      ...(report.customerSuppliedResearch?.delivery ? { sourceRef: report.customerSuppliedResearch.delivery.url } : {}),
       ...buildAdditionalExtractionMetadata(extraction),
     }
 
@@ -2856,6 +2988,7 @@ const buildSourceRegistryEntryFromLineage = ({
     sourceType: inputConfig.sourceType || source.sourceType || source.type || 'DISCOVERY_NOTES',
     ...original,
     ...projectPublicResearchSource(source),
+    ...projectCustomerSuppliedResearch(source),
     ...(Object.hasOwn(original, 'originalContentRef') ? { sourceRef: originalSourceLocator(source),
       ...(source.contentHash != null ? { contentHash: source.contentHash } : {}) } : {}),
     ...projectControlledReplayProvenance(source),
@@ -3120,6 +3253,7 @@ export const buildDiscoverySourceRegistry = ({
       sourceType: String(source?.sourceType || source?.type || 'DISCOVERY_NOTES').trim(),
       ...projectOriginalContentReference(source),
       ...projectPublicResearchSource(source),
+      ...projectCustomerSuppliedResearch(source),
       ...projectControlledReplayProvenance(source),
       ...postLock,
       label: String(source?.label || sourceId || '').trim(),

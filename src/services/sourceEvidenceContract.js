@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
 import { projectPublicResearchSource } from './publicResearchSourceContract.js'
 
 export const SOURCE_CAPTURE_VERSION = 'source-capture.v1'
@@ -145,11 +146,13 @@ export const buildEvidenceSupport = ({ captureText, exactSegment, sourceCapture 
 export const assertSourceEvidenceMetadataPairs = ({ sources = [], evidenceObjects = [] } = {}) => {
   if (!sources.some(row => field(row, 'sourceCapture') !== undefined)
     && !sources.some(row => field(row, 'publicResearchProvenance') !== undefined)
+    && !sources.some(row => field(row, 'customerSuppliedResearch') !== undefined)
     && !evidenceObjects.some(row => field(row, 'evidenceSupport') !== undefined)) return
   const captures = new Map()
   const ids = new Set()
   for (const source of sources) {
     projectPublicResearchSource(source)
+    projectCustomerSuppliedResearch(source)
     const sourceId = field(source, 'sourceId')
     if (!sourceId || ids.has(sourceId)) fail()
     ids.add(sourceId)

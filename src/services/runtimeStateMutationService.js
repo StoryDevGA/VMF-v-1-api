@@ -1,13 +1,16 @@
 import { resolveRuntimeUIContractKey } from './runtimeDisplayBindingService.js'
+import { validateCustomerReportSubmission, readCustomerReportFailureReason } from './customerSuppliedResearchContract.js'
+import { retrieveCustomerReportUrl } from './customerReportUrlService.js'
 import { readContradictionReviewBasis, reconcileContradictionReviewBasis } from './contradictionReviewBasis.js'
 import { acceptanceContradictionReviewEpoch, acquisitionContradictionReviewEpoch, preserveDiscoveryEvidenceDecisions } from './discoveryEvidenceContinuityService.js'
 import { assertRetainedWebsiteMaterial, reconcileWebsiteMaterial } from './discoveryWebsiteMaterialService.js'
 import { assertPostLockOriginPairs, postLockAdmissionError } from './postLockSuccessorAdmissionContract.js'
 import { assertResolvedControlledReplay, buildResolvedControlledReplay } from './controlledReplayAcquisitionService.js'
 import { lookupAcquisitionRequest, startAcquisitionRun, executeAcquisitionBuild, withAcquisitionTransaction,
-  recordAcquisitionTerminal, readCommittedAcquisition, handleAcquisitionFailure, bindAcquisitionSourceProcessing } from './acquisitionRunService.js'
+  recordAcquisitionTerminal, readCommittedAcquisition, handleAcquisitionFailure, bindAcquisitionSourceProcessing,
+  assertFreshPublicResearchPermission } from './acquisitionRunService.js'
 import crypto from 'node:crypto'
-import { assertOriginalContentReference, originalError, requireOriginal } from './evidenceOriginalContentContract.js'
+import { assertOriginalContentReference, originalError, requireOriginal, assertCustomerReportOriginalFits } from './evidenceOriginalContentContract.js'
 import env from '../config/env.js'
 import { PUBLISHED_DISPOSITION_POLICY } from '../constants/publishedDispositionRecoveryPolicy.js'
 import { evidenceDraftQualificationRequestSchema, draftQualificationFactsSchema, evidenceDraftMaterialFingerprint,
@@ -1113,12 +1116,14 @@ export const normalizeDiscoveryInputs = (inputs = {}) => {
   }
 }
 
-export const planDiscoveryAcquisition = ({ inputs, acquisitionProfile, previousEvidencePack } = {}) => {
-  const { explicitWebsiteSources, normalizedInputs } = normalizeDiscoveryInputs(inputs)
+export const planDiscoveryAcquisition = ({ inputs, acquisitionProfile, previousEvidencePack, customerSuppliedResearch } = {}) => {
+  const { explicitWebsiteSources, normalizedInputs } = normalizeDiscoveryInputs(
+    customerSuppliedResearch !== undefined ? previousEvidencePack?.inputs || {} : inputs)
   const profile = normalizeDiscoveryAcquisitionProfile({ acquisitionProfile, previousEvidencePack })
   const missingInputKeys = REQUIRED_DISCOVERY_INPUT_KEYS.filter(key => !normalizedInputs[key])
   return { normalizedInputs, profile, missingInputKeys, inputComplete: missingInputKeys.length === 0,
-    websiteSources: profile === DISCOVERY_ACQUISITION_PROFILES.ENHANCED && explicitWebsiteSources.length === 0
+    websiteSources: customerSuppliedResearch !== undefined ? []
+      : profile === DISCOVERY_ACQUISITION_PROFILES.ENHANCED && explicitWebsiteSources.length === 0
       ? [normalizedInputs.companyWebsite].filter(Boolean) : explicitWebsiteSources }
 }
 
@@ -1259,7 +1264,7 @@ const buildAcquisitionErrorOutcomes = (websiteItems = [], documentItems = [], br
     status: item.status,
     ...(item.sourceId ? { sourceId: item.sourceId } : {}),
     evidenceObjectCount: item.status === 'FAILED' ? 0 : item.evidenceObjectCount,
-    ...(item.status === 'FAILED' ? { reason: 'DOCUMENT_EXTRACTION_FAILED' } : {}),
+    ...(item.status === 'FAILED' ? { reason: readCustomerReportFailureReason(item.reason) } : {}),
   })),
 })
 
@@ -1286,6 +1291,9 @@ export const buildDiscoveryEvidencePack = async ({
   controlledContext,
   acquisitionExecution,
   originalAcquisitions,
+  customerSuppliedResearch,
+  customerReportUrl,
+  scopes,
 }) => {
   if (controlledContext !== undefined) {
     const controlled = assertResolvedControlledReplay(controlledContext)
@@ -1346,7 +1354,8 @@ export const buildDiscoveryEvidencePack = async ({
     sourceRegistry: previousRegistry.filter(row => !hasOrigin(row)),
     evidenceObjects: previousEvidence.filter(row => !hasOrigin(row)) }
   const contradictionReviewEpoch = acquisitionContradictionReviewEpoch(previousEvidencePack.contradictionReviewEpoch)
-  const { normalizedInputs, profile, websiteSources, missingInputKeys, inputComplete } = planDiscoveryAcquisition({ inputs, acquisitionProfile, previousEvidencePack: acquisitionPreviousPack })
+  const { normalizedInputs, profile, websiteSources, missingInputKeys, inputComplete } = planDiscoveryAcquisition({ inputs,
+    acquisitionProfile, previousEvidencePack: acquisitionPreviousPack, customerSuppliedResearch })
   const profileConfig = DISCOVERY_ACQUISITION_PROFILE_CONFIG[profile]
   const inputEvidenceKeys = DISCOVERY_INPUT_KEYS.filter((key) => Boolean(normalizedInputs[key]))
   const inputKeys = [
@@ -1369,7 +1378,9 @@ export const buildDiscoveryEvidencePack = async ({
     ? buildProjectableSectionsForAdvance({ frameworkPackage, runtimePathRecords, uiContract })
     : []
   // Research Context guides acquisition; it is not original public evidence.
-  const inputSources = acquisitionExecution?.publicResearchExecution ? [] : inputEvidenceKeys.map((key) => ({
+  const inputSources = customerSuppliedResearch ? acquisitionPreviousPack.lineage.sources.filter(source =>
+    !['WEBSITE', 'UPLOADED_DOCUMENT'].includes(source.sourceType || source.type))
+    : acquisitionExecution?.publicResearchExecution ? [] : inputEvidenceKeys.map((key) => ({
     sourceId: `input_${key}`,
     type: key === 'companyWebsite' ? 'USER_PROVIDED_WEBSITE' : 'USER_PROVIDED_INPUT',
     fieldKey: key,
@@ -1379,7 +1390,9 @@ export const buildDiscoveryEvidencePack = async ({
     capturedAt: refreshedAt,
     acquisitionProfile: profile,
   }))
-  let inputEvidenceObjects = normalizeDiscoveryEvidenceObjects({
+  const retainedInputIds = new Set(inputSources.map(source => source.sourceId))
+  let inputEvidenceObjects = customerSuppliedResearch
+    ? acquisitionPreviousPack.evidenceObjects.filter(item => retainedInputIds.has(item.sourceId)) : normalizeDiscoveryEvidenceObjects({
     acquisitionProfile: profile,
     createdAt: refreshedAt,
     evidenceObjects: buildDiscoveryEvidenceObjectsFromSources({
@@ -1411,8 +1424,25 @@ export const buildDiscoveryEvidencePack = async ({
     sourceRegistry: [],
     evidenceObjects: [],
   }
-  if (documentSources !== undefined) {
+  if (documentSources !== undefined || customerReportUrl !== undefined) {
     try {
+      let delivery
+      if (customerReportUrl !== undefined) {
+        if (!customerSuppliedResearch || !originalAcquisitions || !acquisitionExecution?.runId) throw new Error('Report URL requires its governed report acquisition.')
+        const retrieved = await retrieveCustomerReportUrl({ url: customerReportUrl, runtime: runtimeInstance, actorUserId,
+          assertCurrent: async () => {
+            const current = await getRuntimeInstance({ scopes, runtimeInstanceId: toIdString(runtimeInstance._id || runtimeInstance.id),
+              customerId: runtimeInstance.customerId, tenantId: runtimeInstance.tenantId,
+              projection: '_id runtimeInstanceKey customerId tenantId runtimeType stateVersion updatedAt status executionStatus lockedAt framework_state.lock framework_state.lifecycle',
+              maxTimeMS: 2000, metadataMaxTimeMS: 2000 })
+            assertNoControlledReplayIsolation(current)
+            assertRuntimeEditable(current)
+            await assertFreshPublicResearchPermission({ runtime: current, actorUserId, scopes, permission: 'VMF_UPDATE' })
+            return current
+          } })
+        documentSources = [retrieved.document]
+        delivery = retrieved.delivery
+      }
       documentAcquisition = await ingestUploadedDocumentDiscoveryEvidence({
         acquisitionProfile: profile,
         capturedAt: refreshedAt,
@@ -1420,9 +1450,16 @@ export const buildDiscoveryEvidencePack = async ({
         batchOutcomes: true,
         ...(originalAcquisitions ? { retainOriginalBytes: true, acquisitionIdentity: {
           runId: acquisitionExecution.runId, attemptId: acquisitionExecution.executionAttemptId } } : {}),
+        ...(customerSuppliedResearch ? { customerSuppliedResearch: {
+          declaration: customerSuppliedResearch, suppliedBy: String(actorUserId),
+          ...(delivery ? { delivery } : {}),
+        } } : {}),
       })
       if (originalAcquisitions) originalAcquisitions.push(...readAcquiredDocumentMaterials(documentAcquisition))
     } catch (err) {
+      const documentFailures = err?.itemOutcomes || (customerReportUrl !== undefined ? [{ inputIndex: 0,
+        status: 'FAILED', reason: /^[A-Z_]{1,50}$/.test(err?.details?.reason || '') ? `REPORT_URL_${err.details.reason}` : 'CUSTOMER_REPORT_URL_UNAVAILABLE',
+        message: 'The report URL did not produce a retained original. Inspect the recorded Run before retrying.' }] : undefined)
       throw buildMutationError({
         status: 422,
         code: 'VALIDATION_FAILED',
@@ -1432,8 +1469,9 @@ export const buildDiscoveryEvidencePack = async ({
           acquisitionProfile: profile,
           acquisitionStatus: 'FAILED',
           acquisitionError: err?.message || 'Document ingestion failed.',
-          ...(err?.itemOutcomes ? { documentItemOutcomes: err.itemOutcomes } : {}),
-          acquisitionOutcomes: buildAcquisitionErrorOutcomes(submittedWebsiteAcquisition.itemOutcomes, err?.itemOutcomes, inputComplete),
+          ...(documentFailures ? { documentItemOutcomes: documentFailures } : {}),
+          ...(customerReportUrl !== undefined ? { reportUrlReason: err?.details?.reason || 'REPORT_UNAVAILABLE' } : {}),
+          acquisitionOutcomes: buildAcquisitionErrorOutcomes(submittedWebsiteAcquisition.itemOutcomes, documentFailures, inputComplete),
         },
       })
     }
@@ -1480,7 +1518,8 @@ export const buildDiscoveryEvidencePack = async ({
       evidenceObjects: [...inputEvidenceObjects, ...submittedWebsiteAcquisition.evidenceObjects, ...documentAcquisition.evidenceObjects],
     }),
   })
-  inputEvidenceObjects = reconciledEvidence.filter(item => item.acquisitionMethod === 'CUSTOMER_PROVIDED_INPUT')
+  inputEvidenceObjects = reconciledEvidence.filter(item => customerSuppliedResearch
+    ? retainedInputIds.has(item.sourceId) : item.acquisitionMethod === 'CUSTOMER_PROVIDED_INPUT')
   submittedWebsiteAcquisition.evidenceObjects = reconciledEvidence.filter(item => item.acquisitionMethod === 'WEBSITE_ACQUISITION')
   websiteMaterial.evidenceObjects = [...websiteMaterial.evidenceObjects.filter(item =>
     !submittedWebsiteAcquisition.sources.some(source => source.status === 'ACQUIRED' && source.sourceId === item.sourceId)),
@@ -3656,11 +3695,14 @@ export const updateRuntimeDiscoveryInputs = async ({
   payload,
 } = {}) => {
   const expectedUpdatedAt = payload?.expectedUpdatedAt
+  const customerReport = validateCustomerReportSubmission(payload)
   // Existing server-only synthetic policy switch. Request bodies cannot enable retention.
-  const retainWebsiteOriginals = process.env.FS006_ORIGINAL_FIXTURE_ENABLED === 'true'
+  const retainWebsiteOriginals = Boolean(customerReport) || process.env.FS006_ORIGINAL_FIXTURE_ENABLED === 'true'
   let selectedRuntime
   if (retainWebsiteOriginals) {
-    requireOriginal(process.env.APP_ENV === 'development' && process.env.NODE_ENV !== 'production', 'FIXTURE_DISABLED', 403)
+    requireOriginal(process.env.APP_ENV === 'development'
+      && (customerReport ? process.env.NODE_ENV === 'development' : process.env.NODE_ENV !== 'production'),
+    customerReport ? 'ENVIRONMENT_DENIED' : 'FIXTURE_DISABLED', 403)
     requireOriginal(typeof payload?.requestKey === 'string'
       && /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(payload.requestKey), 'ACQUISITION_IDENTITY_REQUIRED', 422)
     selectedRuntime = await getRuntimeInstance({ scopes, runtimeInstanceId,
@@ -3668,6 +3710,7 @@ export const updateRuntimeDiscoveryInputs = async ({
       projection: '_id customerId tenantId', maxTimeMS: 2000, metadataMaxTimeMS: 2000 })
   }
   const runtimeInstance = await resolveRuntimeInstanceForMutation({ actorUserId, runtimeInstanceId, scopes })
+  if (customerReport) await assertFreshPublicResearchPermission({ runtime: runtimeInstance, actorUserId, scopes, permission: 'VMF_UPDATE' })
   if (retainWebsiteOriginals) {
     requireOriginal(selectedRuntime && toIdString(selectedRuntime._id || selectedRuntime.id) === toIdString(runtimeInstance._id)
       && toIdString(selectedRuntime.customerId) === toIdString(runtimeInstance.customerId)
@@ -3681,6 +3724,11 @@ export const updateRuntimeDiscoveryInputs = async ({
   assertRuntimeEditable(runtimeInstance)
   assertExpectedUpdatedAt({ runtimeInstance, expectedUpdatedAt })
 
+  if (customerReport) {
+    const { requireOriginalContentIndexes } = await import('./evidenceOriginalContentService.js')
+    await requireOriginalContentIndexes()
+  }
+
   const previousFrameworkState = cloneValue(runtimeInstance.framework_state || {})
   const previousUpdatedBy = runtimeInstance.updatedBy
   const previousEvidencePack = cloneValue(previousFrameworkState.evidence_pack || {})
@@ -3692,6 +3740,7 @@ export const updateRuntimeDiscoveryInputs = async ({
   try {
   if (acquisitionContext) await startAcquisitionRun(acquisitionContext, payload?.inputs || {})
   const build = () => buildDiscoveryEvidencePack({
+    scopes,
     acquisitionProfile: payload?.acquisitionProfile,
     actorUserId,
     documentSources: payload?.documentSources,
@@ -3700,9 +3749,13 @@ export const updateRuntimeDiscoveryInputs = async ({
     reason: 'SAVE_DISCOVERY_INPUTS',
     runtimeInstance,
     originalAcquisitions,
+    ...(customerReport ? { customerSuppliedResearch: customerReport, customerReportUrl: payload.customerReportUrl } : {}),
     acquisitionExecution: acquisitionContext,
   })
   builtEvidencePack = acquisitionContext ? await executeAcquisitionBuild(acquisitionContext, build) : await build()
+  if (customerReport) for (const acquisition of originalAcquisitions) {
+    assertCustomerReportOriginalFits(acquisition.sourceRegistryEntry, runtimeInstance)
+  }
   if (acquisitionContext) {
     bindAcquisitionSourceProcessing(acquisitionContext, builtEvidencePack)
     builtEvidencePack.acquisition.runId = acquisitionContext.runId
@@ -3782,7 +3835,9 @@ export const updateRuntimeDiscoveryInputs = async ({
     previousEvidencePack,
   })
   if (acquisitionContext) response.acquisitionRun = acquisitionRun
-  if (originalAcquisitions) response.originalRetention = { status: originalAcquisitions.length ? 'COMPLETE_DEV_TEST_FIXTURE' : (payload?.documentSources !== undefined ? 'NO_NEW_ORIGINALS' : 'NO_NEW_URL_ORIGINALS'),
+  if (originalAcquisitions) response.originalRetention = { status: originalAcquisitions.length
+    ? customerReport ? 'COMPLETE_DEV_TEST' : 'COMPLETE_DEV_TEST_FIXTURE'
+    : (payload?.documentSources !== undefined ? 'NO_NEW_ORIGINALS' : 'NO_NEW_URL_ORIGINALS'),
     acquisitionOutputStateVersion: updatedRuntimeInstance.stateVersion, currentStateVersion: currentRuntime.stateVersion,
     receipts: originalReceipts }
   return response

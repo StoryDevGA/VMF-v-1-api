@@ -34,6 +34,7 @@ const schema = new mongoose.Schema({
   runId: { ...text(36), match: uuid }, requestKey: { ...text(36), match: uuid },
   executionAttemptId: { ...text(36), match: uuid },
   requestFingerprint: hash, plannerFingerprint: hash,
+  customerSuppliedResearchHash: { type: String, match: /^[a-f0-9]{64}$/, immutable: true, default: undefined },
   researchConfiguration: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true },
   providerFreeSearch: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true, select: false },
   publicResearch: { type: mongoose.Schema.Types.Mixed, default: undefined, select: false },
@@ -70,6 +71,11 @@ schema.index({ customerId: 1, tenantId: 1, runtimeInstanceId: 1, createdAt: -1, 
 schema.index({ customerId: 1, tenantId: 1, runtimeInstanceId: 1, runId: 1 },
   { unique: true, name: 'unique_scoped_acquisition_run' })
 schema.pre('validate', function () {
+  if (this.customerSuppliedResearchHash !== undefined && (this.contractVersion !== ACQUISITION_RUN_VERSION
+    || this.actionKey !== 'SAVE_DISCOVERY_INPUTS' || this.acquisitionProfile !== 'STANDARD'
+    || this.inputs?.length !== 2 || this.inputs.filter(input => input.kind === 'DOCUMENT').length !== 1
+    || this.inputs.filter(input => input.kind === 'BRIEF').length !== 1))
+    this.invalidate('customerSuppliedResearchHash', 'Customer-supplied research requires its file-only acquisition.')
   if (this.publicResearch !== undefined && !isPublicResearchRunVersion(this.contractVersion))
     this.invalidate('publicResearch', 'Public Research data requires its own contract.')
   if (this.predecessorExecutionAttemptId !== undefined && (!this.researchConfiguration || !this.predecessorRunId)

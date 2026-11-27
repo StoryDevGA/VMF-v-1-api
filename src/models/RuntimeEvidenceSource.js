@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { projectCustomerSuppliedResearch } from '../services/customerSuppliedResearchContract.js'
 import { validatePublicResearchSource } from '../services/publicResearchSourceContract.js'
 import { validPostLockRow } from '../services/postLockEvidenceIntakeContract.js'
 import { projectPostLockOrigin } from '../services/postLockSuccessorAdmissionContract.js'
@@ -35,6 +36,12 @@ const runtimeEvidenceSourceSchema = createRuntimeStateSchema({
   collection: 'runtime_evidence_sources',
   validatePostLockAssociation: row => validPostLockRow(row, 'source'),
   fields: {
+    customerSuppliedResearch: { type: mongoose.Schema.Types.Mixed, default: undefined, immutable: true, validate: {
+      validator: function (value) {
+        if (value === undefined) return true
+        try { projectCustomerSuppliedResearch(this.toObject({ depopulate: true })); return true } catch { return false }
+      }, message: 'Invalid customer-supplied research provenance.',
+    } },
     publicResearchProvenance: { type: mongoose.Schema.Types.Mixed, default: undefined, validate: {
       validator: function (value) {
         if (value === undefined) return true

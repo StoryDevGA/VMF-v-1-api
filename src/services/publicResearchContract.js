@@ -590,6 +590,7 @@ export const publicPublicResearchSummary = row => {
       bytesRead: operation.receipt?.bytesRead || 0, elapsedMs: operation.receipt?.elapsedMs || 0,
       providerRequestId: operation.mapping?.providerRequestId || null, sourceId: saved ? operation.capture?.sourceId || null : null,
       evidenceObjectCount: saved ? operation.capture?.evidenceObjectCount || 0 : 0,
+      ...(operation.receipt ? { transportOutcome: operation.receipt.transportOutcome, bodyComplete: operation.receipt.bodyComplete } : {}),
       ...(providerMessage ? { providerMessage } : {}),
       ...(operation.receipt?.linkScan ? { linkScan: operation.receipt.linkScan } : {}),
       ...(operation.discovery ? { discovery: operation.discovery } : {}),

@@ -2228,6 +2228,9 @@ beforeAll(async () => {
   // This mounted legacy suite isolates acquisition persistence explicitly.
   // Real Run/index/transaction/race proof lives in acquisitionRun.integration.test.js.
   await jest.unstable_mockModule('../services/acquisitionRunService.js', () => ({
+    // Fail closed unless an AM02 boundary test supplies an explicit outcome.
+    // This mock does not prove the real current-permission resolver.
+    assertFreshPublicResearchPermission: jest.fn(() => { throw new Error('UNCONFIGURED_AM02_PERMISSION_BOUNDARY') }),
     ACQUISITION_TRANSACTION_OPTIONS: Object.freeze({ timeoutMS: 6000, maxCommitTimeMS: 2000,
       readConcern: Object.freeze({ level: 'snapshot' }), writeConcern: Object.freeze({ w: 'majority' }) }),
     cancelAcquisitionRun: jest.fn(() => { throw new Error('UNEXPECTED_ACQUISITION_FIXTURE_CALL') }),
@@ -37452,4 +37455,101 @@ describe('provider-free search dispatch request validation', () => {
       expect(result.next).not.toHaveBeenCalled(); expect(result.res.status).toHaveBeenCalledWith(422)
     }
   })
+})
+
+describe('AM02 report storage mounted guards', () => {
+  const route = `/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/discovery-inputs`
+  const body = () => ({ requestKey: '11111111-1111-4111-8111-111111111111',
+    expectedUpdatedAt: '2026-05-19T08:00:00.000Z', acquisitionProfile: 'STANDARD',
+    inputs: { companyName: 'Unit company', companyWebsite: '', marketRegion: 'Unit region', targetOffer: 'Unit offer', notes: '' },
+    customerSuppliedResearch: { contractVersion: 'customer-supplied-research-input.v1', rightsConfirmed: true,
+      rightsReference: 'Invented unit-only customer declaration' },
+    documentSources: [{ fileName: 'unit-report.txt', mimeType: 'text/plain',
+      contentBase64: Buffer.from('Invented unit report; no customer evidence.').toString('base64') }] })
+  const bounded = value => ({ ...buildUserQueryChain(value), lean: jest.fn().mockReturnThis(), maxTimeMS: jest.fn().mockReturnThis(),
+    setOptions: jest.fn().mockReturnThis(), session: jest.fn().mockReturnThis(), limit: jest.fn().mockReturnThis() })
+  const inDevelopment = async work => {
+    const prior = { APP_ENV: process.env.APP_ENV, NODE_ENV: process.env.NODE_ENV }
+    process.env.APP_ENV = 'development'; process.env.NODE_ENV = 'development'
+    try { return await work() }
+    finally { for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value
+    } }
+  }
+  test.each(['missing-rights', 'false-rights', 'supplier', 'timestamp'])('rejects %s before report admission', async kind => {
+    const value = body()
+    if (kind === 'missing-rights') delete value.customerSuppliedResearch.rightsConfirmed
+    if (kind === 'false-rights') value.customerSuppliedResearch.rightsConfirmed = false
+    if (kind === 'supplier') value.customerSuppliedResearch.suppliedBy = SUPER_ADMIN_ID
+    if (kind === 'timestamp') value.customerSuppliedResearch.suppliedAt = value.expectedUpdatedAt
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const response = await request.patch(route).query({ customerId: CUSTOMER_ID, tenantId: TENANT_ID })
+      .set('Authorization', `Bearer ${token}`).send(value)
+    expect(response.status).toBe(422)
+    expect(response.body.error.code).toBe('VALIDATION_FAILED')
+    expect(response.body).not.toHaveProperty('data')
+  })
+  test('generic execute route cannot bypass the PATCH report contract', async () => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const response = await request.post(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/actions/BUILD_EVIDENCE_PACK`)
+      .set('Authorization', `Bearer ${token}`).send(body())
+    expect(response.status).toBe(422)
+    expect(response.body.error.code).toBe('VALIDATION_FAILED')
+  })
+  test('foreign selected workspace cannot fall back to an own-customer workspace', async () => inDevelopment(async () => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    RuntimeInstance.findOne = jest.fn(() => bounded(null))
+    const response = await request.patch(route).query({ customerId: OTHER_CUSTOMER_ID, tenantId: OTHER_TENANT_ID })
+      .set('Authorization', `Bearer ${token}`).send(body())
+    expect(response.status).toBe(404)
+    expect(response.body).not.toHaveProperty('data')
+    expect(RuntimeInstance.findOne.mock.calls[0][0].$and).toEqual(expect.arrayContaining([
+      { customerId: OTHER_CUSTOMER_ID }, { tenantId: OTHER_TENANT_ID },
+    ]))
+  }))
+  test('a shared user cannot reuse one customer’s update permission in another customer', async () => inDevelopment(async () => {
+    const user = makeCustomerAdmin({ memberships: [
+      { customerId: CUSTOMER_ID, roles: ['CUSTOMER_ADMIN'] }, { customerId: OTHER_CUSTOMER_ID, roles: ['USER'] },
+    ], tenantMemberships: [{ customerId: OTHER_CUSTOMER_ID, tenantId: OTHER_TENANT_ID, roles: ['USER'] }] })
+    User.findById = jest.fn(() => bounded(user))
+    Role.find = jest.fn(() => bounded(buildDefaultRoleRows()))
+    Customer.findById = jest.fn(() => bounded(makeCustomer({ _id: OTHER_CUSTOMER_ID })))
+    Tenant.findById = jest.fn(() => bounded(makeTenant({ _id: OTHER_TENANT_ID, customerId: OTHER_CUSTOMER_ID })))
+    RuntimeInstance.findOne = jest.fn(() => bounded(makeRuntimeInstance({ customerId: OTHER_CUSTOMER_ID, tenantId: OTHER_TENANT_ID })))
+    const token = await getAccessTokenForUser(user)
+    const response = await request.patch(route).query({ customerId: OTHER_CUSTOMER_ID, tenantId: OTHER_TENANT_ID })
+      .set('Authorization', `Bearer ${token}`).send(body())
+    expect(response.status).toBe(403)
+    expect(response.body).not.toHaveProperty('data')
+  }))
+  test('a rejected scoped storage dependency never becomes an empty successful upload', async () => inDevelopment(async () => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    RuntimeInstance.findOne = jest.fn(() => ({ ...bounded(null),
+      lean: jest.fn().mockRejectedValue(new Error('Unit scoped dependency rejected')) }))
+    const response = await request.patch(route).query({ customerId: CUSTOMER_ID, tenantId: TENANT_ID })
+      .set('Authorization', `Bearer ${token}`).send(body())
+    expect(response.status).toBe(500)
+    expect(response.body).not.toHaveProperty('data')
+  }))
+  test('a rejected fresh-permission dependency reaches the mounted response without admission', async () => inDevelopment(async () => {
+    const acquisition = await import('../services/acquisitionRunService.js')
+    Role.find = jest.fn(() => bounded(buildDefaultRoleRows()))
+    Customer.findById = jest.fn(() => bounded(makeCustomer()))
+    Tenant.findById = jest.fn(() => bounded(makeTenant()))
+    acquisition.assertFreshPublicResearchPermission.mockClear()
+    acquisition.lookupAcquisitionRequest.mockClear()
+    acquisition.assertFreshPublicResearchPermission.mockRejectedValueOnce(Object.assign(new Error('Unit permission unavailable'),
+      { status: 503, code: 'PUBLIC_RESEARCH_AUTHORITY_UNAVAILABLE' }))
+    RuntimeInstance.findOne = jest.fn(() => bounded(makeRuntimeInstance()))
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const response = await request.patch(route).query({ customerId: CUSTOMER_ID, tenantId: TENANT_ID })
+      .set('Authorization', `Bearer ${token}`).send(body())
+    expect(response.status).toBe(503)
+    expect(response.body.error.code).toBe('PUBLIC_RESEARCH_AUTHORITY_UNAVAILABLE')
+    expect(response.body).not.toHaveProperty('data')
+    expect(acquisition.assertFreshPublicResearchPermission).toHaveBeenCalledWith(expect.objectContaining({
+      actorUserId: CUSTOMER_ADMIN_ID, permission: 'VMF_UPDATE', runtime: expect.objectContaining({ customerId: CUSTOMER_ID, tenantId: TENANT_ID }),
+    }))
+    expect(acquisition.lookupAcquisitionRequest).not.toHaveBeenCalled()
+  }))
 })

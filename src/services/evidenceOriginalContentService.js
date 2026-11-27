@@ -9,8 +9,9 @@ import NativeEvidence from '../models/RuntimeEvidenceObject.js'
 import AuditLog from '../models/AuditLog.js'
 import auditService from './auditService.js'
 import { getRuntimeInstance, assertRuntimePermission } from './runtimeInstanceService.js'
-import { resolveOriginalFixturePolicy } from '../config/evidenceOriginalContentPolicy.js'
-import { readAcquiredWebsiteOriginal, readAcquiredDocumentOriginal, ordinaryWebsiteCaptureText } from './discoveryIntelligenceService.js'
+import { resolveOriginalFixturePolicy, resolveCustomerOriginalPolicy } from '../config/evidenceOriginalContentPolicy.js'
+import { projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
+import { readAcquiredWebsiteOriginal, readAcquiredDocumentOriginal, ordinaryWebsiteCaptureText, readCustomerReportCitations } from './discoveryIntelligenceService.js'
 import { assertOriginalContentReference, originalByteHash, originalHash, originalIdentity, originalSourceLocator,
   decodeOriginalInput, originalError, requireOriginal, ORIGINAL_CHUNK_BYTES } from './evidenceOriginalContentContract.js'
 
@@ -54,10 +55,20 @@ const bindingFor = (runtime, source) => ({ ...Object.fromEntries(Object.entries(
 const assertAcquiredSource = (source, expected, sourceType = 'WEBSITE') => {
   if (!expected) return
   requireOriginal(source.sourceType === sourceType && originalHash({ sourceId: source.sourceId,
-    contentHash: source.contentHash, locator: originalSourceLocator(source), sourceCapture: source.sourceCapture })
+    contentHash: source.contentHash, locator: originalSourceLocator(source), sourceCapture: source.sourceCapture,
+    ...projectCustomerSuppliedResearch(source) })
     === originalHash(expected), 'ACQUISITION_BINDING_INVALID')
 }
 const policyFor = async (args, ref, action, session = null) => {
+  const source = sourceFor(args.originalResolvedRuntime, args.sourceId)
+  if (ref.policy?.customerSuppliedResearch || Object.hasOwn(source, 'customerSuppliedResearch')) {
+    const policy = resolveCustomerOriginalPolicy({ ref, source, action, actorUserId: args.actorUserId,
+      acquiredDocumentBinding: args.acquiredDocumentBinding })
+    const { readCustomerSuppliedCaptureRun } = await import('./acquisitionRunService.js')
+    await readCustomerSuppliedCaptureRun({ runtime: args.originalResolvedRuntime, actorUserId: args.actorUserId,
+      scopes: args.scopes, source, permission: action === 'read' ? 'VMF_VIEW' : 'VMF_UPDATE', session })
+    return policy
+  }
   if (ref.policy?.nativeResearch || args.nativePublicResearch) {
     const { resolveNativeOriginalPolicy } = await import('./publicResearchOriginalRetentionService.js')
     return resolveNativeOriginalPolicy({ args, ref, action, session })
@@ -190,7 +201,8 @@ export const captureAcquiredDocumentOriginalContent = args => {
   const original = readAcquiredDocumentOriginal(args.acquisition)
   requireOriginal(args.sourceId === original.binding.sourceId, 'ACQUISITION_BINDING_INVALID')
   return captureEvidenceOriginalContent({ ...args, acquiredDocumentBinding: original.binding,
-    payload: { ...args.payload, input: { kind: 'UPLOADED_FILE', contentBase64: original.bytes.toString('base64') } } })
+    payload: { ...args.payload, input: { kind: original.binding.customerSuppliedResearch?.delivery ? 'PUBLIC_URL' : 'UPLOADED_FILE',
+      contentBase64: original.bytes.toString('base64') } } })
 }
 
 export const captureEvidenceOriginalContent = args => guarded(args, async () => {
@@ -202,7 +214,12 @@ export const captureEvidenceOriginalContent = args => guarded(args, async () => 
     expectedStateVersion: args.payload.expectedStateVersion, expectedUpdatedAt: args.payload.expectedUpdatedAt,
     inputKind: input.inputKind, byteHash: input.byteHash, parent: input.parent, previousOriginalId: args.payload.previousOriginalId ?? null })
   const prepared = { binding, ...input }, initialPolicy = await policyFor(args, prepared, 'retain')
-  if (input.inputKind === 'PUBLIC_URL') requireOriginal(input.byteLength <= 320000 && source.sourceType === 'WEBSITE', 'INPUT_INVALID', 422)
+  if (input.inputKind === 'PUBLIC_URL') {
+    const report = projectCustomerSuppliedResearch(source).customerSuppliedResearch
+    requireOriginal(report?.delivery ? source.sourceType === 'UPLOADED_DOCUMENT' && args.acquiredDocumentBinding
+      && input.byteLength <= (/\.pptx$/i.test(report.delivery.fileName) ? 40000000 : 2500000)
+      : input.byteLength <= 320000 && source.sourceType === 'WEBSITE', 'INPUT_INVALID', 422)
+  }
   if (input.inputKind === 'UPLOADED_FILE') requireOriginal(source.sourceType === 'UPLOADED_DOCUMENT'
     && (input.byteLength <= 2_500_000 || /\.pptx$/i.test(binding.sourceLocator)), 'SIZE_INVALID', 422)
   if (input.inputKind === 'EMAIL_TEXT') requireOriginal(source.sourceType === 'EMAIL_TEXT' && input.byteLength <= 2_500_000, 'INPUT_INVALID', 422)
@@ -339,7 +356,7 @@ const performOriginalRead = async args => {
 // eslint-disable-next-line no-control-regex -- Intentionally reject C0 controls and DEL in evidence metadata.
     && args.purpose.length >= 1 && args.purpose.length <= 1000 && !/[\u0000-\u001f\u007f]/.test(args.purpose), 'PURPOSE_REQUIRED', 422)
   await requireOriginalContentIndexes()
-  let generation, reference
+  let generation, reference, citationBuffer, citationFileName, citationDeadline
   const result = await transaction(async session => {
     const runtime = await load(args, session, 'VMF_VIEW')
     const record = await Content.findOne({ ...scopeFor(runtime), sourceId: args.sourceId, originalId: args.originalId }).session(session).lean()
@@ -357,6 +374,11 @@ const performOriginalRead = async args => {
     const policy = await policyFor(args, ref, 'read', session); generation = policy.generation; reference = ref
     requireOriginal(Date.now() < new Date(record.retentionDeadline).getTime(), 'EXPIRED', 403)
     const buffer = await readBytes(record, session)
+    if (ref.policy.customerSuppliedResearch && !args.includeBytes) {
+      citationBuffer = buffer
+      citationFileName = ref.policy.customerSuppliedResearch.provenance.delivery?.fileName || source.fileName || ref.binding.sourceLocator
+      citationDeadline = new Date(record.retentionDeadline).getTime()
+    }
     const captured = await Receipt.findOne({ ...scopeFor(runtime), sourceId: args.sourceId,
       auditId: record.captureAuditId }).session(session).lean()
     requireOriginal(captured, 'RECEIPT_INVALID', 503)
@@ -378,11 +400,14 @@ const performOriginalRead = async args => {
       requireOriginal(capturedText.length === capture.textLength && capturedText.length <= 80000
         && originalByteHash(Buffer.from(capturedText)) === capture.captureTextHash, 'CAPTURE_TEXT_INVALID', 503)
     }
-    return { originalContentRef: ref, availability: ref.policy.nativeResearch ? 'AVAILABLE_DEV_TEST' : 'AVAILABLE_DEV_TEST_FIXTURE',
+    return { originalContentRef: ref, availability: ref.policy.nativeResearch || ref.policy.customerSuppliedResearch
+      ? 'AVAILABLE_DEV_TEST' : 'AVAILABLE_DEV_TEST_FIXTURE',
       observedStateVersion: runtime.stateVersion, ...(capturedText === undefined ? {} : { capturedText }), auditId: String(audit._id),
       ...(args.includeBytes ? { buffer } : {}) }
   })
-  try { requireOriginal((await policyFor(args, reference, 'read')).generation === generation, 'POLICY_CHANGED') }
+  if (citationBuffer) result.reportCitations = await readCustomerReportCitations({ buffer: citationBuffer, fileName: citationFileName })
+  try { requireOriginal((await policyFor(args, reference, 'read')).generation === generation
+    && (citationDeadline === undefined || Date.now() < citationDeadline), 'POLICY_CHANGED') }
   catch { throw Object.assign(originalError('READ_UNCONFIRMED', 503), { details: { originalOperationCommitted: true } }) }
   return result
 }

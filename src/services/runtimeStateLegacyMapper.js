@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
 import { projectPublicResearchSource } from './publicResearchSourceContract.js'
 import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
@@ -281,6 +282,7 @@ const mapSources = ({ manifest, common }) => {
       contentHash,
       ...projectOriginalContentReference({ ...value, sourceId, sourceType, sourceRef, contentHash }, common),
       ...projectPublicResearchSource({ ...value, sourceId, sourceType, sourceRef, contentHash }),
+      ...projectCustomerSuppliedResearch({ ...value, sourceId, sourceType, contentHash }),
       ...(hasOwn(value, 'sourceCapture') ? { sourceCapture: validateSourceCapture(value.sourceCapture,
         { sourceId, contentHash }) } : {}),
       ...(processingReceipt !== undefined ? { processingReceipt: structuredClone(processingReceipt) } : {}),
