@@ -17,6 +17,13 @@ const fixture = () => {
   return { input, contract, projection, output }
 }
 describe('SS-040 deterministic bounded provider projection', () => {
+  test('a rehashed non-native projection cannot acquire native authoring authority', () => {
+    const { projection } = fixture()
+    projection.nativeDraftAuthoring = { contractVersion: 'native-source-authoring.v1' }
+    const { projectionHash: _previous, ...payload } = projection
+    projection.projectionHash = hashEvidenceToMeaningValue(payload)
+    expect(() => assertEvidenceToMeaningProviderProjection(projection)).toThrow()
+  })
   test.each(['lineageRef', 'sourceType', 'storedSourceHash', 'evidenceReference', 'sourceReference'])('rejects private provider metadata in %s even when rehashed', (field) => {
     const { projection } = fixture()
     const claim = projection.customerClaims[0]

@@ -17,6 +17,7 @@ import {
 } from './outcomeStudioProviderSafeContextService.js'
 import { assertOutcomeMethodDocument, projectOutcomeMethodDocumentReceipt } from './outcomeMethodDocumentService.js'
 import { hashOutcomeQualityStageValue } from './outcomeQualityStageExecutionService.js'
+import { nativeWorkingDraftRole } from './outcomeNativeSourceAssertionContract.js'
 import {
   OUTCOME_WORKING_DRAFT_MEANING_CLASSES,
   OUTCOME_WORKING_DRAFT_PRIORITY_BASES,
@@ -76,24 +77,27 @@ const guidance = {
   prohibitedOutputBoundaries: ['Do not rewrite meaning, apply changes, approve a draft, publish, or claim final disposition.'],
 }
 
-const assertCandidate = (candidate) => {
+const assertCandidate = (candidate, projection = null) => {
+  const native = projection?.mode === 'NATIVE_SOURCE_ASSERTIONS'
+  if (native) assertEvidenceToMeaningBoundedProviderOutput({ projection, output: candidate })
   if ((Object.hasOwn(candidate || {}, 'compositionVersion') && !WORKING_DRAFT_COMPOSITION_VERSIONS.includes(candidate.compositionVersion))
     || !exact(candidate, ['title', 'sections', 'decisionLogic', 'assumptions', 'visibleGaps', ...(Object.hasOwn(candidate || {}, 'compositionVersion') ? ['compositionVersion'] : [])])
     || !string(candidate.title, 255) || !array(candidate.sections, 20)
     || !array(candidate.decisionLogic, 30) || !strings(candidate.assumptions, 20)
     || !strings(candidate.visibleGaps)) fail()
   candidate.sections.forEach((section, index) => {
+    const context = ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWorkingDraftRole(projection, section.sectionKey))
     if (!exact(section, ['order', 'sectionKey', 'title', 'content', 'claims', 'truthReferences', 'assumptions', 'gaps'])
       || section.order !== index + 1 || !string(section.sectionKey, 140) || !string(section.title, 255)
-      || !string(section.content, 16000) || !array(section.claims, 50)
-      || !strings(section.truthReferences) || !section.truthReferences.length
+      || !string(section.content, 16000) || !(context ? Array.isArray(section.claims) && section.claims.length === 0 : array(section.claims, 50))
+      || !strings(section.truthReferences) || (!context && !section.truthReferences.length)
       || !strings(section.assumptions, 20) || !strings(section.gaps, 20)) fail()
     section.claims.forEach((claim) => {
       const meaningBoundaryClaim = exact(claim, meaningClaimKeys)
       if ((!meaningBoundaryClaim && !exact(claim, legacyClaimKeys))
-        || !string(claim.claimKey, 140) || !string(claim.statement, 4000)
+        || !string(claim.claimKey, 140) || !string(claim.statement, native ? 4096 : 4000)
         || !strings(claim.truthReferences, 20) || !claim.truthReferences.length
-        || !strings(claim.evidence, 20) || !claim.evidence.length) fail()
+        || !(native ? Array.isArray(claim.evidence) && claim.evidence.length <= 20 && claim.evidence.every(value => string(value, 4096)) : strings(claim.evidence, 20)) || !claim.evidence.length) fail()
       if (meaningBoundaryClaim
         && (!OUTCOME_WORKING_DRAFT_MEANING_CLASSES.includes(claim.meaningClass)
           || !Array.isArray(claim.proofDependencies)
@@ -101,7 +105,7 @@ const assertCandidate = (candidate) => {
           || claim.proofDependencies.some((dependency) => !OUTCOME_WORKING_DRAFT_PROOF_DEPENDENCIES.includes(dependency))
           || !OUTCOME_WORKING_DRAFT_VALIDATION_STATUSES.includes(claim.validationStatus)
           || !OUTCOME_WORKING_DRAFT_PROOF_DISPOSITIONS.includes(claim.proofDisposition)
-          || !string(claim.whatCanBeSaidNow, 2000)
+          || !string(claim.whatCanBeSaidNow, native ? 4096 : 2000)
           || !string(claim.blockedStrongerClaim, 2000)
           || !array(claim.evidenceRequiredToSubstantiate, 10)
           || !strings(claim.evidenceRequiredToSubstantiate, 10))) fail()
@@ -110,7 +114,7 @@ const assertCandidate = (candidate) => {
   candidate.decisionLogic.forEach((item) => {
     const meaningBoundaryDecision = exact(item, meaningDecisionKeys)
     if ((!meaningBoundaryDecision && !exact(item, legacyDecisionKeys))
-        || !string(item.decisionKey, 140) || !string(item.rationale, 4000)
+        || !string(item.decisionKey, 140) || !string(item.rationale, native ? 4096 : 4000)
         || !string(item.priority, 100)
         || !strings(item.truthReferences, 20) || !item.truthReferences.length) fail()
     if (meaningBoundaryDecision
@@ -119,14 +123,17 @@ const assertCandidate = (candidate) => {
         || item.actionAuthorization !== 'NONE')) fail()
   })
   if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > 140000) fail()
-  assertOutcomeStudioProviderSafeValue(candidate)
+  // Native exact-output validation above applies the existing selected-source privacy policy.
+  if (!native) assertOutcomeStudioProviderSafeValue(candidate)
 }
 
 export const assertOutcomeArlMeaningReviewProviderSafeContext = (value) => {
+  const native = value?.evidenceToMeaning?.mode === 'NATIVE_SOURCE_ASSERTIONS'
   if (!exact(value, ['contractVersion', 'businessRequest', 'draftContext', 'truthSummaries',
     'guidance', 'safeguards', 'targetStage', 'candidate', 'methodDocument', ...(value?.evidenceToMeaning ? ['evidenceToMeaning'] : [])])
     || value.contractVersion !== OUTCOME_ARL_MEANING_REVIEW_PROVIDER_SAFE_CONTEXT_VERSION
-    || value.targetStage !== 'ARL_MEANING_REVIEW' || !array(value.truthSummaries, 20)) fail()
+    || value.targetStage !== 'ARL_MEANING_REVIEW'
+    || !(native ? Array.isArray(value.truthSummaries) && value.truthSummaries.length === 0 : array(value.truthSummaries, 20))) fail()
   assertOutcomeMethodDocument(value.methodDocument, { role: 'ARL', boundary: 'GENERATION_CONTEXT' })
   assertOutcomeMethodDocumentPrivacy(value.methodDocument)
   assertOutcomeStudioProviderSafeContext({
@@ -137,7 +144,8 @@ export const assertOutcomeArlMeaningReviewProviderSafeContext = (value) => {
     guidance: value.guidance,
     safeguards: value.safeguards,
   })
-  assertCandidate(value.candidate)
+  assertCandidate(value.candidate, value.evidenceToMeaning)
+  if (value.evidenceToMeaning?.mode === 'NATIVE_SOURCE_ASSERTIONS' && value.truthSummaries.length !== 0) fail()
   if ([WORKING_DRAFT_READER_COMPOSITION_VERSION, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION].includes(value.candidate.compositionVersion) && !value.evidenceToMeaning) fail()
   if (value.evidenceToMeaning) {
     assertEvidenceToMeaningProviderProjection(value.evidenceToMeaning)
@@ -145,6 +153,52 @@ export const assertOutcomeArlMeaningReviewProviderSafeContext = (value) => {
   }
   return value
 }
+
+export const projectOutcomeArlWorkingDraftCandidate = output => ({
+  ...(Object.hasOwn(output, 'compositionVersion') ? { compositionVersion: output.compositionVersion } : {}),
+  title: output.title,
+  sections: output.sections.map(({ order, sectionKey, title, content, claims, truthReferences, assumptions, gaps }) => ({
+    order,
+    sectionKey,
+    title,
+    content,
+    claims: claims.map((claim) => ({
+      claimKey: claim.claimKey,
+      statement: claim.statement,
+      truthReferences: claim.truthReferences,
+      evidence: claim.evidence,
+      ...(Object.prototype.hasOwnProperty.call(claim, 'meaningClass')
+        ? {
+            meaningClass: claim.meaningClass,
+            proofDependencies: claim.proofDependencies,
+            validationStatus: claim.validationStatus,
+            proofDisposition: claim.proofDisposition,
+            whatCanBeSaidNow: claim.whatCanBeSaidNow,
+            blockedStrongerClaim: claim.blockedStrongerClaim,
+            evidenceRequiredToSubstantiate: claim.evidenceRequiredToSubstantiate,
+          }
+        : {}),
+    })),
+    truthReferences,
+    assumptions,
+    gaps,
+  })),
+  decisionLogic: output.decisionLogic.map((decision) => ({
+    decisionKey: decision.decisionKey,
+    rationale: decision.rationale,
+    priority: decision.priority,
+    truthReferences: decision.truthReferences,
+    ...(Object.prototype.hasOwnProperty.call(decision, 'priorityBasis')
+      ? {
+        priorityBasis: decision.priorityBasis,
+        closureState: decision.closureState,
+        actionAuthorization: decision.actionAuthorization,
+      }
+      : {}),
+  })),
+  assumptions: output.assumptions,
+  visibleGaps: output.visibleGaps,
+})
 
 export const buildOutcomeArlMeaningReviewProviderSafeContext = ({
   methodDocument,
@@ -173,57 +227,19 @@ export const buildOutcomeArlMeaningReviewProviderSafeContext = ({
   if (source?.stageKey !== 'WORKING_DRAFT' || source.status !== 'SUCCEEDED' || source.stageOrder !== 2
     || output?.outputType !== 'WORKING_DRAFT' || output.schemaVersion !== OUTCOME_WORKING_DRAFT_SCHEMA_VERSION
     || source.outputFingerprint !== hashOutcomeQualityStageValue(output)) fail()
-  const candidate = {
-    ...(Object.hasOwn(output, 'compositionVersion') ? { compositionVersion: output.compositionVersion } : {}),
-    title: output.title,
-    sections: output.sections.map(({ order, sectionKey, title, content, claims, truthReferences, assumptions, gaps }) => ({
-      order,
-      sectionKey,
-      title,
-      content,
-      claims: claims.map((claim) => ({
-        claimKey: claim.claimKey,
-        statement: claim.statement,
-        truthReferences: claim.truthReferences,
-        evidence: claim.evidence,
-        ...(Object.prototype.hasOwnProperty.call(claim, 'meaningClass')
-          ? {
-              meaningClass: claim.meaningClass,
-              proofDependencies: claim.proofDependencies,
-              validationStatus: claim.validationStatus,
-              proofDisposition: claim.proofDisposition,
-              whatCanBeSaidNow: claim.whatCanBeSaidNow,
-              blockedStrongerClaim: claim.blockedStrongerClaim,
-              evidenceRequiredToSubstantiate: claim.evidenceRequiredToSubstantiate,
-            }
-          : {}),
-      })),
-      truthReferences,
-      assumptions,
-      gaps,
-    })),
-    decisionLogic: output.decisionLogic.map((decision) => ({
-      decisionKey: decision.decisionKey,
-      rationale: decision.rationale,
-      priority: decision.priority,
-      truthReferences: decision.truthReferences,
-      ...(Object.prototype.hasOwnProperty.call(decision, 'priorityBasis')
-        ? {
-          priorityBasis: decision.priorityBasis,
-          closureState: decision.closureState,
-          actionAuthorization: decision.actionAuthorization,
-        }
-        : {}),
-    })),
-    assumptions: output.assumptions,
-    visibleGaps: output.visibleGaps,
-  }
+  const candidate = projectOutcomeArlWorkingDraftCandidate(output)
+  const native = evidenceToMeaning?.mode === 'NATIVE_SOURCE_ASSERTIONS'
+  if (native) assertCandidate(candidate, evidenceToMeaning)
+  const selectedGuidance = Object.fromEntries(Object.entries(guidance).map(([key, values]) => [key, [...values]]))
+  if (native) selectedGuidance.businessInstructions = [
+    'Review this source-only draft against the complete confirmed exact-source assertions, provenance, request and limitations in evidenceToMeaning. Generic accepted VMF narrative summaries are not supplied or asserted to have been reviewed. Source acceptance and quotation do not establish independent verification or unknown business facts.',
+  ]
   const context = assertOutcomeArlMeaningReviewProviderSafeContext({
     contractVersion: OUTCOME_ARL_MEANING_REVIEW_PROVIDER_SAFE_CONTEXT_VERSION,
     businessRequest: { ...safeRequest.businessRequest },
     draftContext: { ...safeRequest.draftContext },
-    truthSummaries: projectArlTruthSummaries(truthSource),
-    guidance: Object.fromEntries(Object.entries(guidance).map(([key, values]) => [key, [...values]])),
+    truthSummaries: native ? [] : projectArlTruthSummaries(truthSource),
+    guidance: selectedGuidance,
     safeguards: [...OUTCOME_STUDIO_PROVIDER_SAFEGUARDS],
     targetStage: 'ARL_MEANING_REVIEW',
     candidate,

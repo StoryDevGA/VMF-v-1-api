@@ -2,6 +2,7 @@ import { isWorkingDraftCompositionRevision } from './outcomeWorkingDraftComposit
 import { assertRuntimeEvidenceToMeaningReady, runtimeEvidenceStageDependencies,
   readRuntimeEvidenceToMeaningProviderProjection } from './outcomeRuntimeEvidenceToMeaningService.js'
 import { assertEvidenceToMeaningBoundedProviderOutput } from './outcomeEvidenceToMeaningProviderService.js'
+import { nativeWorkingDraftRole, isNativeSourceAuthoringProjection } from './outcomeNativeSourceAssertionContract.js'
 import mongoose from 'mongoose'
 
 import {
@@ -45,6 +46,7 @@ import {
   createOutcomeQualityStageExecution,
   hashOutcomeQualityStageValue,
   serializeOutcomeQualityStageExecution,
+  assertReviewedPreviewAdoptedStage,
 } from './outcomeQualityStageExecutionService.js'
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/
@@ -115,6 +117,9 @@ const PROVIDER_INPUT_REQUEST_KEYS = Object.freeze([
 ])
 
 const text = (value) => String(value ?? '').trim()
+const workingDraftConfiguration = plan => isNativeSourceAuthoringProjection(readRuntimeEvidenceToMeaningProviderProjection(plan))
+  ? OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V52_NATIVE_SOURCE_AUTHORING
+  : OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION
 const projectWorkingDraftTruthSource = (truthSource = {}) => ({
   acceptedTruth: (Array.isArray(truthSource.acceptedTruth) ? truthSource.acceptedTruth : [])
     .map((entry) => {
@@ -179,11 +184,11 @@ const hasExactPlainKeys = (value, keys) => Boolean(
   && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key)),
 )
 
-const boundedText = (value, { allowLineBreaks = false, field, min = 0, max }) => {
+const boundedText = (value, { allowLineBreaks = false, preserveExact = false, field, min = 0, max }) => {
   if (typeof value !== 'string'
-    || value !== value.trim()
+    || (!preserveExact && value !== value.trim())
     || value.length < min
-    || value.length > max
+    || (preserveExact ? Buffer.byteLength(value, 'utf8') : value.length) > max
     || (allowLineBreaks ? MULTILINE_CONTROL_PATTERN : CONTROL_PATTERN).test(value)) {
     throw invalid({ field, min, max })
   }
@@ -197,11 +202,12 @@ const boundedArray = (value, { field, min = 0, max }) => {
   return value
 }
 
-const boundedStringArray = (value, { field, min = 0, max, itemMax }) => (
+const boundedStringArray = (value, { field, min = 0, max, itemMax, preserveExact = false }) => (
   boundedArray(value, { field, min, max }).map((item, index) => boundedText(item, {
     field: `${field}[${index}]`,
     min: 1,
     max: itemMax,
+    preserveExact, allowLineBreaks: preserveExact,
   }))
 )
 
@@ -396,6 +402,8 @@ const normalizeProviderOutput = ({ value, plan }) => {
     || !Number.isInteger(value.draftVersion)
     || value.draftVersion < 1) throw invalid({ field: 'providerOutput.identity' })
   const evidenceProjection = readRuntimeEvidenceToMeaningProviderProjection(plan)
+  const native = Boolean(evidenceProjection?.mode === 'NATIVE_SOURCE_ASSERTIONS')
+  if (native) assertEvidenceToMeaningBoundedProviderOutput({ projection: evidenceProjection, output: value })
   const allowedTruth = evidenceProjection
     ? [...new Set(evidenceProjection.customerClaims.flatMap((claim) => claim.sectionKeys))]
     : plan.payload.lockedTruth.acceptedSections.map((section) => lower(section.sectionKey))
@@ -405,18 +413,19 @@ const normalizeProviderOutput = ({ value, plan }) => {
   }
   const sections = boundedArray(value.sections, { field: 'providerOutput.sections', min: 1, max: 20 })
     .map((section, index) => {
+      const nativeContext = ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWorkingDraftRole(evidenceProjection, section.sectionKey))
       if (!hasExactPlainKeys(section, PROVIDER_SECTION_KEYS)
         || section.order !== index + 1
         || !STABLE_KEY_PATTERN.test(lower(section.sectionKey))) throw invalid({ field: `providerOutput.sections[${index}]` })
       const truthReferences = boundedStringArray(section.truthReferences, {
-        field: `providerOutput.sections[${index}].truthReferences`, min: 1, max: 50, itemMax: 140,
+        field: `providerOutput.sections[${index}].truthReferences`, min: nativeContext ? 0 : 1, max: 50, itemMax: 140,
       }).map(lower)
       if (new Set(truthReferences).size !== truthReferences.length
         || truthReferences.some((item) => !allowedTruth.includes(item))) {
         throw bindingInvalid({ field: `providerOutput.sections[${index}].truthReferences` })
       }
       const claims = boundedArray(section.claims, {
-        field: `providerOutput.sections[${index}].claims`, min: 1, max: 50,
+        field: `providerOutput.sections[${index}].claims`, min: nativeContext ? 0 : 1, max: 50,
       }).map((claim, claimIndex) => {
         if (!hasExactPlainKeys(claim, PROVIDER_CLAIM_KEYS)
           || !STABLE_KEY_PATTERN.test(lower(claim.claimKey))) {
@@ -435,11 +444,12 @@ const normalizeProviderOutput = ({ value, plan }) => {
         return {
           claimKey: lower(claim.claimKey),
           statement: boundedText(claim.statement, {
-            field: `providerOutput.sections[${index}].claims[${claimIndex}].statement`, min: 1, max: 4000,
+            field: `providerOutput.sections[${index}].claims[${claimIndex}].statement`, min: 1, max: native ? 4096 : 4000,
+            preserveExact: native, allowLineBreaks: native,
           }),
           truthReferences: claimTruth,
           evidence: boundedStringArray(claim.evidence, {
-            field: `providerOutput.sections[${index}].claims[${claimIndex}].evidence`, min: 1, max: 20, itemMax: 2000,
+            field: `providerOutput.sections[${index}].claims[${claimIndex}].evidence`, min: 1, max: 20, itemMax: native ? 4096 : 2000, preserveExact: native,
           }),
           meaningClass: boundedText(claim.meaningClass, {
             field: `providerOutput.sections[${index}].claims[${claimIndex}].meaningClass`, min: 1, max: 40,
@@ -468,7 +478,8 @@ const normalizeProviderOutput = ({ value, plan }) => {
             return value
           })(),
           whatCanBeSaidNow: boundedText(claim.whatCanBeSaidNow, {
-            field: `providerOutput.sections[${index}].claims[${claimIndex}].whatCanBeSaidNow`, min: 1, max: 2000,
+            field: `providerOutput.sections[${index}].claims[${claimIndex}].whatCanBeSaidNow`, min: 1, max: native ? 4096 : 2000,
+            preserveExact: native, allowLineBreaks: native,
           }),
           blockedStrongerClaim: boundedText(claim.blockedStrongerClaim, {
             allowLineBreaks: evidenceProjection?.contractVersion === 'evidence-to-draft-provider.v2',
@@ -518,7 +529,8 @@ const normalizeProviderOutput = ({ value, plan }) => {
     }
     return {
       decisionKey: lower(decision.decisionKey),
-      rationale: boundedText(decision.rationale, { field: `providerOutput.decisionLogic[${index}].rationale`, min: 1, max: 4000 }),
+      rationale: boundedText(decision.rationale, { field: `providerOutput.decisionLogic[${index}].rationale`, min: 1, max: native ? 4096 : 4000,
+        preserveExact: native, allowLineBreaks: native }),
       priority: upper(decision.priority),
       priorityBasis: upper(decision.priorityBasis),
       closureState: upper(decision.closureState),
@@ -649,7 +661,7 @@ const persistProviderFailure = async ({
     executionIdentity: {
       executionMode: 'LIVE_TEST',
       providerKey: lower(providerDescriptor.providerKey),
-      providerConfigurationVersion: OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION,
+      providerConfigurationVersion: workingDraftConfiguration(plan),
       model: text(providerDescriptor.model),
       grrExecutionId: '',
       grrRuntimeArtifactId: '',
@@ -686,11 +698,17 @@ const assertProviderIdentity = ({ provider, providerDescriptor }) => {
 }
 
 const assertExistingSuccessLineage = async ({ latest, models, providerDescriptor, runtimeInstanceId, sourceStage, plan }) => {
+  if (latest.executionIdentity?.reviewedPreviewAdoption) {
+    await assertReviewedPreviewAdoptedStage({ stage: latest, plan, runtimeInstanceId, models })
+    if (latest.inputSnapshot?.sourceStage?.stageExecutionId !== sourceStage.stageExecutionId
+      || latest.inputSnapshot.sourceStage.outputFingerprint !== sourceStage.outputFingerprint) throw lineageInvalid({ field: 'adoptedSourceStage' })
+    return { idempotent: true, stage: serializeOutcomeQualityStageExecution(latest) }
+  }
   const identity = latest.executionIdentity || {}
   if (!text(identity.grrExecutionId)
     || !text(identity.grrRuntimeArtifactId)
     || lower(identity.providerKey) !== lower(providerDescriptor.providerKey)
-    || identity.providerConfigurationVersion !== OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION
+    || identity.providerConfigurationVersion !== workingDraftConfiguration(plan)
     || text(identity.model) !== text(providerDescriptor.model)) throw lineageInvalid({ field: 'executionIdentity' })
   const [execution, artifact] = await Promise.all([
     readGrrExecution({
@@ -854,11 +872,17 @@ export const executeOutcomeWorkingDraft = async ({
       },
       deps: {
         executionMode: 'LIVE_TEST',
-        providerAdapter: ({ providerContext }) => providerAdapter({
-          providerContext,
-          providerAttemptIdentity: bindingFingerprint,
-          ...(evidenceToMeaning ? { evidenceToMeaning } : {}),
-        }),
+        providerAdapter: async ({ providerContext }) => {
+          const result = await providerAdapter({ providerContext, providerAttemptIdentity: bindingFingerprint,
+            ...(evidenceToMeaning ? { evidenceToMeaning } : {}) })
+          if (isNativeSourceAuthoringProjection(evidenceToMeaning)
+            && result?.metadata?.configurationVersion !== workingDraftConfiguration(plan)) {
+            throw appError(502, 'OUTCOME_WORKING_DRAFT_PROVIDER_FAILED', 'Working Draft provider identity changed.', {
+              reason: 'WORKING_DRAFT_PROVIDER_OUTPUT_INVALID', validationField: 'provider.configurationVersion', validationRule: 'SCHEMA',
+            })
+          }
+          return result
+        },
         providerDescriptor,
         providerInput,
         resolveKnowledgeBinding: async () => knowledgeFacade,
@@ -929,7 +953,7 @@ export const executeOutcomeWorkingDraft = async ({
     executionIdentity: {
       executionMode: 'LIVE_TEST',
       providerKey: lower(providerDescriptor.providerKey),
-      providerConfigurationVersion: OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION,
+      providerConfigurationVersion: workingDraftConfiguration(plan),
       model: text(providerDescriptor.model),
       grrExecutionId,
       grrRuntimeArtifactId,

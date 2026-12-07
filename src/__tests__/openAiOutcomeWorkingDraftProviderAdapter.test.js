@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto'
 import { makeSs040Fixture } from './fixtures/ss040EvidenceToMeaningFixtures.js'
 import { makeSs041Fixture, freezeSs041Snapshot } from './fixtures/outcomeEvidenceToDraftFixtures.js'
+import { makeNativeSourceAssertionFixture } from './fixtures/outcomeNativeSourceAssertionFixtures.js'
+import { buildSourceAssertionProposalContext, NATIVE_SOURCE_AUTHORING_VERSION,
+  NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION } from '../services/outcomeNativeSourceAssertionContract.js'
 import { compileEvidenceToMeaningContract, hashEvidenceToMeaningValue } from '../services/outcomeEvidenceToMeaningContractService.js'
 import { projectEvidenceToMeaningProviderContract } from '../services/outcomeEvidenceToMeaningProviderService.js'
-import { WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION, composeEvidenceBoundWorkingDraftSections } from '../services/outcomeWorkingDraftCompositionService.js'
+import { WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION, composeEvidenceBoundWorkingDraftSections, composeNativeRequestContext,
+  composeNativeSourceAuthoredSections, assertNativeSourceAuthoredSections } from '../services/outcomeWorkingDraftCompositionService.js'
 import { describe, expect, jest, test } from '@jest/globals'
 
 import {
@@ -11,11 +15,13 @@ import {
   OUTCOME_QUALITY_STAGE_PROVIDER_SAFE_CONTEXT_VERSION,
   OUTCOME_QUALITY_STAGES,
   OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION,
+  OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS,
   OUTCOME_WORKING_DRAFT_SCHEMA_VERSION,
 } from '../constants/outcomeGovernedQuality.js'
 import { OUTCOME_STUDIO_PROVIDER_SAFEGUARDS } from '../services/outcomeStudioProviderSafeContextService.js'
 import { createOpenAiOutcomeWorkingDraftProviderAdapter } from '../services/openAiOutcomeWorkingDraftProviderAdapter.js'
 import { assertStrictProviderResponseSchema } from '../services/governedReasoningRuntimeService.js'
+import logger from '../config/logger.js'
 
 const providerConfig = {
   apiKey: 'test-secret-not-real',
@@ -152,6 +158,42 @@ const makeAdapter = (overrides = {}) => createOpenAiOutcomeWorkingDraftProviderA
 })
 
 describe('createOpenAiOutcomeWorkingDraftProviderAdapter', () => {
+  test('preserves exact native source quotes and zero-claim request/limitation sections through the real adapter', async () => {
+    const { input } = await makeNativeSourceAssertionFixture({ exactWhitespace: true }), context = buildSourceAssertionProposalContext(input)
+    input.composition.sourceAssertionProposal = { contractVersion: context.contractVersion, contextHash: context.contextHash,
+      sourceSnapshotHash: context.sourceSnapshotHash, targetReceiptFingerprint: context.targetReceiptFingerprint,
+      requestHash: context.requestHash, assignments: context.sections.map((section, index) => ({
+        targetSectionKey: section.targetSectionKey, representation: ['REQUEST_CONTEXT', 'SOURCE_ASSERTIONS', 'RECORDED_LIMITATIONS'][index],
+        assertionIds: index === 1 ? context.assertions.map(row => row.evidenceReference) : [] })), omissions: [],
+      providerReceipt: { requestedModel: 'gpt-5.2', returnedModel: 'gpt-5.2', responseId: 'resp_unit_native_proposal', requestId: null,
+        requestHash: 'a'.repeat(64), responseHash: 'b'.repeat(64), requestedAt: '2026-11-27T10:00:00.000Z', receivedAt: '2026-11-27T10:00:01.000Z' } }
+    const projection = projectEvidenceToMeaningProviderContract(compileEvidenceToMeaningContract(input))
+    const wire = { transportVersion: 'working-draft-claim-references.v10', projectionHash: projection.projectionHash,
+      sections: projection.sectionLedger.map(section => ({ sectionKey: section.targetSectionKey, claimKeys: section.claimKeys })),
+      decisionKeys: projection.decisionProjections.map(row => row.decisionKey) }
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: responseBody(wire) }))
+    const result = await makeAdapter({ fetchImpl })({ providerContext: makeContext(), evidenceToMeaning: projection }).catch(error => {
+      error.message += ` ${JSON.stringify(error.details)}`
+      throw error
+    })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    const request = JSON.parse(fetchImpl.mock.calls[0][1].body)
+    expect(request.instructions).toContain('For each SOURCE_ASSERTION_CONTEXT, REQUEST_CONTEXT or RECORDED_LIMITATIONS')
+    expect(request.instructions).toContain('including empty claimKeys')
+    expect(request.instructions).not.toContain('For each SUPPORTED sectionLedger row')
+    expect(result.output.sections.map(section => section.claims.length)).toEqual([0, 2, 0])
+    expect(result.output.sections[1].claims.map(claim => claim.statement)).toEqual(context.assertions.map(row => row.exactExcerpt))
+    expect(result.output.sections[1].claims[0].statement).toBe('  Unit organisation publishes\npublic reference information.  ')
+    expect(result.output.decisionLogic[0].rationale).toBe('  Unit organisation publishes\npublic reference information.  ')
+    expect(result.output.sections[2].content).toContain('not established by its capture timestamp')
+    expect(result.metadata.configurationVersion).toBe(OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION)
+    expect(request.text.format.name).toBe('fs_003_working_draft_claim_references_v10')
+    const changed = structuredClone(wire)
+    changed.sections[0].claimKeys = [...changed.sections[1].claimKeys]
+    await expect(makeAdapter({ fetchImpl: jest.fn().mockResolvedValue(response({ body: responseBody(changed) })) })({
+      providerContext: makeContext(), evidenceToMeaning: projection })).rejects.toMatchObject({
+      details: { reason: 'WORKING_DRAFT_PROVIDER_OUTPUT_INVALID' } })
+  })
   test('uses neutral evidence-bound claim fields and does not prescribe rejected status or no-action wording', async () => {
     const output = providerOutput()
     output.sections[0].claims[0] = {
@@ -1026,4 +1068,270 @@ test.each(['framework', 'lineage', 'source metadata'])('SS-040 rejects private %
 
   await expect(makeAdapter({ fetchImpl })({ providerContext, evidenceToMeaning: projection })).rejects.toThrow()
   expect(fetchImpl).not.toHaveBeenCalled()
+})
+
+describe('native source authoring transport', () => {
+  const planningNarrative = 'The planning outline selects the captured public reference service and its recorded limitations.'
+  const authored = [
+    'This internal briefing separates attributed source statements from matters that need further evidence.',
+    'Interpretation: the retained wording supplies attributed context. Buying authority, budgets and measured business outcomes remain unestablished; the source assertion is not independent verification.',
+    'Independent verification and business outcomes are not established by these excerpts. Further questions concern corroboration rather than permission to act.',
+  ]
+  const readyNative = async ({ authoring = true, assertionCount = 2 } = {}) => {
+    const fixture = await makeNativeSourceAssertionFixture({ exactWhitespace: true, assertionCount,
+      // Reuse the established full-chain scale fixture, including its verified hashes.
+      ...(assertionCount === 15 ? { quotePadding: 250, reviewPadding: 500 } : {}) })
+    if (authoring) fixture.input.composition.nativeDraftAuthoring = { contractVersion: NATIVE_SOURCE_AUTHORING_VERSION }
+    // The actual planner binds its proposal to the compiler-normalized snapshot.
+    const input = compileEvidenceToMeaningContract(fixture.input).inputs
+    const context = buildSourceAssertionProposalContext(input, { version: 'native-source-assertion-draft-proposal.v2' })
+    input.composition.sourceAssertionProposal = { contractVersion: context.contractVersion,
+      contextHash: context.contextHash, sourceSnapshotHash: context.sourceSnapshotHash,
+      targetReceiptFingerprint: context.targetReceiptFingerprint, requestHash: context.requestHash,
+      assignments: context.sections.map((section, index) => ({ targetSectionKey: section.targetSectionKey,
+        representation: ['REQUEST_CONTEXT', 'SOURCE_ASSERTIONS', 'RECORDED_LIMITATIONS'][index],
+        assertionIds: index === 1 ? context.assertions.map(row => row.evidenceReference) : [],
+        narrative: index === 1 ? planningNarrative : '', requestUse: index === 0 ? 'PURPOSE' : null })), omissions: [],
+      providerReceipt: { requestedModel: 'gpt-5.2', returnedModel: 'gpt-5.2', responseId: 'resp_unit_authoring_plan', requestId: null,
+        requestHash: 'a'.repeat(64), responseHash: 'b'.repeat(64), requestedAt: '2026-11-27T10:00:00.000Z', receivedAt: '2026-11-27T10:00:01.000Z' } }
+    const contract = compileEvidenceToMeaningContract(input)
+    expect(contract.status).toBe('READY_TO_DRAFT')
+    let projection
+    try { projection = projectEvidenceToMeaningProviderContract(contract) } catch (error) {
+      error.message += ` ${JSON.stringify(error.details?.clarification?.missingFields)}`
+      throw error
+    }
+    const wire = { transportVersion: 'working-draft-native-authoring.v1', projectionHash: projection.projectionHash,
+      sections: projection.sectionLedger.map((row, index) => ({ sectionKey: row.targetSectionKey,
+        claimKeys: [...row.claimKeys], content: index === 1
+          ? `From the recorded page: “${context.assertions[0].exactExcerpt}”\n\n${authored[index]}` : index === 0 ? '' : authored[index] })),
+      decisionKeys: projection.decisionProjections.map(row => row.decisionKey) }
+    return { context, projection, wire }
+  }
+
+  test('authors actual section prose while the server preserves exact claims, roles and source citations', async () => {
+    const { context, projection, wire } = await readyNative()
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: responseBody(wire) }))
+    const adapter = makeAdapter({ fetchImpl })
+    const result = await adapter({ providerContext: makeContext(), evidenceToMeaning: projection })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    const request = JSON.parse(fetchImpl.mock.calls[0][1].body), sent = JSON.parse(request.input)
+    expect(request.text.format.name).toBe('fs_003_working_draft_native_authoring_v1')
+    expect(request.text.format.schema.properties.sections.items.required).toEqual(['sectionKey', 'claimKeys', 'content'])
+    expect(request.text.format.schema.properties.sections.items.properties.content).toMatchObject({ minLength: 0, maxLength: 16000 })
+    expect(() => assertStrictProviderResponseSchema(result, 'WORKING_DRAFT')).not.toThrow()
+    expect(request.instructions).toContain('Author one governed source-grounded Working Draft')
+    expect(request.instructions).toContain('complete frameworkGuidanceSource')
+    expect(request.instructions).toContain('For source-assertion sections')
+    expect(request.instructions).toContain('short exact contiguous quotation from its selected assertion immediately alongside it')
+    expect(request.instructions).toContain('do not put paraphrase or normalized wording in quotation marks')
+    expect(request.instructions).toContain('useful, clearly labelled interpretation')
+    expect(request.instructions).toContain('Do not reduce the briefing to a quotation ledger')
+    expect(request.instructions).toContain('actual supported names and values with attribution')
+    expect(request.instructions).toContain('If the selected support for a requested topic is in this section, cite it here.')
+    expect(request.instructions).toContain('Point to another section only if that destination actually presents the supporting passage for the point.')
+    expect(request.instructions).toContain('An incompatible requested pointer cannot override the selected evidence assignment')
+    expect(request.instructions).toContain('Describe how this briefing handles a textual difference separately from what the source establishes.')
+    expect(request.instructions).toContain('Do not imply the direct answer already covers a topic whose support is elsewhere.')
+    expect(request.instructions).toContain('Excerpt from [page or source]: “exact passage” for a partial quotation')
+    expect(request.instructions).toContain('one attribution on the quotation line and no repeated standalone attribution heading')
+    expect(request.instructions).toContain('state its actual recorded classification and unresolved dimensions separately from the source wording')
+    expect(request.instructions).toContain('Express further information or proof needs conditionally')
+    expect(request.instructions).toContain('without prescribing a workflow or sufficient-proof criterion')
+    expect(request.instructions).toContain('Do not direct the reader to decide, commission or obtain something')
+    expect(request.instructions).not.toMatch(/Companies House|Andy King|April 2028/)
+    expect(request.instructions).toContain('buying roles, budgets and outcomes relevant to the actual request')
+    expect(request.instructions).toContain('Do not force an unknown where qualified source support exists')
+    expect(request.instructions).toContain('State each unestablished point directly. Avoid vague references to evidence elsewhere. If a different admitted passage matters to the limitation, name the section that presents it.')
+    expect(request.instructions).toContain('in the main conclusion, not only in limitations')
+    expect(request.instructions).toContain('A named person does not establish buying authority')
+    expect(request.instructions).toContain('a source claim does not establish a measured outcome or independent truth')
+    expect(request.instructions).toContain('keep its actor, verb, object, scope, tense and qualification together')
+    expect(request.instructions).toContain('Do not transfer a verb to a different object')
+    expect(request.instructions).toContain('Do not borrow source wording or factual conclusions from another section')
+    expect(request.instructions).toContain('For REQUEST_CONTEXT return content as an empty string')
+    expect(request.instructions).not.toContain('Each section content must equal its claim statements')
+    expect(sent.frameworkGuidanceSource).toEqual(makeContext().sourceCandidate)
+    expect(request.max_output_tokens).toBe(providerConfig.maxOutputTokens)
+    expect(request).not.toHaveProperty('tools')
+    expect(result.output.compositionVersion).toBe(NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION)
+    expect(result.output.sections.map(row => row.claims.length)).toEqual([0, 2, 0])
+    expect(result.output.sections[0].content).toContain('Request context (not verified business evidence):')
+    expect(result.output.sections[1].content).toContain('Source-grounded interpretation (not independently verified):')
+    expect(result.output.sections[2].content).toContain('Evidence limitations (not established business facts):')
+    expect(result.output.sections[0].content).toContain(composeNativeRequestContext(projection, projection.sectionLedger[0]))
+    result.output.sections.slice(1).forEach((row, index) => expect(row.content).toContain(authored[index + 1]))
+    expect(result.output.sections[1].content).not.toContain(planningNarrative)
+    const exactQuotation = context.assertions[0].exactExcerpt
+    expect(context.assertions[0].exactExcerpt).toContain(exactQuotation)
+    expect(result.output.sections[1].content).toContain(`From the recorded page: “${exactQuotation}”\n\nInterpretation:`)
+    expect(result.output.sections[1].content).toContain(context.assertions[0].sourceUrl)
+    expect(result.output.sections[1].claims).toEqual(projection.claimProjections)
+    expect(result.output.sections[1].claims[0].statement).toBe('  Unit organisation publishes\npublic reference information.  ')
+    expect(result.output.decisionLogic).toEqual(projection.decisionProjections)
+    expect(result.metadata.configurationVersion).toBe(OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V52_NATIVE_SOURCE_AUTHORING)
+    expect(result.metadata.effectiveCompletionTimeoutMs).toBe(600000)
+    expect(result.metadata.wireRepresentation).toEqual({ version: wire.transportVersion,
+      schemaName: request.text.format.name, projectionHash: projection.projectionHash })
+    expect(adapter.configurationVersion).toBe(OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION)
+    expect(OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSION).toBe(OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V51_DESCRIPTIVE_DECISION_CONTEXT)
+  })
+
+  test('completes fifteen-assertion native authoring after300s using the same background response and exact output', async () => {
+    const { projection, wire } = await readyNative({ assertionCount: 15 })
+    let clock = 0
+    const fetchImpl = jest.fn()
+      .mockResolvedValueOnce(response({ body: responseBody(wire, { status: 'in_progress', output: [] }) }))
+      .mockResolvedValueOnce(response({ body: responseBody(wire) }))
+    const result = await makeAdapter({ fetchImpl, now: () => clock, sleep: async () => { clock = 350000 } })({
+      providerContext: makeContext(), evidenceToMeaning: projection })
+    expect(result.metadata).toMatchObject({ effectiveCompletionTimeoutMs: 600000, latencyMs: 350000,
+      responseId: 'resp_working_draft_qa' })
+    expect(result.output.sections[1].claims).toEqual(projection.claimProjections)
+    expect(result.output.sections[1].claims).toHaveLength(15)
+    expect(result.output.sections[0].content).toContain(composeNativeRequestContext(projection, projection.sectionLedger[0]))
+    result.output.sections.slice(1).forEach((row, index) => expect(row.content).toContain(authored[index + 1]))
+    expect(fetchImpl.mock.calls.map(([url, call]) => [url, call.method])).toEqual([
+      ['https://api.openai.com/v1/responses', 'POST'],
+      ['https://api.openai.com/v1/responses/resp_working_draft_qa', 'GET'] ])
+    expect(JSON.parse(fetchImpl.mock.calls[0][1].body)).toMatchObject({ background: true, store: false, max_output_tokens: 8000 })
+  })
+
+  test.each([true, false])('keeps the completion deadline native=%s and retains observed status without claiming cancellation', async authoring => {
+    const { projection, wire } = await readyNative({ authoring })
+    let clock = 0
+    const budget = authoring ? 600000 : 300000
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: responseBody(wire, { status: 'queued', output: [] }) }))
+    const caught = await makeAdapter({ fetchImpl, now: () => clock, sleep: async () => { clock = budget } })({
+      providerContext: makeContext(), evidenceToMeaning: projection }).catch(error => error)
+    expect(caught.details).toMatchObject({ reason: 'WORKING_DRAFT_PROVIDER_TIMEOUT', timeoutDiagnostic: {
+      phase: 'POLL_WAIT', remoteStatus: 'queued', responseId: 'resp_working_draft_qa', elapsedMs: budget,
+      effectiveCompletionTimeoutMs: budget } })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  test('native authoring retains the60s HTTP timeout and zero retries before any response ID', async () => {
+    const { projection } = await readyNative()
+    let clock = 0
+    const timer = jest.spyOn(globalThis, 'setTimeout')
+    const warnings = jest.spyOn(logger, 'warn').mockImplementation(() => {})
+    try {
+      const fetchImpl = jest.fn(async () => { clock = 60000; throw Object.assign(new Error('api_key=private-transport'), { name: 'AbortError' }) })
+      const caught = await makeAdapter({ fetchImpl, now: () => clock })({ providerContext: makeContext(), evidenceToMeaning: projection }).catch(error => error)
+      expect(timer.mock.calls[0][1]).toBe(60000)
+      expect(caught.details.timeoutDiagnostic).toEqual({ phase: 'INITIAL_POST', remoteStatus: 'unknown', responseId: null,
+        elapsedMs: 60000, effectiveCompletionTimeoutMs: 600000 })
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify([caught.details, warnings.mock.calls])).not.toContain('private-transport')
+    } finally { timer.mockRestore(); warnings.mockRestore() }
+  })
+
+  test('keeps original poll observations when best-effort cancellation returns another status', async () => {
+    const { projection, wire } = await readyNative()
+    const fetchImpl = jest.fn().mockResolvedValueOnce(response({ body: responseBody(wire, { status: 'in_progress', output: [] }) }))
+      .mockRejectedValueOnce(Object.assign(new Error('private poll prose'), { name: 'AbortError' }))
+      .mockResolvedValueOnce(response({ body: { id: 'resp_working_draft_qa', status: 'cancelled' } }))
+    const caught = await makeAdapter({ fetchImpl })({ providerContext: makeContext(), evidenceToMeaning: projection }).catch(error => error)
+    expect(caught.details.timeoutDiagnostic).toEqual({ phase: 'POLL_GET', remoteStatus: 'in_progress', responseId: 'resp_working_draft_qa',
+      elapsedMs: 0, effectiveCompletionTimeoutMs: 600000 })
+    expect(caught.details.timeoutDiagnostic).not.toHaveProperty('cancelled')
+    expect(JSON.stringify(caught.details)).not.toContain('private poll prose')
+    expect(fetchImpl.mock.calls.map(([, call]) => call.method)).toEqual(['POST', 'GET', 'POST'])
+  })
+
+  test('does not grant a600s native budget to an invalid or non-native policy marker', async () => {
+    const { projection } = await readyNative()
+    projection.nativeDraftAuthoring = null
+    const { projectionHash: _hash, ...payload } = projection
+    projection.projectionHash = hashEvidenceToMeaningValue(payload)
+    const fetchImpl = jest.fn()
+    await expect(makeAdapter({ fetchImpl })({ providerContext: makeContext(), evidenceToMeaning: projection })).rejects.toThrow()
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    ['unknown root field', wire => { wire.extra = 'not accepted' }],
+    ['old transport under new policy', wire => { wire.transportVersion = 'working-draft-claim-references.v10' }],
+    ['stale projection', wire => { wire.projectionHash = 'c'.repeat(64) }],
+    ['missing section', wire => { wire.sections.pop() }],
+    ['section order', wire => { [wire.sections[0], wire.sections[2]] = [wire.sections[2], wire.sections[0]] }],
+    ['unknown claim', wire => { wire.sections[1].claimKeys[0] = 'unknown-claim' }],
+    ['claim order', wire => { wire.sections[1].claimKeys.reverse() }],
+    ['decision order', wire => { wire.decisionKeys.reverse() }],
+    ['provider claim metadata', wire => { wire.sections[1].claims = [{ statement: 'Changed source statement' }] }],
+    ['empty prose', wire => { wire.sections[1].content = '   ' }],
+    ['source meaning in request context', wire => { wire.sections[0].content = 'The evidence establishes an organisational remit.' }],
+    ['foreign-section direct quotation', wire => { wire.sections[1].content = 'From the recorded page: “Not selected in this source section.”' }],
+    ['normalized direct quotation whitespace', wire => { wire.sections[1].content = wire.sections[1].content.replace('publishes\npublic', 'publishes public') }],
+    ['unclosed direct quotation', wire => { wire.sections[1].content = 'From the recorded page: “Unclosed source words.' }],
+    ['raw content overflow', wire => { wire.sections[1].content = 'x'.repeat(16001) }],
+    ['formatted content overflow', wire => { const content = wire.sections[1].content; wire.sections[1].content = content + 'x'.repeat(15990 - content.length) }, 'COMPOSITION_SECTION_BYTES'],
+    ['provider URL', wire => { wire.sections[1].content += ' The page says https://unadmitted.example/new-source.' }, 'COMPOSITION_PROSE_URL'],
+    ['outer whitespace', wire => { wire.sections[1].content += ' ' }, 'COMPOSITION_PROSE_WHITESPACE'],
+    ['control character', wire => { wire.sections[1].content += '\u0007' }, 'COMPOSITION_PROSE_CONTROL'],
+    ['provider internal reference', wire => { wire.sections[1].content += ` ${wire.sections[1].claimKeys[0]}` }, 'COMPOSITION_PROSE_REFERENCE'],
+    ['multibyte prose overflow', wire => { wire.sections[1].content += 'é'.repeat(8000) }, 'COMPOSITION_PROSE_BYTES'],
+  ])('rejects %s without repairing or redispatching the provider output', async (_name, change, rule = null) => {
+    const { projection, wire } = await readyNative()
+    change(wire)
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: responseBody(wire) }))
+    const error = await makeAdapter({ fetchImpl })({ providerContext: makeContext(), evidenceToMeaning: projection }).catch(value => value)
+    expect(error).toMatchObject({ code: 'OUTCOME_WORKING_DRAFT_PROVIDER_FAILED',
+      details: { reason: 'WORKING_DRAFT_PROVIDER_OUTPUT_INVALID' } })
+    if (rule) expect(error.details).toMatchObject({ validationField: 'nativeAuthoring.sections[1].content', validationRule: rule })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(error.details)).not.toContain('unadmitted.example')
+    expect(JSON.stringify(error.details)).not.toContain('Changed source statement')
+  })
+
+  test('labels a verified local excerpt during new authoring admission', async () => {
+    const { projection, wire } = await readyNative()
+    wire.sections[1].content += '\nFrom the recorded page: “public reference information.”'
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: responseBody(wire) }))
+    const result = await makeAdapter({ fetchImpl })({ providerContext: makeContext(), evidenceToMeaning: projection })
+    expect(result.output.sections[1].content).toContain('Excerpt from the recorded page: “public reference information.”')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  test('reports the second rejected quotation without exposing source text', async () => {
+    const { projection, wire } = await readyNative()
+    wire.sections[1].content += '\nFrom the recorded page: “UNADMITTED_QUOTATION.”'
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: responseBody(wire) }))
+    const error = await makeAdapter({ fetchImpl })({ providerContext: makeContext(), evidenceToMeaning: projection }).catch(value => value)
+    expect(error.details).toMatchObject({
+      validationField: 'nativeAuthoring.sections[1].quotation[2]',
+      validationRule: 'QUOTE_NOT_LOCAL_EXACT',
+    })
+    expect(JSON.stringify(error.details)).not.toContain('UNADMITTED_QUOTATION')
+  })
+
+  test('does not apply new authoring transport to a historical native projection without its policy', async () => {
+    const { projection, wire } = await readyNative({ authoring: false })
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: responseBody(wire) }))
+    await expect(makeAdapter({ fetchImpl })({ providerContext: makeContext(), evidenceToMeaning: projection }))
+      .rejects.toMatchObject({ details: { reason: 'WORKING_DRAFT_PROVIDER_OUTPUT_INVALID' } })
+    const request = JSON.parse(fetchImpl.mock.calls[0][1].body)
+    expect(request.text.format.name).toBe('fs_003_working_draft_claim_references_v10')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  test('retains historical authored body reading without applying the new adapter admission retroactively', async () => {
+    const { projection, wire } = await readyNative()
+    const historicalRows = wire.sections.map((row, index) => ({ ...row, content: authored[index] }))
+    const sections = composeNativeSourceAuthoredSections(projection, historicalRows)
+    expect(assertNativeSourceAuthoredSections(projection, sections)).toBe(sections)
+    const legacy = composeNativeSourceAuthoredSections(projection, historicalRows, { legacyCitations: true })
+    expect(assertNativeSourceAuthoredSections(projection, legacy)).toBe(legacy)
+    const source = projection.nativeSourceProposal.assertions[0]
+    const locator = ` (${source.capture.coordinateSystem}: ${source.capture.start}–${source.capture.end})`
+    expect(sections[1].content).toContain(locator)
+    expect(legacy[1].content).not.toContain(locator)
+    for (const [original, changed] of [[locator, ' (wrong locator)'], [source.sourceUrl, 'https://example.org/wrong'], ['Source passage ', 'Wrong passage ']]) {
+      const altered = structuredClone(sections)
+      altered[1].content = altered[1].content.replace(original, changed)
+      expect(() => assertNativeSourceAuthoredSections(projection, altered)).toThrow()
+    }
+    expect(sections[0].content).toContain(authored[0])
+    expect(sections[1].content).not.toContain('From the recorded page:')
+  })
 })

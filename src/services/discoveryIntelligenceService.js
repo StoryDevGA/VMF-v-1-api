@@ -1,3 +1,5 @@
+import { normalizeDiscoveryWebsiteUrl, normalizeWebsiteHostForNetworkCheck, isBlockedWebsiteHost } from './publicWebsiteUrl.js'
+export { normalizeDiscoveryWebsiteUrl } from './publicWebsiteUrl.js'
 import { industryCaptureSchema } from './publicResearchIndustryContract.js'
 import { githubCaptureSchema, githubCaptureRequestUrl, githubCaptureHeaders } from './publicResearchGithubContract.js'
 import crypto from 'node:crypto'
@@ -951,53 +953,6 @@ const stripHtmlToText = (value, numeric = false) => decodeHtmlEntities(String(va
 const normalizeWebsiteHostname = (hostname) =>
   String(hostname || '').trim().toLowerCase().replace(/^\[(.*)\]$/, '$1').replace(/^www\./, '')
 
-const normalizeWebsiteHostForNetworkCheck = (hostname) =>
-  String(hostname || '').trim().toLowerCase().replace(/^\[(.*)\]$/, '$1')
-
-const isBlockedIpv4 = (hostname) => {
-  const parts = String(hostname || '').split('.').map((part) => Number(part))
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false
-
-  const [a, b, c] = parts
-  return a === 0
-    || a === 10
-    || (a === 100 && b >= 64 && b <= 127)
-    || a === 127
-    || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && (b === 0 || b === 168))
-    || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
-    || (a === 203 && b === 0 && c === 113)
-    || a >= 224
-}
-
-const isBlockedIpv6 = (hostname) => {
-  const normalizedHostname = normalizeWebsiteHostForNetworkCheck(hostname)
-  return normalizedHostname === '::'
-    || normalizedHostname === '::1'
-    || normalizedHostname.startsWith('::ffff:')
-    || normalizedHostname.startsWith('64:ff9b:')
-    || normalizedHostname.startsWith('100:')
-    || normalizedHostname.startsWith('2001:db8:')
-    || normalizedHostname.startsWith('2002:')
-    || normalizedHostname.startsWith('fc')
-    || normalizedHostname.startsWith('fd')
-    || /^fe[89ab]/i.test(normalizedHostname)
-    || normalizedHostname.startsWith('ff')
-}
-
-const isBlockedWebsiteHost = (hostname) => {
-  const normalizedHostname = normalizeWebsiteHostForNetworkCheck(hostname)
-  if (!normalizedHostname) return true
-  if (normalizedHostname === 'localhost' || normalizedHostname.endsWith('.localhost')) return true
-
-  const ipType = isIP(normalizedHostname)
-  if (ipType === 4) return isBlockedIpv4(normalizedHostname)
-  if (ipType === 6) return isBlockedIpv6(normalizedHostname)
-
-  return false
-}
-
 const getWebsiteDnsLookup = () =>
   (typeof globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ === 'function'
     ? globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__
@@ -1024,46 +979,6 @@ const assertWebsiteResolvesPublicly = async (hostname) => {
   if (resolvedAddresses.some((address) => isBlockedWebsiteHost(address))) {
     throw new Error('Website acquisition target must remain a publicly accessible domain.')
   }
-}
-
-export const normalizeDiscoveryWebsiteUrl = (
-  value,
-  { fieldLabel = 'Company website', requireHttps = false } = {},
-) => {
-  const rawUrl = String(value ?? '').trim()
-  if (!rawUrl) {
-    throw new Error(`${fieldLabel} is required for acquisition.`)
-  }
-
-  if (requireHttps && !/^https:\/\//i.test(rawUrl)) {
-    throw new Error('Enter the full URL including https://')
-  }
-
-  let parsedUrl
-  try {
-    parsedUrl = new URL(rawUrl)
-  } catch {
-    throw new Error(`${fieldLabel} must be a valid ${requireHttps ? 'https' : 'http or https'} URL.`)
-  }
-
-  if (requireHttps && parsedUrl.protocol !== 'https:') {
-    throw new Error('Enter the full URL including https://')
-  }
-
-  if (!requireHttps && !['http:', 'https:'].includes(parsedUrl.protocol)) {
-    throw new Error(`${fieldLabel} must use http or https.`)
-  }
-
-  if (parsedUrl.username || parsedUrl.password) {
-    throw new Error(`${fieldLabel} must not include credentials.`)
-  }
-
-  if (isBlockedWebsiteHost(parsedUrl.hostname)) {
-    throw new Error(`${fieldLabel} must be a publicly accessible domain.`)
-  }
-
-  parsedUrl.hash = ''
-  return parsedUrl.toString()
 }
 
 const assertWebsiteDomainBoundary = ({ requestedUrl, finalUrl }) => {
@@ -2469,7 +2384,7 @@ export const buildControlledReplayEvidenceFromDecodedHtml = ({ html, descriptor,
 
 export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
   html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt,
-  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture = false, nativeGithubCapture, nativeIndustryCapture,
+  recordSourceCapture = false, contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture = false, nativeGithubCapture, nativeIndustryCapture, webResearchSourceId,
 } = {}) => {
   if (typeof recordSourceCapture !== 'boolean') throw new Error('Website source capture mode must be a boolean.')
   if (typeof html !== 'string') throw new Error('Website decoded HTML must be a string.')
@@ -2479,7 +2394,7 @@ export const buildWebsiteDiscoveryEvidenceFromDecodedHtml = ({
     throw new Error('Website acquisition did not find extractable customer website text.')
   }
 
-  const sourceId = `website_${hashValue({ normalizedUrl })}`
+  const sourceId = webResearchSourceId || `website_${hashValue({ normalizedUrl })}`
   if (recordSourceCapture && (contentTruncated || !html.isWellFormed())) {
     throw new Error('Website source capture requires complete valid decoded response text.')
   }
@@ -2576,6 +2491,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
   recordSourceCapture = false,
   retainOriginalBytes = false,
   acquisitionIdentity,
+  webResearchSourceId,
   researchTransport,
   researchSource,
   nativeNewsCapture = false,
@@ -2662,7 +2578,7 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
       throw new Error('Website research response was unsuccessful or partial.')
     const material = buildWebsiteDiscoveryEvidenceFromDecodedHtml({
       html, normalizedUrl, finalUrl, acquisitionProfile, acquiredAt, recordSourceCapture,
-      contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture, nativeGithubCapture, nativeIndustryCapture,
+      contentTruncated, charactersRead, characterLimit, researchSource, nativeNewsCapture, nativeGithubCapture, nativeIndustryCapture, webResearchSourceId,
     })
     if (acquisitionIdentity) {
       for (const source of [material.source, material.sourceRegistryEntry]) {
@@ -2681,6 +2597,11 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
 }
 
 export const acquireWebsiteDiscoveryEvidence = async (options = {}) => {
+  if (options.webResearchSourceId !== undefined && (options.recordSourceCapture !== true
+    || options.retainOriginalBytes !== true || !options.acquisitionIdentity
+    || options.webResearchSourceId !== `website_${options.acquisitionIdentity.runId}_${options.acquisitionIdentity.inputIndex}`)) {
+    throw new Error('Web research source identity must belong to this capture Run and Attempt.')
+  }
   if (options.nativeIndustryCapture !== undefined) {
     const identity = industryCaptureSchema.parse(options.nativeIndustryCapture)
     if (options.websiteUrl !== identity.reportUrl || !options.researchTransport

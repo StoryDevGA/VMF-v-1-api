@@ -9,6 +9,7 @@ import { OUTCOME_STUDIO_PROVIDER_SAFE_CONTEXT_POLICY } from '../constants/outcom
 import {
   assertOutcomeStudioProviderSafeContext,
   assertOutcomeStudioProviderSafeRequest,
+  FRAMEWORK_GUIDANCE_APPLICATION_GUIDANCE,
   OUTCOME_STUDIO_PROVIDER_SAFEGUARDS,
 } from './outcomeStudioProviderSafeContextService.js'
 import { hashOutcomeQualityStageValue } from './outcomeQualityStageExecutionService.js'
@@ -89,30 +90,45 @@ const hasMalformedUtf16 = (value) => {
   return false
 }
 
-const unsafeString = (value) => hasMalformedUtf16(value)
-  || CONTROL_PATTERN.test(value)
-  || EMAIL_PATTERN.test(value)
-  || PHONE_PATTERN.test(value)
-  || BEARER_PATTERN.test(value)
-  || SECRET_PATTERN.test(value)
-  || OPENAI_KEY_PATTERN.test(value)
-  || CONNECTION_PATTERN.test(value)
-  || URL_PATTERN.test(value)
-  || HASH_PATTERN.test(value)
-  || OBJECT_ID_PATTERN.test(value)
-  || UUID_PATTERN.test(value)
-  || INTERNAL_METADATA_PATTERN.test(value)
+// One ordered source for both the original rejection decision and its label.
+const UNSAFE_STRING_RULES = Object.freeze([
+  ['MALFORMED_UTF16', hasMalformedUtf16],
+  ['CONTROL_PATTERN', value => CONTROL_PATTERN.test(value)],
+  ['EMAIL_PATTERN', value => EMAIL_PATTERN.test(value)],
+  ['PHONE_PATTERN', value => PHONE_PATTERN.test(value)],
+  ['BEARER_PATTERN', value => BEARER_PATTERN.test(value)],
+  ['SECRET_PATTERN', value => SECRET_PATTERN.test(value)],
+  ['OPENAI_KEY_PATTERN', value => OPENAI_KEY_PATTERN.test(value)],
+  ['CONNECTION_PATTERN', value => CONNECTION_PATTERN.test(value)],
+  ['URL_PATTERN', value => URL_PATTERN.test(value)],
+  ['HASH_PATTERN', value => HASH_PATTERN.test(value)],
+  ['OBJECT_ID_PATTERN', value => OBJECT_ID_PATTERN.test(value)],
+  ['UUID_PATTERN', value => UUID_PATTERN.test(value)],
+  ['INTERNAL_METADATA_PATTERN', value => INTERNAL_METADATA_PATTERN.test(value)],
+])
+const unsafeString = value => UNSAFE_STRING_RULES.find(([, matches]) => matches(value))?.[0]
+const DIAGNOSTIC_FIELDS = new Set(['sourceCandidate', ...SOURCE_KEYS, ...SECTION_KEYS, ...DECISION_KEYS])
+const diagnosticSegment = segment => typeof segment === 'number'
+  ? Number.isSafeInteger(segment) && segment >= 0 && segment <= 999999 ? String(segment) : 'UNKNOWN_INDEX'
+  : DIAGNOSTIC_FIELDS.has(segment) ? segment : 'UNKNOWN_FIELD'
+const unsafeReason = (rule, segments) => {
+  const reason = `${rule}:${segments.map(diagnosticSegment).join('.')}`
+  return Buffer.byteLength(reason, 'utf8') <= 140 ? reason : `${rule}:FIELD_PATH_UNAVAILABLE`
+}
 
-const assertSafeValue = (value) => {
+const assertSafeValue = (value, segments = ['sourceCandidate']) => {
   if (typeof value === 'string') {
-    if (unsafeString(value)) throw new TypeError('Quality-stage provider context is unsafe.')
+    const rule = unsafeString(value)
+    if (rule) throw Object.assign(new TypeError('Quality-stage provider context is unsafe.'), {
+      code: 'QUALITY_STAGE_UNSAFE_VALUE', reason: unsafeReason(rule, segments),
+    })
     return
   }
   if (Array.isArray(value)) {
-    value.forEach(assertSafeValue)
+    value.forEach((item, index) => assertSafeValue(item, [...segments, index]))
     return
   }
-  if (isPlainObject(value)) Object.values(value).forEach(assertSafeValue)
+  if (isPlainObject(value)) Object.entries(value).forEach(([key, item]) => assertSafeValue(item, [...segments, key]))
 }
 
 const stringArray = (value, { min = 0 } = {}) => Array.isArray(value)
@@ -140,13 +156,35 @@ const projectTruthSummaries = (truthSource) => {
   })
 }
 
+const declaredGuidanceHeadings = new Set(Object.values(FRAMEWORK_GUIDANCE_APPLICATION_GUIDANCE)
+  .flat().map(entry => entry.slice(0, entry.indexOf('.'))))
+const instructionalVerb = /^(?:use|assess|distinguish|ensure|explain|return|preserve|avoid)\s/i
+const projectGuidanceRecommendation = (value, segments) => {
+  if (typeof value !== 'string') return value
+  const match = /^(Apply '([^']+)'|Use ([A-Za-z]+)) token: (.+)$/.exec(value)
+  if (!match || match[0] !== value || !(match[2] ? declaredGuidanceHeadings.has(match[2])
+    : Object.hasOwn(FRAMEWORK_GUIDANCE_APPLICATION_GUIDANCE, match[3]))
+    || !instructionalVerb.test(match[4])) return value
+  // A declared guidance label is prose, not a credential assignment. Preserve
+  // its entire instruction and apply the same privacy checks before and after.
+  assertSafeValue(match[4], segments)
+  return `${match[1]} guidance: ${match[4]}`
+}
+
 const projectFrameworkGuidanceCandidate = (sourceStageExecution) => {
   const source = plain(sourceStageExecution)
   const output = plain(source?.outputSnapshot)
   if (source?.stageKey !== OUTCOME_QUALITY_STAGES.FRAMEWORK_GUIDANCE
     || source?.status !== OUTCOME_QUALITY_STAGE_STATUSES.SUCCEEDED
-    || source?.outputFingerprint !== hashOutcomeQualityStageValue(output)
-    || output?.outputType !== OUTCOME_QUALITY_STAGE_OUTPUT_TYPES.FRAMEWORK_GUIDANCE_ANALYSIS
+    || source?.outputFingerprint !== hashOutcomeQualityStageValue(output)) {
+    throw new TypeError('Framework Guidance source is invalid.')
+  }
+  return projectFrameworkGuidanceOutput(output)
+}
+
+const projectFrameworkGuidanceOutput = (value) => {
+  const output = plain(value)
+  if (output?.outputType !== OUTCOME_QUALITY_STAGE_OUTPUT_TYPES.FRAMEWORK_GUIDANCE_ANALYSIS
     || output?.schemaVersion !== OUTCOME_FRAMEWORK_GUIDANCE_SCHEMA_VERSION
     || !Array.isArray(output.sections)
     || output.sections.length < 1) throw new TypeError('Framework Guidance source is invalid.')
@@ -162,7 +200,9 @@ const projectFrameworkGuidanceCandidate = (sourceStageExecution) => {
       title: text(section.title),
       analysis: text(section.analysis),
       implications: [...section.implications],
-      recommendations: [...section.recommendations],
+      recommendations: section.recommendations.map((recommendation, recommendationIndex) => projectGuidanceRecommendation(
+        recommendation, ['sourceCandidate', 'sections', index, 'recommendations', recommendationIndex],
+      )),
       qualification: text(section.qualification),
       truthReferences: [...section.truthReferences],
       assumptions: [...section.assumptions],
@@ -222,6 +262,10 @@ const assertSourceCandidate = (source) => {
   return source
 }
 
+export const assertOutcomeFrameworkGuidanceWritingHandoff = (output) => (
+  assertSourceCandidate(projectFrameworkGuidanceOutput(output))
+)
+
 export const assertOutcomeQualityStageProviderSafeContext = (value) => {
   if (!hasExactKeys(value, CONTEXT_KEYS)
     || value.contractVersion !== OUTCOME_QUALITY_STAGE_PROVIDER_SAFE_CONTEXT_VERSION
@@ -271,6 +315,7 @@ export const buildOutcomeQualityStageProviderSafeContext = ({
 }
 
 export default {
+  assertOutcomeFrameworkGuidanceWritingHandoff,
   assertOutcomeQualityStageProviderSafeContext,
   buildOutcomeQualityStageProviderSafeContext,
 }

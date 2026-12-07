@@ -1,8 +1,12 @@
-import { WORKING_DRAFT_COMPOSITION_VERSIONS, composeEvidenceBoundWorkingDraftSections, workingDraftReaderHeading } from './outcomeWorkingDraftCompositionService.js'
+import { WORKING_DRAFT_COMPOSITION_VERSIONS, composeEvidenceBoundWorkingDraftSections, workingDraftReaderHeading,
+  assertNativeSourceAuthoredSections } from './outcomeWorkingDraftCompositionService.js'
 import { assertEvidenceToMeaningContract, hashEvidenceToMeaningValue,
   validateEvidenceToMeaningGeneratedClaims } from './outcomeEvidenceToMeaningContractService.js'
 import { assertOutcomeSelectedDocumentPrivacy } from './outcomeStudioProviderSafeContextService.js'
 import { OUTCOME_WORKING_DRAFT_PROOF_DEPENDENCIES } from './outcomeWorkingDraftMeaningBoundaryService.js'
+import { isExecutableDraftSection, projectNativeSourceProposal, NATIVE_SOURCE_MODE,
+  isNativeSourceAuthoringProjection, NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION,
+  assertReviewedPreviewAdoption } from './outcomeNativeSourceAssertionContract.js'
 
 export const EVIDENCE_TO_MEANING_PROVIDER_VERSION = 'evidence-to-meaning-provider.v1'
 export const EVIDENCE_TO_DRAFT_PROVIDER_VERSION = 'evidence-to-draft-provider.v2'
@@ -23,7 +27,7 @@ const content = (value, contract, field, max = 2000) => {
   return value
 }
 const supportedClaims = (contract) => {
-  const keys = new Set(contract.sectionLedger.filter((section) => section.status === 'SUPPORTED').flatMap((section) => section.claimKeys))
+  const keys = new Set(contract.sectionLedger.filter((section) => isExecutableDraftSection(section, contract.nativeSourceDescriptor)).flatMap((section) => section.claimKeys))
   return contract.customerClaims.filter((claim) => keys.has(claim.claimKey))
 }
 const assertProjectionPrivacy = (value, contract, field = '') => {
@@ -58,9 +62,23 @@ export const projectEvidenceToMeaningProviderContract = (contract) => {
   if (contract.status !== (v2 ? 'READY_TO_DRAFT' : 'READY')) fail(contract, 'contract.readiness')
   const claims = supportedClaims(contract)
   validateEvidenceToMeaningGeneratedClaims({ contract, claims })
-  const sectionClaimOrder = contract.sectionLedger.filter((section) => section.status === 'SUPPORTED').flatMap((section) => section.claimKeys)
+  const native = contract.mode === NATIVE_SOURCE_MODE
+  // Operational receipt metadata stays in the immutable plan/public proposal;
+  // it is not semantic source material for the later drafting provider.
+  const nativeProviderProposal = native ? Object.fromEntries(Object.entries(
+    projectNativeSourceProposal(contract.inputs, { confirmed: true })).filter(([key]) => key !== 'providerReceipt')) : null
+  const sectionClaimOrder = contract.sectionLedger.filter((section) => isExecutableDraftSection(section, contract.nativeSourceDescriptor)).flatMap((section) => section.claimKeys)
   if (!v2 && !same(sectionClaimOrder, claims.map((claim) => claim.claimKey))) fail(contract, 'selectedSchema.proofOrder')
   const claimProjections = claims.map((claim) => {
+    if (native) {
+      if (claim.nativeSourceAssertion?.proposalHash !== contract.nativeSourceDescriptor?.proposalHash) fail(contract, 'native.claimBinding')
+      return { claimKey: claim.claimKey, statement: claim.statement, truthReferences: claim.sectionKeys,
+        evidence: [claim.statement, claim.attribution.sourceLabel, claim.attribution.stored, ...claim.qualification],
+        meaningClass: 'SOURCE_PRESENTED', proofDependencies: [], validationStatus: 'NOT_STATED',
+        proofDisposition: 'NOT_ESTABLISHED', whatCanBeSaidNow: claim.statement,
+        blockedStrongerClaim: claim.blockedStrongerClaim.join('\n'),
+        evidenceRequiredToSubstantiate: ['Claim-specific substantiation requirements are not recorded in this source-assertion evidence; stronger claims remain blocked.'] }
+    }
     const stored = contract.inputs.sourceSnapshot.evidenceObjects.find((item) => item.evidenceObjectId === claim.evidenceReference)
     const field = `claims.${claim.claimKey}`
     const requirements = v2 ? claim.evidenceRequiredToSubstantiate : stored?.evidenceRequiredToSubstantiate
@@ -94,7 +112,11 @@ export const projectEvidenceToMeaningProviderContract = (contract) => {
     const metadata = { scope, time, qualification, blockedStrongerClaim }
     const metadataRef = hashEvidenceToMeaningValue(metadata)
     claimMetadataDictionary[metadataRef] = metadata
-    return { ...row, metadataRef }
+    // The full canonical claim was verified above. Native capture/review data
+    // remains in the shared proposal and descriptor rather than every claim.
+    const providerClaim = native ? Object.fromEntries(Object.entries(row)
+      .filter(([key]) => !['nativeSourceAssertion', 'sourceLocation', 'permittedStatement'].includes(key))) : row
+    return { ...providerClaim, metadataRef }
   }) : claims
   const sectionLedger = v2 ? contract.sectionLedger.map(section => {
     const { omissions, ...row } = section
@@ -106,6 +128,10 @@ export const projectEvidenceToMeaningProviderContract = (contract) => {
     contractId: contract.contractId, contractHash: contract.contractHash, fingerprints: contract.fingerprints,
     sectionLedger, ...(v2 ? { omissionRepresentationVersion: 'section-omissions.dictionary.v1', omissionDictionary } : {}),
     customerClaims, claimProjections,
+    ...(native ? { mode: NATIVE_SOURCE_MODE, nativeSourceDescriptor: contract.nativeSourceDescriptor,
+      nativeSourceProposal: nativeProviderProposal,
+      ...(Object.hasOwn(contract.inputs.composition, 'nativeDraftAuthoring') ? { nativeDraftAuthoring: contract.inputs.composition.nativeDraftAuthoring } : {}),
+      nativeRequest: contract.inputs.composition.requestBinding } : {}),
     ...(v2 ? { claimMetadataRepresentationVersion: 'claim-metadata.dictionary.v1', claimMetadataDictionary } : {}),
     frameworkGuidance: contract.frameworkGuidance,
     decisionProjections: claimProjections.map((claim) => ({ decisionKey: `decision_${claim.claimKey}`,
@@ -131,6 +157,7 @@ export const assertEvidenceToMeaningProviderProjection = (projection) => {
     || !Array.isArray(payload.sectionLedger) || !Array.isArray(payload.decisionProjections)
     || Buffer.byteLength(JSON.stringify(projection)) > 120000) fail(payload, 'providerProjection.integrity')
   assertProjectionPrivacy(payload, payload)
+  isNativeSourceAuthoringProjection(payload)
   if (payload.contractVersion === EVIDENCE_TO_DRAFT_PROVIDER_VERSION) {
     const normalized = ['omissionRepresentationVersion', 'omissionDictionary', 'claimMetadataRepresentationVersion', 'claimMetadataDictionary']
       .some(key => Object.hasOwn(payload, key))
@@ -146,11 +173,18 @@ export const assertEvidenceToMeaningProviderProjection = (projection) => {
     } else if (payload.sectionLedger.some(section => !Array.isArray(section.omissions) || Object.hasOwn(section, 'omissionsRef'))
       || payload.customerClaims.some(claim => Object.hasOwn(claim, 'metadataRef'))) fail(payload, 'providerProjection.legacyMetadataShape')
     const keys = payload.customerClaims.map((claim) => claim.claimKey)
-    const sections = payload.sectionLedger.filter((section) => section.status === 'SUPPORTED')
+    const native = payload.mode === NATIVE_SOURCE_MODE
+    const sections = payload.sectionLedger.filter((section) => isExecutableDraftSection(section, payload.nativeSourceDescriptor))
+    if (native && (!payload.nativeSourceProposal || payload.nativeSourceProposal.proposalHash !== payload.nativeSourceDescriptor?.proposalHash
+      || payload.nativeSourceProposal.sourceSnapshotHash !== payload.nativeSourceDescriptor.sourceSnapshotHash
+      || payload.nativeSourceProposal.targetReceiptFingerprint !== payload.nativeSourceDescriptor.targetReceiptFingerprint
+      || payload.nativeSourceProposal.requestHash !== payload.nativeSourceDescriptor.requestHash
+      || payload.nativeSourceProposal.status !== 'CONFIRMED'
+      || !payload.nativeRequest || hashEvidenceToMeaningValue(payload.nativeRequest) !== payload.nativeSourceDescriptor.requestHash)) fail(payload, 'native.projectionBinding')
     if (new Set(keys).size !== keys.length || !same(keys, payload.claimProjections.map((claim) => claim.claimKey))
       || new Set(payload.sectionLedger.map((section) => section.targetSectionKey)).size !== payload.sectionLedger.length
-      || payload.sectionLedger.some((section) => section.status !== 'SUPPORTED' && (section.status !== 'OMITTED' || section.readinessStatus !== 'OPTIONAL' || !section.omissionPermitted))
-      || sections.some((section) => !section.claimKeys.length || new Set(section.claimKeys).size !== section.claimKeys.length
+      || payload.sectionLedger.some((section) => !isExecutableDraftSection(section, payload.nativeSourceDescriptor) && (section.status !== 'OMITTED' || section.readinessStatus !== 'OPTIONAL' || !section.omissionPermitted))
+      || sections.some((section) => (!section.claimKeys.length && (!native || !['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(section.status))) || new Set(section.claimKeys).size !== section.claimKeys.length
         || section.claimKeys.some((key) => !keys.includes(key)))
       || payload.customerClaims.some((claim) => !same(claim.sectionKeys,
         sections.filter((section) => section.claimKeys.includes(claim.claimKey)).map((section) => section.targetSectionKey).sort()))) {
@@ -169,28 +203,37 @@ export const assertEvidenceToMeaningProviderRequestSize = ({ projection, request
   if (Buffer.byteLength(JSON.stringify(requestBody)) > maxBytes) fail(projection, 'providerContext.requestSize')
 }
 
-export const assertEvidenceToMeaningBoundedProviderOutput = ({ projection, output }) => {
+export const assertEvidenceToMeaningBoundedProviderOutput = ({ projection, output, adoption }) => {
   assertEvidenceToMeaningProviderProjection(projection)
+  if (adoption) assertReviewedPreviewAdoption(projection, adoption)
   const v2 = projection.contractVersion === EVIDENCE_TO_DRAFT_PROVIDER_VERSION
   if (v2) assertProjectionPrivacy(output, projection, 'generatedOutput')
   const claims = output?.sections?.flatMap((section) => section.claims || [])
-  const expectedClaims = v2 ? projection.sectionLedger.filter((section) => section.status === 'SUPPORTED')
-    .flatMap((section) => section.claimKeys.map((key) => projection.claimProjections.find((claim) => claim.claimKey === key))) : projection.claimProjections
+  const expectedClaims = v2 ? projection.sectionLedger.filter((section) => isExecutableDraftSection(section, projection.nativeSourceDescriptor))
+    .flatMap((section) => section.claimKeys.filter(key => key !== adoption?.omittedClaimKey)
+      .map((key) => projection.claimProjections.find((claim) => claim.claimKey === key))) : projection.claimProjections
   if (!same(claims, expectedClaims)) fail(projection, 'generatedClaims.mappingOrMeaning')
   const composed = Object.hasOwn(output, 'compositionVersion')
+  const authored = isNativeSourceAuthoringProjection(projection)
+  if (projection.mode === NATIVE_SOURCE_MODE && !composed) fail(projection, 'native.compositionRequired')
   if (composed && (!v2 || !WORKING_DRAFT_COMPOSITION_VERSIONS.includes(output.compositionVersion))) fail(projection, 'generatedComposition.version')
-  const composedSections = composed ? composeEvidenceBoundWorkingDraftSections(projection, output.compositionVersion) : null
-  if (output.decisionLogic && !same(output.decisionLogic, projection.decisionProjections)) fail(projection, 'generatedDecisionLogic.mappingOrMeaning')
+  if ((output.compositionVersion === NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION) !== authored) fail(projection, 'native.authoringComposition')
+  const composedSections = composed && !authored ? composeEvidenceBoundWorkingDraftSections(projection, output.compositionVersion) : null
+  if (authored && !adoption) {
+    try { assertNativeSourceAuthoredSections(projection, output.sections) } catch { fail(projection, 'native.authoredContent') }
+  }
+  if (output.decisionLogic && !same(output.decisionLogic,
+    projection.decisionProjections.filter(row => row.decisionKey !== adoption?.omittedDecisionKey))) fail(projection, 'generatedDecisionLogic.mappingOrMeaning')
   if (!Array.isArray(output?.sections) || output.assumptions?.length || output.sections.some((section) => section.assumptions?.length)) fail(projection, 'generatedAssumptions.unsupported')
   if (output.title !== undefined && output.title !== 'Working Draft') fail(projection, 'generatedTitle.unsupported')
-  const sections = projection.sectionLedger.filter((section) => section.status === 'SUPPORTED')
+  const sections = projection.sectionLedger.filter((section) => isExecutableDraftSection(section, projection.nativeSourceDescriptor))
   if (output.sections.length !== sections.length) fail(projection, 'generatedSections.coverage')
   for (let index = 0; index < sections.length; index += 1) {
     const expected = sections[index], actual = output.sections[index]
     if (actual.sectionKey !== expected.targetSectionKey || actual.title !== workingDraftReaderHeading(expected, output.compositionVersion)
-      || !same(actual.claims.map((claim) => claim.claimKey), expected.claimKeys)
+      || !same(actual.claims.map((claim) => claim.claimKey), expected.claimKeys.filter(key => key !== adoption?.omittedClaimKey))
       || (output.visibleGaps && !same(actual.gaps || [], output.visibleGaps))
-      || actual.content !== (composed ? composedSections[index].content : actual.claims.map((claim) => claim.statement).join(' '))) fail(projection, 'generatedSections.mappingOrMeaning')
+      || (!authored && actual.content !== (composed ? composedSections[index].content : actual.claims.map((claim) => claim.statement).join(' ')))) fail(projection, 'generatedSections.mappingOrMeaning')
   }
   return projection
 }

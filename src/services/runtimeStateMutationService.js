@@ -1,6 +1,8 @@
 import { resolveRuntimeUIContractKey } from './runtimeDisplayBindingService.js'
 import { validateCustomerReportSubmission, readCustomerReportFailureReason } from './customerSuppliedResearchContract.js'
 import { retrieveCustomerReportUrl } from './customerReportUrlService.js'
+import { webResearchBinding, webResearchError } from './webResearchProvider.js'
+import { assertSourceEvidenceMetadataPairs, validateSourceCapture, validateEvidenceSupport } from './sourceEvidenceContract.js'
 import { readContradictionReviewBasis, reconcileContradictionReviewBasis } from './contradictionReviewBasis.js'
 import { acceptanceContradictionReviewEpoch, acquisitionContradictionReviewEpoch, preserveDiscoveryEvidenceDecisions } from './discoveryEvidenceContinuityService.js'
 import { assertRetainedWebsiteMaterial, reconcileWebsiteMaterial } from './discoveryWebsiteMaterialService.js'
@@ -1115,6 +1117,9 @@ export const normalizeDiscoveryInputs = (inputs = {}) => {
     normalizedInputs,
   }
 }
+
+export const webResearchBriefHash = inputs => hashDiscoveryValue(normalizeDiscoveryInputs(inputs).normalizedInputs)
+export const webResearchContributionHash = ({ phase, contribution }) => hashDiscoveryValue({ phase, contribution })
 
 export const planDiscoveryAcquisition = ({ inputs, acquisitionProfile, previousEvidencePack, customerSuppliedResearch } = {}) => {
   const { explicitWebsiteSources, normalizedInputs } = normalizeDiscoveryInputs(
@@ -6038,6 +6043,263 @@ const runtimeStateMutationService = {
   resetRuntimeDiscovery,
   updateRuntimeSectionEvidence,
   updateRuntimeDiscoveryInputs,
+}
+
+const webResearchPublicationFailure = reason => { throw webResearchError(reason, {}, 409) }
+const assertWebResearchPublicationRevision = async (runtime, expectedBinding, expectedBriefHash, session = null) => {
+  assertRuntimeEditable(runtime)
+  assertNoControlledReplayIsolation(runtime)
+  if (hashDiscoveryValue(webResearchBinding(runtime)) !== hashDiscoveryValue(expectedBinding)
+    || webResearchBriefHash(runtime.framework_state?.evidence_pack?.inputs) !== expectedBriefHash) {
+    webResearchPublicationFailure('PUBLICATION_BASIS_CHANGED')
+  }
+  const rootRuntimeId = runtime.revision?.rootRuntimeId || runtime._id
+  const successor = await RuntimeInstance.findOne({ customerId: runtime.customerId, tenantId: runtime.tenantId,
+    'revision.revisionNumber': { $gt: runtime.revision?.revisionNumber || 1 },
+    $or: [{ 'revision.rootRuntimeId': rootRuntimeId }, { 'revision.parentRuntimeId': runtime._id }],
+  }).select('_id').session(session).maxTimeMS(2000).lean()
+  if (successor) webResearchPublicationFailure('PUBLICATION_REVISION_SUPERSEDED')
+}
+
+// Saving context is separate from acquisition. The admission owner resolves
+// replay before this root write and admits its Run in the same transaction.
+export const saveWebResearchBrief = async ({ actorUserId, scopes, runtimeInstanceId, auditRequest,
+  expectedBinding, inputs, receiptTransaction } = {}) => {
+  const { normalizedInputs, explicitWebsiteSources } = normalizeDiscoveryInputs(inputs)
+  if (REQUIRED_DISCOVERY_INPUT_KEYS.some(key => !normalizedInputs[key]) || explicitWebsiteSources.length !== 1
+    || normalizeDiscoveryWebsiteUrl(inputs.companyWebsite) !== explicitWebsiteSources[0]) {
+    throw webResearchError('INPUT_INVALID', {}, 422)
+  }
+  const runtime = await resolveRuntimeInstanceForMutation({ actorUserId, scopes, runtimeInstanceId })
+  await assertFreshPublicResearchPermission({ actorUserId, scopes, runtime, permission: 'VMF_UPDATE' })
+  const previousFrameworkState = cloneValue(runtime.framework_state || {})
+  const pack = previousFrameworkState.evidence_pack || {}
+  const previousBriefHash = webResearchBriefHash(pack.inputs)
+  await assertWebResearchPublicationRevision(runtime, expectedBinding, previousBriefHash)
+  const inputHash = webResearchBriefHash(normalizedInputs)
+  if (previousBriefHash === inputHash) return { briefUnchanged: true, runtime }
+  if (typeof receiptTransaction?.before !== 'function' || typeof receiptTransaction.after !== 'function') {
+    webResearchPublicationFailure('PUBLICATION_CONTEXT_INVALID')
+  }
+  const hasPriorMaterial = Boolean(pack.sourceRegistry?.length || pack.lineage?.sources?.length || pack.evidenceObjects?.length)
+  const priorHold = getEvidencePackNeedsRefresh(pack)
+  const ownsPriorHold = priorHold && pack.state?.webResearchBriefRefreshHash === previousBriefHash
+  const state = { ...(pack.state || {}) }
+  delete state.webResearchBriefRefreshHash
+  if (hasPriorMaterial && (!priorHold || ownsPriorHold)) state.webResearchBriefRefreshHash = inputHash
+  const needsRefresh = priorHold || hasPriorMaterial
+  const sourceRefs = (pack.sourceRegistry || []).map(source => source.sourceId)
+  const nextPack = { ...pack, inputs: normalizedInputs, inputComplete: true, evidenceReady: false,
+    accepted: false, needsRefresh,
+    state: { ...state, inputComplete: true, evidenceReady: false, accepted: false,
+      needsRefresh, status: 'INPUT_REQUIRED' },
+    discovery: { ...(pack.discovery || {}), seedProfile: { ...(pack.discovery?.seedProfile || {}),
+      ...Object.fromEntries(DISCOVERY_INPUT_KEYS.map(key => [key, normalizedInputs[key] || ''])),
+      confidence: 'USER_PROVIDED', sourceRefs } },
+    summaries: { ...(pack.summaries || {}), compact: { ...(pack.summaries?.compact || {}),
+      summary: `Customer research context saved for ${normalizedInputs.companyName}.`, confidence: 'USER_PROVIDED', inputHash,
+      sourceRefs } },
+    evidence: { ...(pack.evidence || {}), inputHash, inputKeys: Object.keys(normalizedInputs), missingInputKeys: [] },
+  }
+  await assertRuntimeEvidencePackWritable({ frameworkKey: runtime.frameworkKey, value: nextPack })
+  const graph = await rebuildRuntimeIntelligenceGraphForMutation({ actorUserId,
+    buildTrigger: RUNTIME_INTELLIGENCE_GRAPH_BUILD_TRIGGERS.EVIDENCE_UPDATED, runtimeInstance: runtime,
+    previousFrameworkState, nextFrameworkState: { ...previousFrameworkState, evidence_pack: nextPack } })
+  const before = receiptTransaction.before
+  const transaction = { ...receiptTransaction, before: async session => {
+    const replay = await before(session)
+    if (replay) return replay
+    await assertFreshPublicResearchPermission({ actorUserId, scopes, runtime, permission: 'VMF_UPDATE', session })
+    await assertWebResearchPublicationRevision(runtime, expectedBinding, previousBriefHash, session)
+    return null
+  } }
+  return persistMutationWithAudit({ receiptTransaction: transaction, actorUserId, auditRequest,
+    runtimeInstance: runtime, nextFrameworkState: graph.nextFrameworkState, rebuiltIntelligenceGraph: graph.graph,
+    previousFrameworkState, previousUpdatedBy: runtime.updatedBy,
+    runtimePath: `${DISCOVERY_EVIDENCE_PACK_PATH}.inputs`, previousValue: pack.inputs || {}, nextValue: normalizedInputs,
+    expectedUpdatedAt: runtime.updatedAt, updatedAtBefore: runtime.updatedAt,
+    additionalDiff: { ...graph.auditDiff, webResearchBrief: { previousBriefHash, inputHash } },
+  })
+}
+
+const buildWebResearchPublicationPack = ({ pack, contribution, phase, runId, runtime, actorUserId, auditRequest }) => {
+  const fail = () => webResearchPublicationFailure('PUBLICATION_CONTRIBUTION_INVALID')
+  if (!isPlainObject(contribution) || Object.keys(contribution).sort().join() !== 'evidenceObjects,lineageSources,sourceRegistry'
+    || !['sourceRegistry', 'lineageSources', 'evidenceObjects'].every(key => Array.isArray(contribution[key]))) fail()
+  const registered = attachDiscoveryRegistrationAuditRef({ sourceRegistry: contribution.sourceRegistry,
+    evidenceObjects: contribution.evidenceObjects, lineage: { sources: contribution.lineageSources } }, auditRequest?.requestId)
+  const addedRegistry = registered.sourceRegistry, addedSources = registered.lineage.sources, addedEvidence = registered.evidenceObjects
+  const registry = cloneValue(pack.sourceRegistry || [])
+  const sources = cloneValue(pack.lineage?.sources || [])
+  const evidenceObjects = cloneValue(pack.evidenceObjects || [])
+  const runSource = sourceId => typeof sourceId === 'string'
+    && new RegExp(`^website_${runId}_[0-9]$`).test(sourceId)
+  const captureFor = source => {
+    if (!runSource(source?.sourceId)) fail()
+    const capture = validateSourceCapture(source.sourceCapture, { sourceId: source.sourceId, contentHash: source.contentHash })
+    if (capture.captureReceipt.runId !== runId || capture.captureReceipt.operation !== 'WEBSITE_DECODED_TEXT_CAPTURE'
+      || capture.captureReceipt.inputIndex !== Number(source.sourceId.split('_').at(-1))) fail()
+    return capture
+  }
+  if (phase === 'SOURCE') {
+    if (!addedRegistry.length || addedRegistry.length > 10 || addedEvidence.length || addedSources.length !== addedRegistry.length) fail()
+    const incomingIds = addedRegistry.map(source => source.sourceId)
+    if (new Set(incomingIds).size !== incomingIds.length || new Set(addedSources.map(source => source.sourceId)).size !== incomingIds.length) fail()
+    for (const source of addedRegistry) {
+      const peer = addedSources.find(row => row.sourceId === source.sourceId)
+      const capture = captureFor(source)
+      if (!peer || registry.some(row => row.sourceId === source.sourceId) || sources.some(row => row.sourceId === source.sourceId)
+        || hashDiscoveryValue(captureFor(peer)) !== hashDiscoveryValue(capture)
+        || source.originalContentRef !== undefined || peer.originalContentRef !== undefined
+        || source.sourceType !== 'WEBSITE' || (peer.sourceType || peer.type) !== 'WEBSITE') fail()
+      registry.push({ ...cloneValue(source), evidenceProduced: 0, acceptedEvidenceObjects: 0,
+        rejectedEvidenceObjects: 0, pendingEvidenceObjects: 0 })
+      sources.push({ ...cloneValue(peer), evidenceProduced: 0 })
+    }
+  } else {
+    if (addedRegistry.length || addedSources.length || !addedEvidence.length || addedEvidence.length > 100) fail()
+    const incomingIds = new Set()
+    for (const evidence of addedEvidence) {
+      const source = registry.find(row => row.sourceId === evidence.sourceId)
+      const peer = sources.find(row => row.sourceId === evidence.sourceId)
+      const capture = source && captureFor(source)
+      if (!source || !peer || !runSource(evidence.sourceId) || incomingIds.has(evidence.evidenceObjectId)
+        || evidenceObjects.some(row => row.evidenceObjectId === evidence.evidenceObjectId)
+        || evidence.reviewStatus !== 'PENDING' || ['acceptedBy', 'acceptanceTimestamp', 'rejectedBy', 'rejectionTimestamp'].some(key => evidence[key])
+        || ['draftQualification', 'neutralQualification', 'postLockOrigin', 'postLockAssociation', 'controlledReplayProvenance'].some(key => Object.hasOwn(evidence, key))) fail()
+      const expectedId = crypto.createHash('sha256').update(JSON.stringify({ sourceId: evidence.sourceId,
+        extractedFact: evidence.extractedFact, acquisitionProfile: evidence.acquisitionProfile })).digest('hex').slice(0, 12)
+      if (evidence.evidenceObjectId !== `evidence_website_${expectedId}`
+        || hashDiscoveryValue(captureFor(peer)) !== hashDiscoveryValue(capture)
+        || hashDiscoveryValue(source.originalContentRef) !== hashDiscoveryValue(peer.originalContentRef)
+        || source.originalContentRef?.policy?.webResearch?.runId !== runId
+        || source.originalContentRef.policy.webResearch.attemptId !== capture.captureReceipt.attemptId) fail()
+      assertOriginalContentReference(source.originalContentRef, { source, scope: {
+        customerId: runtime.customerId, tenantId: runtime.tenantId, runtimeInstanceId: runtime._id,
+        runtimeInstanceKey: runtime.runtimeInstanceKey, revisionNumber: runtime.revision?.revisionNumber,
+      } })
+      const support = validateEvidenceSupport(evidence.evidenceSupport, { sourceId: evidence.sourceId, sourceCapture: capture })
+      if (support.statementOrigin === 'MODEL_SELECTED_EXACT_SOURCE_PASSAGE'
+        && (evidence.extractedFact !== support.exactExcerpt.trim().replace(/\s+/g, ' ')
+          || evidence.confidence?.level !== 'UNASSESSED' || evidence.confidence.score !== 0
+          || JSON.stringify(evidence.confidence.basis) !== JSON.stringify(['MODEL_SELECTED_EXACT_SOURCE_PASSAGE',
+            'FACTUAL_CONFIDENCE_NOT_ASSESSED', 'SOURCE_ASSERTION_NOT_INDEPENDENTLY_VERIFIED']))) fail()
+      incomingIds.add(evidence.evidenceObjectId)
+      evidenceObjects.push(cloneValue(evidence))
+    }
+    const changedSources = new Set(addedEvidence.map(evidence => evidence.sourceId))
+    for (let index = 0; index < registry.length; index++) if (changedSources.has(registry[index].sourceId)) {
+      const summary = buildDiscoveryEvidenceReviewSummary(evidenceObjects.filter(row => row.sourceId === registry[index].sourceId))
+      registry[index] = { ...registry[index], evidenceProduced: summary.evidenceObjectCount,
+        acceptedEvidenceObjects: summary.acceptedEvidenceCount, rejectedEvidenceObjects: summary.rejectedEvidenceCount,
+        pendingEvidenceObjects: summary.pendingReviewCount }
+    }
+  }
+  assertSourceEvidenceMetadataPairs({ sources: registry, evidenceObjects })
+  assertSourceEvidenceMetadataPairs({ sources, evidenceObjects })
+  const now = new Date().toISOString()
+  const profile = pack.acquisition?.profile || pack.acquisitionProfile || 'STANDARD'
+  const { normalizedInputs } = normalizeDiscoveryInputs(pack.inputs)
+  const missingInputKeys = REQUIRED_DISCOVERY_INPUT_KEYS.filter(key => !normalizedInputs[key])
+  const inputComplete = !missingInputKeys.length
+  const evidenceReady = inputComplete && evidenceObjects.length > 0
+  const inputHash = webResearchBriefHash(pack.inputs)
+  const clearsOwnedHold = phase === 'EVIDENCE' && pack.state?.webResearchBriefRefreshHash === inputHash
+    && getEvidencePackNeedsRefresh(pack)
+  const needsRefresh = getEvidencePackNeedsRefresh(pack) && !clearsOwnedHold
+  const state = { ...(pack.state || {}) }
+  if (clearsOwnedHold) delete state.webResearchBriefRefreshHash
+  const hasDocuments = registry.some(source => source.sourceType === 'UPLOADED_DOCUMENT')
+  const hasModelSelection = evidenceObjects.some(evidence => evidence.evidenceSupport?.statementOrigin === 'MODEL_SELECTED_EXACT_SOURCE_PASSAGE')
+  const reviewSummary = buildDiscoveryEvidenceReviewSummary(evidenceObjects)
+  const coverage = { ...(pack.acquisition?.coverage || pack.evidence?.coverage || {}),
+    ...buildDiscoveryCoverageSummary({ evidenceObjectCount: evidenceObjects.length, evidenceReady,
+      inputKeys: Object.keys(normalizedInputs), missingInputKeys, pendingReviewCount: reviewSummary.pendingReviewCount,
+      rejectedEvidenceCount: reviewSummary.rejectedEvidenceCount, sourceCount: registry.length }),
+    acceptedEvidenceCount: reviewSummary.acceptedEvidenceCount }
+  const confidence = hasModelSelection ? { level: 'UNASSESSED', score: 0,
+    basis: ['MODEL_SELECTED_EXACT_SOURCE_PASSAGE', 'FACTUAL_CONFIDENCE_NOT_ASSESSED', 'SOURCE_ASSERTION_NOT_INDEPENDENTLY_VERIFIED'] }
+    : buildDiscoveryConfidenceSummary({ acquisitionProfile: profile, coverage, evidenceObjects, evidenceReady })
+  const discoveryHealth = buildDiscoveryHealth({ acquisitionProfile: profile, contradictionReviewEpoch: pack.contradictionReviewEpoch,
+    contradictionReviews: pack.contradictionReviews, runtimeInstanceId: toIdString(runtime._id),
+    coverage: { ...coverage, confidence }, evidenceObjects, lastAcquisitionDate: now, sourceRegistry: registry })
+  const acquisitionEffectiveness = buildDiscoveryAcquisitionEffectiveness({ acquisitionProfile: profile, discoveryHealth,
+    evidenceObjects, inputs: normalizedInputs, sourceRegistry: registry })
+  return { ...pack, inputComplete, evidenceReady, accepted: false, needsRefresh, refreshedAt: now,
+    audit_refs: [...new Set([...(pack.audit_refs || []), ...(registered.audit_refs || [])])],
+    sourceRegistry: registry, evidenceObjects, lineage: { ...(pack.lineage || {}), sources,
+      builder: { ...(pack.lineage?.builder || {}), mode: hasModelSelection
+        ? hasDocuments ? 'MODEL_ASSISTED_WEBSITE_AND_DOCUMENT_ACQUISITION' : 'MODEL_ASSISTED_WEBSITE_ACQUISITION'
+        : hasDocuments ? 'DETERMINISTIC_WEBSITE_AND_DOCUMENT_ACQUISITION' : 'DETERMINISTIC_WEBSITE_ACQUISITION',
+      version: 'discovery-evidence-pack-v1', adapter: hasDocuments
+        ? `website-html-fetch+document-text-extraction${hasModelSelection ? '+openai-exact-passage-selection' : ''}`
+        : `website-html-fetch${hasModelSelection ? '+openai-exact-passage-selection' : ''}`, acquisitionProfile: profile } },
+    summaries: { ...(pack.summaries || {}), compact: { ...(pack.summaries?.compact || {}),
+      sourceRefs: registry.map(source => source.sourceId), inputHash, refreshedAt: now } },
+    discoveryHealth, acquisitionEffectiveness,
+    state: { ...state, inputComplete, evidenceReady, accepted: false, needsRefresh,
+      status: evidenceReady ? 'EVIDENCE_READY' : 'INPUT_REQUIRED', buildCompletedAt: now },
+    acquisition: { ...(pack.acquisition || {}), profile, status: evidenceReady ? 'EVIDENCE_READY' : 'INPUT_REQUIRED', sourceRegistry: registry, coverage, confidence,
+      discoveryHealth, effectiveness: acquisitionEffectiveness },
+    evidence: { ...(pack.evidence || {}), source: hasDocuments
+      ? 'DISCOVERY_INPUTS_AND_WEBSITE_ACQUISITION_AND_DOCUMENT_INGESTION' : 'DISCOVERY_INPUTS_AND_WEBSITE_ACQUISITION',
+    inputKeys: Object.keys(normalizedInputs), requiredInputKeys: REQUIRED_DISCOVERY_INPUT_KEYS, missingInputKeys,
+    builtAt: now, inputHash, acquisitionProfile: profile,
+    sourceRefs: registry.map(source => source.sourceId), sourceCount: registry.length, coverage, confidence, reviewSummary },
+    revisions: [...(pack.revisions || []), { revisionId: `web-research-${runId}-${phase.toLowerCase()}-${hashDiscoveryValue(contribution).slice(-12)}`,
+      createdAt: now, createdBy: toIdString(actorUserId), reason: `WEB_RESEARCH_${phase}_PUBLISHED`,
+      evidenceHash: hashDiscoveryValue({ sourceRegistry: registry, evidenceObjects }), acquisitionProfile: profile }],
+  }
+}
+
+// Append through the existing audited root/typed/graph owner. The Run owner
+// controls exact replay and phase admission; this owner controls the saved pack.
+export const publishWebResearchEvidence = async ({ actorUserId, scopes, runtimeInstanceId, auditRequest, runId,
+  expectedBinding, expectedBriefHash, contribution, receiptTransaction } = {}) => {
+  const phase = receiptTransaction?.phase
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(runId)
+    || !['SOURCE', 'EVIDENCE'].includes(phase) || !receiptTransaction?.readReplay || !receiptTransaction.before || !receiptTransaction.after
+    || receiptTransaction.contributionHash !== webResearchContributionHash({ phase, contribution })) {
+    webResearchPublicationFailure('PUBLICATION_CONTEXT_INVALID')
+  }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const runtime = await resolveRuntimeInstanceForMutation({ actorUserId, scopes, runtimeInstanceId })
+    await assertFreshPublicResearchPermission({ actorUserId, scopes, runtime, permission: 'VMF_UPDATE' })
+    const replay = await receiptTransaction.readReplay()
+    if (replay) return { replayedReceipt: replay }
+    await assertWebResearchPublicationRevision(runtime, expectedBinding, expectedBriefHash)
+    const previousFrameworkState = cloneValue(runtime.framework_state || {})
+    const pack = previousFrameworkState.evidence_pack || {}
+    const nextPack = buildWebResearchPublicationPack({ pack, contribution, phase, runId, runtime, actorUserId, auditRequest })
+    await assertRuntimeEvidencePackWritable({ frameworkKey: runtime.frameworkKey, value: nextPack })
+    const graph = await rebuildRuntimeIntelligenceGraphForMutation({ actorUserId,
+      buildTrigger: RUNTIME_INTELLIGENCE_GRAPH_BUILD_TRIGGERS.EVIDENCE_UPDATED, runtimeInstance: runtime,
+      previousFrameworkState, nextFrameworkState: { ...previousFrameworkState, evidence_pack: nextPack } })
+    const before = receiptTransaction.before
+    const transaction = { ...receiptTransaction, before: async session => {
+      const existing = await before(session)
+      if (existing) return existing
+      await assertFreshPublicResearchPermission({ actorUserId, scopes, runtime, permission: 'VMF_UPDATE', session })
+      await assertWebResearchPublicationRevision(runtime, expectedBinding, expectedBriefHash, session)
+      return null
+    } }
+    try {
+      return await persistMutationWithAudit({ receiptTransaction: transaction, actorUserId, auditRequest,
+        runtimeInstance: runtime, nextFrameworkState: graph.nextFrameworkState, rebuiltIntelligenceGraph: graph.graph,
+        previousFrameworkState, previousUpdatedBy: runtime.updatedBy,
+        runtimePath: DISCOVERY_EVIDENCE_PACK_PATH, previousValue: pack, nextValue: nextPack,
+        expectedUpdatedAt: runtime.updatedAt, updatedAtBefore: runtime.updatedAt,
+        additionalDiff: { ...graph.auditDiff, webResearchPublication: { runId, phase,
+          contributionHash: transaction.contributionHash, sourceIds: [...new Set([
+            ...contribution.sourceRegistry.map(row => row.sourceId), ...contribution.evidenceObjects.map(row => row.sourceId),
+          ])],
+          evidenceObjectIds: contribution.evidenceObjects.map(row => row.evidenceObjectId) } },
+      })
+    } catch (error) {
+      if (attempt || error.details?.sourceMutationCommitted
+        || error.details?.reason !== RUNTIME_INSTANCE_ERROR_REASONS.RUNTIME_MUTATION_STALE) throw error
+    }
+  }
 }
 
 // Qualification is recorded on the existing evidence owner. Keep every source,

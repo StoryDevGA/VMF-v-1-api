@@ -1,5 +1,6 @@
 import { assertRuntimeEvidenceToMeaningReady, runtimeEvidenceStageDependencies,
   readRuntimeEvidenceToMeaningProviderProjection } from './outcomeRuntimeEvidenceToMeaningService.js'
+import { formatFrameworkGuidanceTimeoutReason } from './openAiOutcomeFrameworkGuidanceProviderAdapter.js'
 import mongoose from 'mongoose'
 
 import {
@@ -34,6 +35,7 @@ import {
   serializeOutcomeQualityStageExecution,
 } from './outcomeQualityStageExecutionService.js'
 import { buildOutcomeFrameworkGuidanceProviderSafeContext } from './outcomeStudioProviderSafeContextService.js'
+import { assertOutcomeFrameworkGuidanceWritingHandoff } from './outcomeQualityStageProviderSafeContextService.js'
 import {
   getRuntimeSectionAccepted,
   isRuntimeSectionObject,
@@ -66,6 +68,7 @@ const RETRYABLE_PROVIDER_FAILURES = new Set([
   'FRAMEWORK_GUIDANCE_PROVIDER_TRANSIENT_FAILURE',
 ])
 const OUTPUT_INVALID_FAILURE = 'FRAMEWORK_GUIDANCE_PROVIDER_OUTPUT_INVALID'
+const WRITING_HANDOFF_REJECTED = 'WRITING_SOURCE_CANDIDATE_REJECTED'
 const REPAIRED_OUTPUT_PROVIDER_CONFIG_VERSIONS = new Set([
   OUTCOME_FRAMEWORK_GUIDANCE_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V2,
   OUTCOME_FRAMEWORK_GUIDANCE_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V3_BACKGROUND,
@@ -532,7 +535,10 @@ const persistProviderFailure = async ({
     status: OUTCOME_QUALITY_STAGE_STATUSES.FAILED,
     failure: {
       failureCode: failureReason,
-      safeReason: 'The governed framework and guidance provider did not complete this attempt.',
+      safeReason: formatFrameworkGuidanceTimeoutReason(error)
+        || (failureReason === OUTPUT_INVALID_FAILURE && error.details.handoff === WRITING_HANDOFF_REJECTED
+          ? 'Generated Framework Guidance did not pass the Writing handoff checks.' : '')
+        || 'The governed framework and guidance provider did not complete this attempt.',
       retryable: RETRYABLE_PROVIDER_FAILURES.has(failureReason),
     },
     executionIdentity: {
@@ -695,8 +701,17 @@ export const executeOutcomeFrameworkGuidance = async ({
       },
       deps: {
         executionMode: 'LIVE_TEST',
-        providerAdapter: evidenceToMeaning
-          ? (args) => providerAdapter({ ...args, evidenceToMeaning }) : providerAdapter,
+        providerAdapter: async (args) => {
+          const result = await providerAdapter(evidenceToMeaning ? { ...args, evidenceToMeaning } : args)
+          try {
+            assertOutcomeFrameworkGuidanceWritingHandoff(result?.output)
+          } catch {
+            throw appError(422, 'OUTCOME_FRAMEWORK_GUIDANCE_PROVIDER_FAILED',
+              'Generated Framework Guidance did not pass the Writing handoff checks.',
+              { reason: OUTPUT_INVALID_FAILURE, handoff: WRITING_HANDOFF_REJECTED })
+          }
+          return result
+        },
         providerDescriptor,
         providerInput,
         resolveKnowledgeBinding: async () => knowledgeFacade,

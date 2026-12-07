@@ -242,6 +242,35 @@ describe('package-declared reasoning artefact runtime contract', () => {
     expect(value.value).toBe(`"${'é'.repeat(2041)}${bytes === 4097 ? 'x' : ''}`)
   })
 
+  test('CUSTOM integer-only output remains schema-valid without claiming source-backed readiness', async () => {
+    const frameworkPackage = packageWith([{ ...declaration('count'), schema: {
+      type: 'object', additionalProperties: false, required: ['count'], properties: { count: { type: 'integer' } },
+    } }], 'CUSTOM')
+    const declarations = validateReasoningArtefactDeclarations({ frameworkPackage })
+    const providerAdapter = jest.fn().mockResolvedValue({ output: { count: { count: 1 } }, metadata: {} })
+    const result = await buildReasonedGeneratedSection({ actionKey: 'GENERATE_SECTION', frameworkPackage,
+      frameworkState: {}, generatedAt: context.generatedAt, input: 'Count supplied items.',
+      providerRuntime: { status: { configured: true }, providerAdapter },
+      runtimeInstance: { packageKey: frameworkPackage.packageKey, packageVersion: frameworkPackage.version },
+      section: frameworkPackage.sections[0], sectionExecutionContract: {
+        contractVersion: 'section-execution-contract-v1', sectionContractHash: context.sectionContractHash,
+        sectionIdentity: { sectionKey: 'customer-context', runtimePath: frameworkPackage.sections[0].runtimePath },
+        reasoningArtefacts: declarations,
+      } })
+    expect(providerAdapter).toHaveBeenCalledTimes(1)
+    expect(providerAdapter.mock.calls[0][0].allowedEvidenceIds).toEqual([])
+    expect(providerAdapter.mock.calls[0][0].providerContext.evidence).toEqual([])
+    expect(providerAdapter.mock.calls[0][0].providerContext.evidenceQualifications.evidence).toEqual([])
+    expect(providerAdapter.mock.calls[0][0].providerContext).not.toHaveProperty('reasoningCoverage')
+    expect(result.generated.reasoningArtefacts).toEqual({ count: { count: 1 } })
+    expect(result.generated.reasoningArtefactReceipts.count.outputHash).toBeDefined()
+    expect(result.generated.truthEligibility).toMatchObject({ eligible: false, status: 'INSUFFICIENT_EVIDENCE' })
+    expect(result.intelligence.truthEligibility).toEqual(result.generated.truthEligibility)
+    expect(result.generated.supportingEvidenceRefs).toEqual([])
+    expect(result.intelligence.scopedEvidence.sourceRefs).toEqual([])
+    expect(result.generated).not.toHaveProperty('accepted')
+  })
+
   test('rejects malformed, duplicate and conflicting package declarations', () => {
     expect(() => validateReasoningArtefactDeclarations({
       frameworkPackage: packageWith([declaration('riskNarrative'), declaration('riskNarrative')], 'CUSTOM'),
@@ -617,6 +646,7 @@ describe('package-declared reasoning artefact runtime contract', () => {
   })
 
   test('generates VMF v3.1.6 artefacts through the package contract', async () => {
+    const evidenceId = 'evidence_website_000000000001'
     const frameworkPackage = packageWith([
       declaration('fxGxAssessmentSignals'),
       declaration('arlRlReviewChangeRationale'),
@@ -624,8 +654,8 @@ describe('package-declared reasoning artefact runtime contract', () => {
     const declarations = validateReasoningArtefactDeclarations({ frameworkPackage })
     const providerAdapter = jest.fn().mockResolvedValue({
       output: {
-        fxGxAssessmentSignals: { value: 'FX/GX fixture signal.' },
-        arlRlReviewChangeRationale: { value: 'ARL/RL fixture rationale.' },
+        fxGxAssessmentSignals: { value: `FX/GX unit signal [${evidenceId}].` },
+        arlRlReviewChangeRationale: { value: `ARL/RL unit rationale [${evidenceId}].` },
       },
       provider: { providerKey: 'fixture', model: 'fixture-model' },
       metadata: { storedByProvider: false },
@@ -634,7 +664,8 @@ describe('package-declared reasoning artefact runtime contract', () => {
     const result = await buildReasonedGeneratedSection({
       actionKey: 'GENERATE_SECTION',
       frameworkPackage,
-      frameworkState: {},
+      frameworkState: { evidence_pack: { accepted: true, evidenceObjects: [{ evidenceObjectId: evidenceId,
+        sourceId: 'source_unit', reviewStatus: 'ACCEPTED', extractedFact: 'A unit-only admitted source assertion.' }] } },
       generatedAt: context.generatedAt,
       input: 'VMF v3.1.6 Customer Context',
       providerRuntime: { status: { configured: true }, providerAdapter },

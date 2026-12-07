@@ -17,6 +17,7 @@ import {
   targetsSectionCompletenessBinding,
 } from './sectionValidationExecutorService.js'
 import { resolvePackageReasoningArtefacts } from './reasoningArtefactContractService.js'
+import { readSharedRuntimeSupportAssetOwners, runtimeSupportAssetOwnerAllowed } from './runtimeSupportAssetService.js'
 
 export const SECTION_EXECUTION_CONTRACT_VERSION = 'section-execution-contract-v1'
 
@@ -64,6 +65,9 @@ export const resolveRuntimeSupportAssets = async ({ frameworkPackage, runtimeSki
   if (!requiresVmfSectionReasoning({ frameworkPackage, sectionKey, runtimePath })
     && declaredReasoningArtefacts.length === 0) return []
 
+  const assetContext = { sectionKey, runtimePath, packageKey: normalizeToken(frameworkPackage.packageKey),
+    packageVersion: normalizeText(frameworkPackage.version), skillKey: normalizeToken(runtimeSkill.key) }
+  const scopeLabel = `Package "${assetContext.packageKey}" v${assetContext.packageVersion}, skill "${assetContext.skillKey}"`
   const declaredAssets = (runtimeSkill.referenceAssets || [])
     .filter((asset) => asset?.isRuntimeAccessible === true)
     .filter((asset) => asset?.isAdminOnly !== true && asset?.isTestOnly !== true)
@@ -71,31 +75,45 @@ export const resolveRuntimeSupportAssets = async ({ frameworkPackage, runtimeSki
     .map(assetIdentityFromReference)
     .filter(Boolean)
   if (declaredAssets.length === 0) {
+    const correctionHint = 'Verify its active, runtime-accessible support references (excluding admin/test-only references), then validate the package before retrying.'
     throw buildContractError({
       issue: 'RUNTIME_SUPPORT_ASSETS_MISSING',
-      message: 'The dependency-locked Runtime Skill has no executable support assets.',
-      details: { sectionKey, runtimePath },
+      message: `${scopeLabel} has no eligible declared runtime support asset identities. ${correctionHint}`,
+      details: { ...assetContext, assetResolution: 'NO_ELIGIBLE_DECLARED_IDENTITIES',
+        declaredReferenceCount: (runtimeSkill.referenceAssets || []).length, eligibleDeclaredIdentityCount: 0, correctionHint },
     })
   }
 
   const rows = await RuntimeSupportAsset.find({
     packageKey: normalizeToken(frameworkPackage.packageKey),
     packageVersion: normalizeText(frameworkPackage.version),
-    ownerKey: normalizeToken(runtimeSkill.key),
-    ownerType: 'RuntimeSkill',
+    $or: [{ ownerKey: normalizeToken(runtimeSkill.key), ownerType: 'RuntimeSkill' },
+      { ownerType: { $in: ['RuntimeAgent', 'WorkflowPolicy'] } }],
     status: 'ACTIVE',
     runtimeAccessible: true,
   }).select('+content').lean()
+  const matchesIdentity = (row, identity) => identity.assetId
+    ? assetIdForKey(row.assetKey) === identity.assetId : normalizeToken(row.assetKey) === identity.assetKey
+  const relevantRows = rows.filter(row => row.ownerType === 'RuntimeSkill'
+    || declaredAssets.some(identity => matchesIdentity(row, identity)))
+  const sharedOwners = await readSharedRuntimeSupportAssetOwners({ frameworkPackage, assets: relevantRows })
+  const eligibleRows = relevantRows.filter(row => runtimeSupportAssetOwnerAllowed(row, runtimeSkill, sharedOwners))
   const selected = new Map()
   for (const identity of declaredAssets) {
-    const matches = rows.filter((row) => identity.assetId
-      ? assetIdForKey(row.assetKey) === identity.assetId
-      : normalizeToken(row.assetKey) === identity.assetKey)
+    const matches = eligibleRows.filter(row => matchesIdentity(row, identity))
     if (matches.length !== 1) {
+      const missing = matches.length === 0
+      const identifier = identity.assetId || identity.assetKey
+      const identityLabel = `support asset ${identity.assetId ? 'ID' : 'key'} "${identifier}"`
+      const correctionHint = missing
+        ? 'Verify or install the matching active, runtime-accessible asset for this exact package and skill, then validate the package before retrying.'
+        : 'Resolve the ambiguous asset mapping for this exact package and skill, then validate the package before retrying.'
       throw buildContractError({
         issue: 'RUNTIME_SUPPORT_ASSETS_MISSING',
-        message: 'The package-scoped Runtime Skill support asset identity is missing or ambiguous.',
-        details: { sectionKey, runtimePath, ...identity, matchCount: matches.length },
+        message: `${scopeLabel} ${missing ? `has no active, runtime-accessible match for ${identityLabel}` : `has an ambiguous ${identityLabel}`} (${matches.length} matches; ${eligibleRows.length} eligible asset${eligibleRows.length === 1 ? '' : 's'} for this skill). ${correctionHint}`,
+        details: { ...assetContext, ...identity, matchCount: matches.length,
+          assetResolution: missing ? 'MISSING' : 'AMBIGUOUS', eligibleStoredAssetCount: eligibleRows.length,
+          eligibleDeclaredIdentityCount: declaredAssets.length, correctionHint },
       })
     }
     selected.set(normalizeToken(matches[0].assetKey), matches[0])
@@ -117,18 +135,25 @@ export const resolveRuntimeSupportAssets = async ({ frameworkPackage, runtimeSki
     || asset.contentHash !== crypto.createHash('sha256').update(asset.content, 'utf8').digest('hex')
   ))
   if (invalidAsset) {
+    const correctionHint = 'Verify the asset content, recorded hash and byte length, then validate the package before retrying.'
     throw buildContractError({
       issue: 'RUNTIME_SUPPORT_ASSET_HASH_MISMATCH',
-      message: 'A package-scoped Runtime Skill support asset failed integrity verification.',
-      details: { sectionKey, runtimePath, assetKey: invalidAsset.assetKey },
+      message: `${scopeLabel} support asset key "${invalidAsset.assetKey}" failed content integrity checks. ${correctionHint}`,
+      details: { ...assetContext, assetKey: invalidAsset.assetKey, assetResolution: 'HASH_MISMATCH',
+        eligibleStoredAssetCount: eligibleRows.length, eligibleDeclaredIdentityCount: declaredAssets.length, correctionHint },
     })
   }
   const totalBytes = supportAssets.reduce((total, asset) => total + asset.byteLength, 0)
   if (totalBytes < 1 || totalBytes > MAX_RUNTIME_SUPPORT_ASSET_TOTAL_BYTES) {
+    const empty = totalBytes < 1
+    const correctionHint = `Provide ${empty ? 'non-empty ' : ''}support assets within the ${MAX_RUNTIME_SUPPORT_ASSET_TOTAL_BYTES}-byte execution limit for this exact package and skill, then validate the package before retrying.`
     throw buildContractError({
       issue: 'RUNTIME_SUPPORT_ASSETS_OVERSIZED',
-      message: 'The package-scoped Runtime Skill support assets exceed the execution bound.',
-      details: { sectionKey, runtimePath, totalBytes },
+      message: `${scopeLabel} ${empty ? `has empty runtime support assets (${totalBytes} bytes)`
+        : `runtime support assets total ${totalBytes} bytes, exceeding the ${MAX_RUNTIME_SUPPORT_ASSET_TOTAL_BYTES}-byte execution limit`}. ${correctionHint}`,
+      details: { ...assetContext, totalBytes, maxTotalBytes: MAX_RUNTIME_SUPPORT_ASSET_TOTAL_BYTES,
+        assetResolution: empty ? 'EMPTY' : 'OVERSIZED', eligibleStoredAssetCount: eligibleRows.length,
+        eligibleDeclaredIdentityCount: declaredAssets.length, correctionHint },
     })
   }
 

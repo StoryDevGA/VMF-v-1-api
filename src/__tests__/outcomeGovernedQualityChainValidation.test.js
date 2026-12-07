@@ -1,5 +1,5 @@
 import { describe, expect, test } from '@jest/globals'
-import { validateOutcomeGovernedQualityChain } from '../services/outcomeGovernedQualityChainValidationService.js'
+import { validateOutcomeGovernedQualityChain, resolveOutcomeQualityStageRemediationId } from '../services/outcomeGovernedQualityChainValidationService.js'
 import { makeRequestScopedQualityChain, makeRemediatedRequestScopedQualityChain, buildFailure } from './fixtures/outcomeQualityStageFixtures.js'
 
 const requestBinding = {
@@ -9,6 +9,15 @@ const requestBinding = {
 }
 const fixture = () => ({ ...makeRequestScopedQualityChain(requestBinding), requestBinding })
 describe('exact accepted governed quality chain', () => {
+  test('never treats an ordinary or invalid Working Draft composition reference as reviewed adoption', () => {
+    const ordinary = { stageKey: 'WORKING_DRAFT', status: 'SUCCEEDED', executionIdentity: { executionMode: 'LIVE_TEST' },
+      outputSnapshot: { compositionRevision: { arlStageExecutionId: 'unrelated' } } }
+    expect(resolveOutcomeQualityStageRemediationId(ordinary, new Map())).toBe('')
+    expect(() => resolveOutcomeQualityStageRemediationId({ ...ordinary,
+      executionIdentity: { executionMode: 'REVIEWED_PREVIEW_ADOPTION', reviewedPreviewAdoption: {} } }, new Map())).toThrow()
+    expect(resolveOutcomeQualityStageRemediationId({ ...ordinary,
+      outputSnapshot: { remediationSourceStageExecutionId: 'existing-owned-reference' } }, new Map())).toBe('existing-owned-reference')
+  })
   test('recomputes the real canonical chain without mutating its source history', () => {
     const input = fixture()
     const before = JSON.stringify(input)

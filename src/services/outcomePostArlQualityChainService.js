@@ -1,5 +1,9 @@
 import { buildDecisionLedCommercialExpressionSection, OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeDecisionLedCommercialExpressionProfile.js'
 import mongoose from 'mongoose'
+import { isRlTransportReviewLineage, assertRlTransportReviewReceipt, verifyRlTransportReviewRecords, verifyOutcomeRlRenderAuditSubmission } from './outcomeRlTransportReviewContract.js'
+import { NATIVE_EXPRESSION_PROFILE_VERSION, NATIVE_EXPRESSION_PROFILE_VERSIONS, NATIVE_EXPRESSION_REFINEMENT_PROFILE_VERSION, NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION, NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION, NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION, NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION, NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION, NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION, NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION, NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION, NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION,
+  buildNativeExpressionSection, buildNativeExpressionTitle } from '../utils/outcomeNativeExpressionProfile.js'
+import { assertNativeWorkingDraftWitness, assertNativeStageWitness, nativeWorkingDraftRole } from './outcomeNativeSourceAssertionContract.js'
 import { loadOutcomeKnowledgePackVersionContent } from './outcomeKnowledgePackRegistryService.js'
 import { buildCommercialStyleValidationReceipt } from './commercialOutputReviewContract.js'
 
@@ -15,6 +19,7 @@ import {
 } from '../constants/outcomeGovernedQuality.js'
 import {
   GovernedRuntimeArtifact,
+  GovernedReasoningExecution,
   OutcomeKnowledgeCompositionPlan,
   OutcomeQualityStageExecution,
   RuntimeInstance,
@@ -95,6 +100,7 @@ const readBoundState = async ({ actorUserId, expectedPlanFingerprint, planRecord
     OutcomeQualityStageExecution: deps.OutcomeQualityStageExecution || OutcomeQualityStageExecution,
     RuntimeInstance: deps.RuntimeInstance || RuntimeInstance,
     GovernedRuntimeArtifact: deps.GovernedRuntimeArtifact || GovernedRuntimeArtifact,
+    GovernedReasoningExecution: deps.GovernedReasoningExecution || GovernedReasoningExecution,
   }
   const [selectedPlan, latestPlan, runtime] = await Promise.all([
     execQuery(models.OutcomeKnowledgeCompositionPlan.findOne({ _id: planRecordId, runtimeInstanceId, ...planScope(requestBinding) })),
@@ -151,6 +157,7 @@ const buildNarrativeSourceReferences = ({ plan, draft, arl }) => {
   if (ledger === undefined && input?.evidenceToMeaning?.contractVersion !== 'evidence-to-draft-provider.v2') return null
   try {
     const projection = readRuntimeEvidenceToMeaningProviderProjection(plan)
+    if (projection?.mode === 'NATIVE_SOURCE_ASSERTIONS') assertNativeWorkingDraftWitness(input.evidenceToMeaning, draft.outputSnapshot)
     if (!ledger || projection?.contractVersion !== 'evidence-to-draft-provider.v2'
       || input?.evidenceToMeaning?.contractVersion !== projection.contractVersion
       || ['contractId', 'contractHash', 'projectionHash'].some((key) => ledger[key] !== projection[key]
@@ -161,6 +168,13 @@ const buildNarrativeSourceReferences = ({ plan, draft, arl }) => {
     const expected = { version: 'working-draft-reference-ledger.v1', contractId: projection.contractId,
       contractHash: projection.contractHash, projectionHash: projection.projectionHash, claims,
       targetSectionKeys: [...new Set(claims.flatMap((claim) => claim.targetSectionKeys))].sort() }
+    const adoption = input.evidenceToMeaning?.nativeSourceOutput?.adoption
+    if (adoption) {
+      if (input.evidenceToMeaning.nativeSourceOutput.contractVersion !== 'native-working-draft-output.v3') throw new Error('adoption witness')
+      expected.version = 'working-draft-reference-ledger.v2'
+      expected.retainedOnly = { claimKey: adoption.omittedClaimKey, decisionKey: adoption.omittedDecisionKey,
+        reviewExecutionId: adoption.reviewExecutionId, reviewedCandidateSha256: adoption.reviewedCandidateSha256 }
+    }
     if (hashOutcomeQualityStageValue(ledger) !== hashOutcomeQualityStageValue({ ...expected,
       fingerprint: hashOutcomeQualityStageValue(expected) })) throw new Error('ledger')
     const locked = plan.payload.lockedTruth
@@ -184,6 +198,11 @@ const buildNarrativeSourceReferences = ({ plan, draft, arl }) => {
     if (!Array.isArray(sections) || new Set(sections.map((section) => section.sectionKey)).size !== sections.length) throw new Error('sections')
     const result = new Map()
     for (const section of sections) {
+      if (['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWorkingDraftRole(projection, section.sectionKey))) {
+        if (section.claims?.length !== 0 || section.truthReferences?.length !== 0) throw new Error('native context references')
+        result.set(section.sectionKey, [])
+        continue
+      }
       if (!ledger.targetSectionKeys.includes(section.sectionKey) || !Array.isArray(section.claims) || !section.claims.length
         || new Set(section.claims.map((claim) => claim.claimKey)).size !== section.claims.length) throw new Error('section claims')
       const admitted = section.claims.map((claim) => {
@@ -199,7 +218,7 @@ const buildNarrativeSourceReferences = ({ plan, draft, arl }) => {
       }))
       result.set(section.sectionKey, [...new Set(references)].sort())
     }
-    if (ledger.claims.some((claim) => claim.targetSectionKeys.some((key) =>
+    if (ledger.claims.filter(claim => claim.claimKey !== adoption?.omittedClaimKey).some((claim) => claim.targetSectionKeys.some((key) =>
       sections.filter((section) => section.sectionKey === key).flatMap((section) => section.claims)
         .filter((row) => row.claimKey === claim.claimKey).length !== 1))
       || !sameReferences([...new Set([...result.values()].flat())], rows.map((row) => row.sectionKey))
@@ -247,8 +266,10 @@ export const buildOutcomeNarrativePlanOutput = ({ plan, arlStage, workingDraftSt
     throw fail('ARL review history is not eligible for the exact Working Draft.')
   }
   const sourceReferences = buildNarrativeSourceReferences({ plan, draft, arl })
+  const native = Boolean(plan.payload.evidenceToMeaning
+    && readRuntimeEvidenceToMeaningProviderProjection(plan)?.mode === 'NATIVE_SOURCE_ASSERTIONS')
   const sections = (draft.outputSnapshot?.sections || []).map((section, index) => {
-    const keyMessages = [section.content, ...(section.claims || []).map((claim) => claim.statement)]
+    const keyMessages = native ? [section.content] : [section.content, ...(section.claims || []).map((claim) => claim.statement)]
       .flatMap((message) => splitNarrativeMessage(message))
     if (keyMessages.length < 1 || keyMessages.length > 30) {
       throw fail('Working Draft content cannot be represented by the bounded Narrative Plan.', {
@@ -259,7 +280,8 @@ export const buildOutcomeNarrativePlanOutput = ({ plan, arlStage, workingDraftSt
       order: index + 1,
       sectionKey: lower(section.sectionKey),
       heading: text(section.title),
-      purpose: `Present the approved ${text(section.title).toLowerCase()} meaning for executive decision use.`,
+      purpose: native ? `Present the recorded ${text(section.title).toLowerCase()} drafting context with its source limitations.`
+        : `Present the approved ${text(section.title).toLowerCase()} meaning for executive decision use.`,
       keyMessages,
       truthReferences: sourceReferences ? sourceReferences.get(section.sectionKey) : [...section.truthReferences].map(lower),
       qualification: [...(section.assumptions || []), ...(section.gaps || [])].join(' '),
@@ -329,19 +351,167 @@ export const buildOutcomeShapedCandidateRevisionOutput = ({
   title,
 }) => {
   const commercial = [OUTCOME_COMMERCIAL_EXPRESSION_PROFILE_VERSION, OUTCOME_COMMERCIAL_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION, OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION].includes(expressionProfileVersion)
-  const explicitProfile = commercial || [OUTCOME_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_PRESENTATION_EXPRESSION_PROFILE_VERSION, OUTCOME_STRUCTURED_EXPRESSION_PROFILE_VERSION].includes(expressionProfileVersion)
+  const nativeExpression = NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(expressionProfileVersion)
+  const projection = nativeExpression ? readRuntimeEvidenceToMeaningProviderProjection(plan) : null
+  const explicitProfile = nativeExpression || commercial || [OUTCOME_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_PRESENTATION_EXPRESSION_PROFILE_VERSION, OUTCOME_STRUCTURED_EXPRESSION_PROFILE_VERSION].includes(expressionProfileVersion)
   if (expressionProfileVersion !== undefined && !explicitProfile) {
     throw fail('Expression-only remediation profile is invalid.')
   }
   const narrativePlan = toPlain(narrativePlanStage)
   const prior = toPlain(priorCandidateStage)
-  const revisionTitle = explicitProfile
+  const revisionTitle = nativeExpression ? buildNativeExpressionTitle(projection, { profileVersion: expressionProfileVersion }) : explicitProfile
     ? prior?.outputSnapshot?.title : title
   if (explicitProfile
     && title !== undefined && title !== revisionTitle) throw fail('Expression-only remediation cannot change the saved title.')
   const failedRl = toPlain(failedRlStage)
   const artifact = toPlain(rlArtifact)
   const artifactOutput = artifact?.generatedOutput
+  if (expressionProfileVersion === NATIVE_EXPRESSION_PROFILE_VERSION
+    && (prior?.inputSnapshot?.evidenceToMeaning?.nativeStageOutput?.contractVersion !== 'native-review-chain-output.v3'
+    || !failedRl?.executionIdentity?.rlTransportReview || failedRl.attemptNumber !== 2)) {
+    throw fail('Native expression revision requires its exact failed transport review and adopted source.')
+  }
+  if ([NATIVE_EXPRESSION_REFINEMENT_PROFILE_VERSION, NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION, NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION, NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION, NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION, NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION, NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION, NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION, NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION, NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION].includes(expressionProfileVersion)) {
+    const priorProfile = expressionProfileVersion === NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION : expressionProfileVersion === NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION
+      ? NATIVE_EXPRESSION_REFINEMENT_PROFILE_VERSION : NATIVE_EXPRESSION_PROFILE_VERSION
+    if (prior?.outputSnapshot?.expressionProfileVersion !== priorProfile
+      || prior?.inputSnapshot?.evidenceToMeaning?.nativeStageOutput?.contractVersion !== 'native-review-chain-output.v4'
+      || prior.inputSnapshot.evidenceToMeaning.nativeStageOutput.expression?.profileVersion !== priorProfile
+      || prior.inputSnapshot.evidenceToMeaning.nativeWorkingDraftBasis?.witness?.contractVersion !== 'native-working-draft-output.v3'
+      || hashOutcomeQualityStageValue(prior.inputSnapshot.evidenceToMeaning.nativeWorkingDraftBasis)
+        !== hashOutcomeQualityStageValue(narrativePlan?.inputSnapshot?.evidenceToMeaning?.nativeWorkingDraftBasis)) {
+      throw fail('Native expression refinement requires its exact first expression and unchanged meaning basis.')
+    }
+    assertNativeStageWitness(prior.inputSnapshot.evidenceToMeaning, prior.outputSnapshot)
+    if (expressionProfileVersion === NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION) {
+      const receipt = assertRlTransportReviewReceipt(failedRl?.executionIdentity?.rlTransportReview)
+      if (failedRl.attemptNumber !== 6 || receipt.contractVersion !== 'rl-render-audit-review.v1'
+        || receipt.sourceOutputFingerprint !== prior.outputFingerprint) {
+        throw fail('Native presentation revision requires its exact failed audit-view review.')
+      }
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION
+      && (failedRl.attemptNumber !== 7 || failedRl.executionIdentity?.rlTransportReview
+        || artifact?.safeJson?.metadata?.auditProjectionVersion !== 'rl-render-audit-projection.v2')) {
+      throw fail('Native surface revision requires its exact failed native presentation review.')
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION
+      && (failedRl.attemptNumber !== 8 || failedRl.executionIdentity?.rlTransportReview
+        || artifact?.safeJson?.metadata?.renderedSurfaceProjectionReceipt?.contractVersion !== 'rl-rendered-customer-surface.v1')) {
+      throw fail('Scoped native surface revision requires its exact failed customer-surface review.')
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION) {
+      const receipt = assertRlTransportReviewReceipt(failedRl?.executionIdentity?.rlTransportReview)
+      if (failedRl.attemptNumber !== 11 || receipt.contractVersion !== 'rl-rendered-outline-review.v1'
+        || receipt.sourceOutputFingerprint !== prior.outputFingerprint
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-plain-rendered-outline.v1') {
+        throw fail('Native navigation revision requires its exact failed renderer-outline review.')
+      }
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION) {
+      const receipt = assertRlTransportReviewReceipt(failedRl?.executionIdentity?.rlTransportReview)
+      if (failedRl.attemptNumber !== 13 || receipt.contractVersion !== 'rl-approved-meaning-review.v1'
+        || receipt.sourceOutputFingerprint !== prior.outputFingerprint
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-approved-meaning-rendered.v1') {
+        throw fail('Native accessibility revision requires its exact failed approved-meaning review.')
+      }
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION
+      && (failedRl.attemptNumber !== 14 || failedRl.executionIdentity?.rlTransportReview
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-approved-meaning-rendered.v1'
+        || artifact?.safeJson?.metadata?.renderedSurfaceProjectionReceipt?.contractVersion !== 'rl-rendered-customer-surface.v4'
+        || artifact?.safeJson?.metadata?.rendererFactsReceipt?.contractVersion !== 'safe-markdown-outline-facts.v2')) {
+      throw fail('Native document heading revision requires its exact failed accessibility review.')
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION) {
+      const receipt = assertRlTransportReviewReceipt(failedRl?.executionIdentity?.rlTransportReview)
+      if (failedRl.attemptNumber !== 16 || receipt.contractVersion !== 'rl-requirement-applicability-review.v1'
+        || receipt.sourceOutputFingerprint !== prior.outputFingerprint
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-requirement-applicability.v1') {
+        throw fail('Native section alignment requires its exact failed requirement-applicability review.')
+      }
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION
+      && (failedRl.attemptNumber !== 17 || failedRl.executionIdentity?.rlTransportReview
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-requirement-applicability.v1'
+        || artifact?.safeJson?.metadata?.renderedSurfaceProjectionReceipt?.contractVersion !== 'rl-rendered-customer-surface.v6'
+        || artifact?.safeJson?.metadata?.rendererFactsReceipt?.contractVersion !== 'safe-markdown-outline-facts.v3')) {
+      throw fail('Native portable quotations require their exact failed section-alignment review.')
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION
+      && (failedRl.attemptNumber !== 18 || failedRl.executionIdentity?.rlTransportReview
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-requirement-applicability.v1'
+        || artifact?.safeJson?.metadata?.renderedSurfaceProjectionReceipt?.contractVersion !== 'rl-rendered-customer-surface.v7'
+        || artifact?.safeJson?.metadata?.rendererFactsReceipt?.contractVersion !== 'safe-markdown-outline-facts.v4')) {
+      throw fail('Native visible quotations require their exact failed portable-quotation review.')
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION
+      && (failedRl.attemptNumber !== 19 || failedRl.executionIdentity?.rlTransportReview
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-visible-quotation-review.v1'
+        || artifact?.safeJson?.metadata?.renderedSurfaceProjectionReceipt?.contractVersion !== 'rl-rendered-customer-surface.v8'
+        || artifact?.safeJson?.metadata?.rendererFactsReceipt?.contractVersion !== 'safe-markdown-outline-facts.v4')) {
+      throw fail('Native quotation spacing notes require their exact failed visible-quotation review.')
+    }
+    if (expressionProfileVersion === NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION
+      && (failedRl.attemptNumber !== 20 || failedRl.executionIdentity?.rlTransportReview
+        || failedRl.attemptFingerprint !== '3a6c4b274579e84ee30155b7bbc310694ecf69fab1e31dbd0ef2b3dfbfea3f42'
+        || prior.outputFingerprint !== '0fdc5ed47804fd51d069deb804b7c9f553857c77c4166e4ce2a8de5240f93b51'
+        || artifact?.safeJson?.metadata?.transportVersion !== 'rl-visible-quotation-review.v1'
+        || artifact?.safeJson?.metadata?.renderedSurfaceProjectionReceipt?.contractVersion !== 'rl-rendered-customer-surface.v8'
+        || artifact?.safeJson?.metadata?.rendererFactsReceipt?.contractVersion !== 'safe-markdown-outline-facts.v4')) {
+      throw fail('Native qualified answer copies require their exact failed spacing-note review.')
+    }
+  }
+  if (expressionProfileVersion === NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION
+    && (failedRl.attemptNumber !== 21 || failedRl.executionIdentity?.rlTransportReview
+      || failedRl.attemptFingerprint !== '653865f4b1c3a5a7bdf7e74654f134a463ef78cf200da6a8aa4a9e5831f8afec'
+      || prior.outputFingerprint !== 'b45583b4faa354997a6a437ed536b2117a205eb1e24327f794f3109b8e5fab45'
+      || artifact?.safeJson?.metadata?.transportVersion !== 'rl-visible-quotation-review.v1'
+      || artifact?.safeJson?.metadata?.renderedSurfaceProjectionReceipt?.contractVersion !== 'rl-rendered-customer-surface.v9'
+      || artifact?.safeJson?.metadata?.rendererFactsReceipt?.contractVersion !== 'safe-markdown-outline-facts.v4')) {
+    throw fail('Native labelled quotation notes require their exact failed qualified-answer review.')
+  }
+  if (expressionProfileVersion === NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION
+    && (failedRl.attemptNumber !== 23
+      || failedRl.executionIdentity?.rlTransportReview?.contractVersion !== 'rl-schema-title-review.v1'
+      || failedRl.stageExecutionId !== 'outcome_quality_stage_52a0278a-715b-4f24-bb27-505695c335d4'
+      || failedRl.attemptFingerprint !== 'defead9f2003f269f058f668d2187eaf2605d366c73ecd782b758cbf1d981315'
+      || prior.outputFingerprint !== '13e05862662fa747a283562ffb022f3624bb5a0e1a6eb1ec45b905c8414495dd'
+      || artifact?.safeJson?.metadata?.transportVersion !== 'rl-visible-quotation-review.v1'
+      || artifact?.safeJson?.metadata?.applicabilityReviewVersion !== 'rl-requirement-applicability.v2')) {
+    throw fail('Native quotation lead-ins require their exact failed schema-title review.')
+  }
+  if (expressionProfileVersion === NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION
+    && (failedRl.attemptNumber !== 24 || failedRl.executionIdentity?.rlTransportReview
+      || failedRl.stageExecutionId !== 'outcome_quality_stage_72193893-1441-45c0-b920-65f8eb4ef8c7'
+      || failedRl.attemptFingerprint !== '1f6c06f217a3107aecfcc8f59a7c6b1d4178035edc4b473b518f590ab0522336'
+      || prior.outputFingerprint !== 'e53a7c9123d42595b26746e4d51f57390a6995183795c61bddb9f766768fe40b'
+      || artifact?.safeJson?.metadata?.transportVersion !== 'rl-visible-quotation-review.v1'
+      || artifact?.safeJson?.metadata?.applicabilityReviewVersion !== 'rl-requirement-applicability.v2')) {
+    throw fail('Native contextual citations require their exact failed quotation lead-in review.')
+  }
+  if (expressionProfileVersion === NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION
+    && (failedRl.attemptNumber !== 27 || failedRl.executionIdentity?.rlTransportReview?.contractVersion !== 'rl-reasoning-review.v1'
+      || failedRl.stageExecutionId !== 'outcome_quality_stage_6f0c0830-6ea0-45d1-82bd-f5578c527a91'
+      || failedRl.attemptFingerprint !== 'bf05b6d5abf87c3d2ee3c815eecf0c0574f3c8278e71b1cba0aab71ec1cab0fe'
+      || prior.outputFingerprint !== '69d8845bc42ee3c2235bbdea8de9fce1e8c102575b15b6f741e562f4062b69a3'
+      || artifact?.safeJson?.metadata?.applicabilityReviewVersion !== 'rl-requirement-applicability.v3')) {
+    throw fail('Native evidence locations require their exact failed low-reasoning review.')
+  }
   const rlFindings = artifactOutput?.findings
   const findingDimensions = Array.isArray(rlFindings)
     ? rlFindings.map((finding) => text(finding?.dimension).toUpperCase())
@@ -390,7 +560,7 @@ export const buildOutcomeShapedCandidateRevisionOutput = ({
     ...(commercial ? { outputContract: buildCommercialOutputContract({ plan }), diagramApplicability: getCommercialDiagramApplicability(output.sections) } : {}),
     title: text(revisionTitle),
     sections: output.sections.map((section, index) => {
-      const expression = commercial
+      const expression = nativeExpression ? buildNativeExpressionSection(section, { projection, profileVersion: expressionProfileVersion }) : commercial
         ? (expressionProfileVersion === OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION
           ? buildDecisionLedCommercialExpressionSection(section, { sections: output.sections })
           : expressionProfileVersion === OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION
@@ -474,14 +644,21 @@ const persistStage = async ({
   ])
   const sourceStage = assertSource({ plan, runtimeInstanceId, source: sourceRecord, stageKey })
   const freshRlReview = stageKey === OUTCOME_QUALITY_STAGES.RENDERED_EXPRESSION_RL
-    && existing?.status === OUTCOME_QUALITY_STAGE_STATUSES.FAILED
+    && (isRlTransportReviewLineage({ receipt: executionIdentity?.rlTransportReview, latest: existing, source: sourceStage })
+    || (existing?.status === OUTCOME_QUALITY_STAGE_STATUSES.FAILED
     && existing?.failure?.failureCode === 'RENDERED_EXPRESSION_RL_REQUIRED_CHANGE'
     && sourceStage?.outputSnapshot?.revisionScope === 'EXPRESSION_ONLY'
     && sourceStage?.outputSnapshot?.remediationSourceStageExecutionId === existing.stageExecutionId
-    && lower(sourceStage?.outputSnapshot?.remediationSourceAttemptFingerprint) === lower(existing.attemptFingerprint)
+    && lower(sourceStage?.outputSnapshot?.remediationSourceAttemptFingerprint) === lower(existing.attemptFingerprint)))
   if (existing) {
+    const sameNarrativeRevision = stageKey === 'OUTPUT_SHAPING'
+      && NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(existing.outputSnapshot?.expressionProfileVersion)
+      && existing.outputSnapshot?.narrativePlanStageExecutionId === sourceStage.stageExecutionId
+      && existing.outputSnapshot.narrativePlanOutputFingerprint === sourceStage.outputFingerprint
+      && hashOutcomeQualityStageValue(existing.outputSnapshot) === existing.outputFingerprint
+    if (sameNarrativeRevision) assertNativeStageWitness(existing.inputSnapshot.evidenceToMeaning, existing.outputSnapshot)
     if (!freshRlReview && (existing.status !== OUTCOME_QUALITY_STAGE_STATUSES.SUCCEEDED
-      || existing.predecessorStageExecutionId !== sourceStage.stageExecutionId)) {
+      || (existing.predecessorStageExecutionId !== sourceStage.stageExecutionId && !sameNarrativeRevision))) {
       throw fail('Existing post-ARL stage history is not reusable.', { stageKey })
     }
     if (!freshRlReview) return { idempotent: true, stage: serializeOutcomeQualityStageExecution(existing) }
@@ -604,14 +781,32 @@ export const createOutcomeShapedCandidateRevision = async (args = {}) => {
     }),
   ])
   const artifactId = text(failedRlStage?.executionIdentity?.grrRuntimeArtifactId)
+  if (NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(args.expressionProfileVersion)
+    && (!args.expectedFailedRlFingerprint || args.expectedFailedRlFingerprint !== failedRlStage?.attemptFingerprint)) {
+    throw fail('The native expression revision review changed.')
+  }
   const executionId = text(failedRlStage?.executionIdentity?.grrExecutionId)
   const artifact = artifactId && executionId
     ? await execQuery(bound.models.GovernedRuntimeArtifact.findOne({
+        tenantId: bound.plan.tenantId, customerId: bound.plan.customerId,
         runtimeInstanceId: args.runtimeInstanceId,
         runtimeArtifactId: artifactId,
         executionId,
       }))
     : null
+  if ([NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION, NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION, NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION, NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION].includes(args.expressionProfileVersion)) {
+    const receipt = assertRlTransportReviewReceipt(failedRlStage?.executionIdentity?.rlTransportReview)
+    const previousReview = await execQuery(bound.models.OutcomeQualityStageExecution.findOne({
+      tenantId: bound.plan.tenantId, customerId: bound.plan.customerId, runtimeInstanceId: args.runtimeInstanceId,
+      planId: bound.plan.planId, ...stageScope(args.requestBinding), stageExecutionId: receipt.failedStageExecutionId,
+    }))
+    await verifyRlTransportReviewRecords({ receipt, latest: previousReview, source: priorCandidateStage,
+      plan: bound.plan, identity: failedRlStage.executionIdentity, models: bound.models })
+  }
+  if ([NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION, NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION, NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION, NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION, NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION].includes(args.expressionProfileVersion)) {
+    await verifyOutcomeRlRenderAuditSubmission({ source: priorCandidateStage, plan: bound.plan,
+      identity: failedRlStage?.executionIdentity, models: bound.models })
+  }
   const output = buildOutcomeShapedCandidateRevisionOutput({
     styleSource,
     expressionProfileVersion: args.expressionProfileVersion,

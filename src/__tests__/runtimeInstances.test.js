@@ -10,10 +10,13 @@ import { buildKnowledgePackRelationshipChecksum } from '../services/knowledgePac
 import {
   COMMERCIAL_STRATEGY_DECISION_PAPER_OUTPUT_TYPE_KEY,
 } from '../constants/outcomeCommercialStrategyDecisionPaper.js'
+import { OUTCOME_ARL_MEANING_REVIEW_SCHEMA_VERSION } from '../constants/outcomeGovernedQuality.js'
 
 const moduleRequire = createRequire(import.meta.url)
 let sectionReasoningResultTransform = null
 let sectionReasoningProviderBoundary = null
+let outcomeLocalTraceFixture
+let outcomeLocalTraceEnabled = false
 const { createCanvas } = moduleRequire('@napi-rs/canvas')
 
 beforeAll(() => {
@@ -375,10 +378,15 @@ const RICH_PROFILE_DIFFERENTIATION_WEBSITE_HTML = `
     </head>
     <body>
       <h1>Governed proposal platform</h1>
+      <h2>Captured section 1</h2>
       <p>Implementation services help sales teams launch managed value narrative delivery across enterprise buying teams.</p>
+      <h2>Captured section 2</h2>
       <p>Customer case studies show buyers reduced proposal effort by 35 percent after adopting Acme.</p>
+      <h2>Captured section 3</h2>
       <p>ROI analysis reports 22 percent cost savings and faster revenue productivity for commercial teams.</p>
+      <h2>Captured section 4</h2>
       <p>Unique certified narrative controls create differentiated buyer messaging without ungoverned claims.</p>
+      <h2>Captured section 5</h2>
       <p>Executive stakeholders use Acme decision evidence to align sales, finance, and delivery.</p>
     </body>
   </html>
@@ -669,10 +677,11 @@ const makeRuntimeInstance = (overrides = {}) => ({
   ...overrides,
 })
 
-const makeLegacyRendererRuntimeInstance = (overrides = {}) => makeRuntimeInstance({
-  stateVersion: '',
-  ...overrides,
-})
+const makeLegacyRendererRuntimeInstance = (overrides = {}) => {
+  const runtime = makeRuntimeInstance(overrides)
+  if (!Object.hasOwn(overrides, 'stateVersion')) delete runtime.stateVersion
+  return runtime
+}
 
 const makeRuntimeInstanceDocument = (overrides = {}) => {
   const document = {
@@ -2027,6 +2036,8 @@ let RuntimeOutputRequest
 let RuntimeGraphRelationship
 let GovernedReasoningExecution
 let GovernedRuntimeArtifact
+let OutcomeQualityStageExecution
+let OutcomeKnowledgeCompositionPlan
 let TruthSignature
 let OutcomeAsset
 let OutcomeAssetVersion
@@ -2234,7 +2245,10 @@ beforeAll(async () => {
     ACQUISITION_TRANSACTION_OPTIONS: Object.freeze({ timeoutMS: 6000, maxCommitTimeMS: 2000,
       readConcern: Object.freeze({ level: 'snapshot' }), writeConcern: Object.freeze({ w: 'majority' }) }),
     cancelAcquisitionRun: jest.fn(() => { throw new Error('UNEXPECTED_ACQUISITION_FIXTURE_CALL') }),
-    assertAcquisitionResearchConfigurationCurrent: jest.fn(() => { throw new Error('UNEXPECTED_ACQUISITION_FIXTURE_CALL') }),
+    assertAcquisitionResearchConfigurationCurrent: jest.fn(context => {
+      if (context == null) return
+      throw new Error('UNEXPECTED_ACQUISITION_FIXTURE_CALL')
+    }),
     replayRegisteredProviderFreeSearchRequest: jest.fn(() => { throw new Error('UNEXPECTED_ACQUISITION_FIXTURE_CALL') }),
     recordProviderFreeTavilyReceipt: jest.fn(() => { throw new Error('UNEXPECTED_ACQUISITION_FIXTURE_CALL') }),
     replayPublicResearchRequest: jest.fn(() => { throw new Error('UNEXPECTED_ACQUISITION_FIXTURE_CALL') }),
@@ -2262,6 +2276,19 @@ beforeAll(async () => {
   }))
 
   const realSectionReasoning = await import('../services/runtimeSectionReasoningService.js')
+  const realSectionProviderConfig = await import('../config/runtimeSectionReasoningProvider.js')
+  await jest.unstable_mockModule('../config/runtimeSectionReasoningProvider.js', () => ({
+    ...realSectionProviderConfig,
+    buildRuntimeSectionReasoningProviderRuntime: (...args) => sectionReasoningProviderBoundary
+      || realSectionProviderConfig.buildRuntimeSectionReasoningProviderRuntime(...args),
+  }))
+  const realOutcomeTrace = await import('../services/outcomeDevelopmentTraceService.js')
+  // Feature dependency fixture only: auth keeps its existing test environment.
+  outcomeLocalTraceFixture = realOutcomeTrace.createOutcomeDevelopmentTrace({ enabled: () => outcomeLocalTraceEnabled })
+  await jest.unstable_mockModule('../services/outcomeDevelopmentTraceService.js', () => ({
+    ...realOutcomeTrace, runOutcomeDevelopmentTrace: outcomeLocalTraceFixture.run,
+    observeOutcomeDevelopmentCheckpoint: outcomeLocalTraceFixture.span, readOutcomeDevelopmentTrace: outcomeLocalTraceFixture.read,
+  }))
   await jest.unstable_mockModule('../services/runtimeSectionReasoningService.js', () => ({
     ...realSectionReasoning,
     buildReasonedGeneratedSection: async (args) => {
@@ -2292,6 +2319,8 @@ beforeAll(async () => {
   RuntimeGraphRelationship = models.RuntimeGraphRelationship
   GovernedReasoningExecution = models.GovernedReasoningExecution
   GovernedRuntimeArtifact = models.GovernedRuntimeArtifact
+  OutcomeQualityStageExecution = models.OutcomeQualityStageExecution
+  OutcomeKnowledgeCompositionPlan = models.OutcomeKnowledgeCompositionPlan
   TruthSignature = models.TruthSignature
   OutcomeAsset = models.OutcomeAsset
   OutcomeAssetVersion = models.OutcomeAssetVersion
@@ -2410,7 +2439,12 @@ beforeEach(async () => {
   UIContract.findOne = jest.fn().mockReturnValue(buildLeanQuery(null))
   WorkflowPolicy.find = jest.fn().mockReturnValue(buildLeanQuery([]))
   RuntimeInstance.prototype.save = jest.fn(async function save() { return this })
-  RuntimeInstance.aggregate = jest.fn().mockResolvedValue([makeRuntimeInstance()])
+  RuntimeInstance.aggregate = jest.fn(() => {
+    const rows = [makeRuntimeInstance()]
+    const query = { session: jest.fn(() => query), option: jest.fn(() => query),
+      then: (resolve, reject) => Promise.resolve(rows).then(resolve, reject) }
+    return query
+  })
   RuntimeInstance.find = jest.fn().mockReturnValue(buildRuntimeInstanceFindChain([makeRuntimeInstance()]))
   RuntimeInstance.findOne = jest.fn().mockImplementation((query) => {
     if (query?.runtimeInstanceKey) {
@@ -2444,6 +2478,10 @@ beforeEach(async () => {
   GovernedRuntimeArtifact.prototype.save = jest.fn(async function save() { return this })
   GovernedRuntimeArtifact.findOne = jest.fn().mockReturnValue(buildLeanQuery(null))
   GovernedRuntimeArtifact.deleteOne = jest.fn().mockResolvedValue({ deletedCount: 1 })
+  OutcomeQualityStageExecution.find = jest.fn().mockReturnValue(buildRuntimeInstanceFindChain([]))
+  OutcomeQualityStageExecution.findOne = jest.fn().mockReturnValue(buildLeanQuery(null))
+  OutcomeQualityStageExecution.prototype.save = jest.fn(async function save() { return this })
+  OutcomeKnowledgeCompositionPlan.findOne = jest.fn().mockReturnValue(buildLeanQuery(null))
   TruthSignature.prototype.save = jest.fn(async function save() { return this })
   TruthSignature.deleteOne = jest.fn().mockResolvedValue({ deletedCount: 1 })
   OutcomeAsset.prototype.save = jest.fn(async function save() { return this })
@@ -2683,7 +2721,7 @@ describe('Runtime Instance API', () => {
           .query({ customerId: CUSTOMER_ID, tenantId: TENANT_ID })
           .set('Authorization', `Bearer ${token}`)
 
-        expect(res.status).toBe(200)
+        expect({ status: res.status, code: res.body?.error?.code, message: res.body?.error?.message }).toMatchObject({ status: 200 })
         expect(res.body.data).toEqual(expect.objectContaining({
           sectionCount: 0,
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
@@ -2934,7 +2972,7 @@ describe('Runtime Instance API', () => {
         const expected = Object.fromEntries(sections.map((section) => [section.sectionKey, expectedSection(section)]))
         expect(res.body.data.framework_state.sections).toEqual(expected)
         expect(RuntimeInstance.prototype.save.mock.contexts[0].framework_state.sections).toEqual(expected)
-        expect(res.body.data.framework_state.evidence_pack).toEqual({ sourceRegistry: [], evidenceObjects: [] })
+        expect(res.body.data.framework_state.evidence_pack).toEqual({ sourceRegistry: [], evidenceObjects: [], contradictionReviews: [] })
         expect(res.body.data.framework_state.intelligence_graph).toEqual({
           graphVersion: res.body.data.stateVersion, nodes: [], edges: [],
         })
@@ -3603,6 +3641,7 @@ describe('Runtime Instance API', () => {
       stateVersion: undefined,
       runtimeStateVersion: 'legacy-runtime-state-v1',
     })
+    delete sourceRuntimeInstance.stateVersion
     RuntimeInstance.findOne = jest.fn().mockImplementation((query) => {
       if (query?.['revision.parentRuntimeId']) {
         return buildLeanQuery(null)
@@ -4225,6 +4264,10 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOneAndUpdate).toHaveBeenCalledWith(
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:00:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -6387,6 +6430,16 @@ describe('Runtime Instance API', () => {
       expect(JSON.stringify(previous)).toBe(previousBytes)
       return
     }
+    if (entry === 'action' && scenario.startsWith('duplicate-id-')) {
+      expect(res.status).toBe(409)
+      expect(res.body.error.code).toBe('SOURCE_EVIDENCE_CONTRACT_INVALID')
+      expect(res.body.error.message).toBe('Recorded source evidence metadata is invalid.')
+      expect(globalThis.fetch).not.toHaveBeenCalled()
+      expect(RuntimeInstance.findOneAndUpdate).not.toHaveBeenCalled()
+      expect(AuditLog.createLog).not.toHaveBeenCalled()
+      expect(JSON.stringify(previous)).toBe(previousBytes)
+      return
+    }
     if (scenario === 'bad-retained-audit' || scenario.startsWith('duplicate-id-')) {
       expect(res.status).toBe(409)
       expect(res.body.error.details.reason).toBe('ACQUISITION_CONTINUITY_BLOCKED')
@@ -6654,7 +6707,7 @@ describe('Runtime Instance API', () => {
     }))
   })
 
-  test('PATCH /api/v1/runtime-instances/:id/discovery-inputs samples oversized Enhanced website content within the streaming cap', async () => {
+  test('PATCH /api/v1/runtime-instances/:id/discovery-inputs rejects an oversized captured original without partial evidence', async () => {
     globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = jest.fn(async () => [
       { address: '93.184.216.34', family: 4 },
     ])
@@ -6745,29 +6798,12 @@ describe('Runtime Instance API', () => {
         expectedUpdatedAt: '2026-05-19T08:00:00.000Z',
       })
 
-    expect(res.status).toBe(200)
-    const persistedEvidencePack = RuntimeInstance.findOneAndUpdate.mock.calls[0][1].$set.framework_state.evidence_pack
-    const websiteSource = persistedEvidencePack.sourceRegistry.find((source) =>
-      source.sourceId.startsWith('website_'))
-    const websiteEvidenceObjects = persistedEvidencePack.evidenceObjects.filter((evidenceObject) =>
-      evidenceObject.acquisitionMethod === 'WEBSITE_ACQUISITION')
-
-    expect(websiteEvidenceObjects.length).toBeGreaterThan(0)
-    expect(websiteSource).toEqual(expect.objectContaining({
-      acquisitionStatus: 'ACQUIRED',
-      contentTruncated: true,
-      contentCharacterLimit: 320000,
-      contentCharactersRead: 320000,
-    }))
-    expect(persistedEvidencePack.acquisition.websiteAcquisition).toEqual(expect.objectContaining({
-      status: 'ACQUIRED',
-      evidenceProduced: websiteEvidenceObjects.length,
-    }))
+    expect(res.status).toBe(422)
+    expect(res.body.error.details.reason).toBe('WEBSITE_ACQUISITION_FAILED')
+    expect(RuntimeInstance.findOneAndUpdate).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
     expect(textReader.cancel).toHaveBeenCalled()
     expect(textFallback).not.toHaveBeenCalled()
-    expect(AuditLog.createLog).toHaveBeenCalledWith(expect.objectContaining({
-      action: 'RUNTIME_STATE_MUTATED',
-    }))
   })
 
   test.each(['STRATEGIC'])(
@@ -7050,6 +7086,10 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:01:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -7059,6 +7099,7 @@ describe('Runtime Instance API', () => {
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -7616,8 +7657,32 @@ describe('Runtime Instance API', () => {
       }
       RuntimeInstance.findOne = jest.fn().mockReturnValue(rootQuery)
       const fields = ['evidenceObjectId', 'sourceId', 'sourceType', 'lineageRef', 'extractedFact', 'reviewStatus', 'validationStatus']
-      const rows = pack.evidenceObjects.map((item) => Object.fromEntries(fields
-        .filter((key) => item[key] !== undefined).map((key) => [key, item[key]])))
+      const rows = pack.evidenceObjects.map((item) => ({ ...Object.fromEntries(fields
+        .filter((key) => item[key] !== undefined).map((key) => [key, item[key]])),
+        customerId: stored.customerId, tenantId: stored.tenantId, runtimeInstanceId: stored._id,
+        runtimeInstanceKey: stored.runtimeInstanceKey, current: true,
+        stateVersion: stored.stateVersion, sourceStateVersion: stored.stateVersion }))
+      RuntimeInstance.aggregate.mockImplementation(pipeline => {
+        const filter = pipeline[0].$match
+        expect(String(filter._id)).toBe(String(root._id))
+        expect(String(filter.customerId)).toBe(String(root.customerId))
+        expect(String(filter.tenantId)).toBe(String(root.tenantId))
+        expect(filter.runtimeInstanceKey).toBe(root.runtimeInstanceKey)
+        expect(filter.stateVersion).toBe(root.stateVersion)
+        expect(filter.updatedAt).toEqual(new Date(root.updatedAt))
+        const current = root.framework_state.evidence_pack
+        const basis = { version: 1, scope: { runtimeInstanceId: String(root._id),
+          customerId: String(root.customerId), tenantId: String(root.tenantId),
+          runtimeInstanceKey: root.runtimeInstanceKey, stateVersion: root.stateVersion },
+        updatedAt: root.updatedAt, candidates: current.discoveryHealth.contradictionCandidates,
+        reviews: current.contradictionReviews, reviewEpoch: current.contradictionReviewEpoch,
+        evidence: pack.evidenceObjects.map(item => Object.fromEntries(fields
+          .filter(key => item[key] !== undefined).map(key => [key, item[key]]))),
+        sources: pack.sourceRegistry.map(item => ({ sourceId: item.sourceId, sourceType: item.sourceType })) }
+        const query = { session: jest.fn(() => query), option: jest.fn(() => query),
+          then: (resolve, reject) => Promise.resolve([basis]).then(resolve, reject) }
+        return query
+      })
       const evidenceQuery = {
         select: jest.fn().mockReturnThis(), limit: jest.fn().mockReturnThis(),
         maxTimeMS: jest.fn().mockReturnThis(), lean: jest.fn(async () => rows),
@@ -7645,7 +7710,10 @@ describe('Runtime Instance API', () => {
       expect(res.body.data.candidates).toHaveLength(1)
       expect(res.body.data.candidates[0]).toEqual(expect.objectContaining({
         contradictionId: f.candidate.contradictionId, evidencePairHash: f.body.expectedEvidencePairHash,
-        reviewStatus: 'UNREVIEWED', evidence: expect.arrayContaining(f.rows.map((row) => expect.objectContaining(row))),
+        reviewStatus: 'UNREVIEWED', evidence: expect.arrayContaining(f.rows.map(row => expect.objectContaining(
+          Object.fromEntries(['evidenceObjectId', 'sourceId', 'lineageRef', 'extractedFact', 'reviewStatus', 'validationStatus']
+            .filter(key => row[key] !== undefined).map(key => [key, row[key]])),
+        ))),
       }))
       expect(f.rootQuery.select).toHaveBeenCalledTimes(1)
       const projection = f.rootQuery.select.mock.calls[0][0].split(/\s+/)
@@ -7666,7 +7734,8 @@ describe('Runtime Instance API', () => {
         stateVersion: f.root.stateVersion, sourceStateVersion: f.root.stateVersion,
         evidenceObjectId: { $in: f.candidate.evidenceObjectIds },
       })
-      expect(f.evidenceQuery.select).toHaveBeenCalledWith('evidenceObjectId sourceId sourceType lineageRef extractedFact reviewStatus validationStatus')
+      expect(f.evidenceQuery.select).toHaveBeenCalledWith('customerId tenantId runtimeInstanceId runtimeInstanceKey current isCurrent status stateStatus stateVersion sourceStateVersion evidenceObjectId sourceId sourceType lineageRef extractedFact reviewStatus validationStatus')
+      expect(JSON.stringify(res.body.data.candidates[0].evidence)).not.toMatch(/customerId|tenantId|runtimeInstanceKey|sourceStateVersion/)
       expect(f.evidenceQuery.limit).toHaveBeenCalledWith(17)
       expect(f.evidenceQuery.maxTimeMS).toHaveBeenCalledWith(2000)
       expect(f.evidenceQuery.lean).toHaveBeenCalledTimes(1)
@@ -7772,15 +7841,14 @@ describe('Runtime Instance API', () => {
       expect(AuditLog.createLog).toHaveBeenCalledTimes(2)
     })
 
-    test.each(['missing', 'duplicate'])('GET reports a %s V2 pair as STALE with empty hash', async (kind) => {
+    test.each(['missing', 'duplicate'])('GET rejects %s canonical V2 membership', async (kind) => {
       const f = await prepareGet()
       if (kind === 'missing') f.rows.pop()
       else f.rows.push({ ...f.rows[0] })
       const res = await get(f)
-      expect(res.status).toBe(200)
-      expect(res.body.data.candidates[0]).toEqual(expect.objectContaining({
-        evidencePairHash: '', reviewStatus: 'STALE', evidence: [],
-      }))
+      expect(res.status).toBe(409)
+      expect(res.body.error).toMatchObject({ code: 'CONTRADICTION_REVIEW_BASIS_INVALID', details: { reason: 'TYPED_MEMBERSHIP_REQUIRED' } })
+      expect(res.body.data).toBeUndefined()
       assertNoWrite()
     })
 
@@ -8079,6 +8147,7 @@ describe('Runtime Instance API', () => {
         .set('Authorization', `Bearer ${token}`)
         .send({
           reviewStatus: 'REJECTED',
+          rationale: 'Test rejection preserves the specified boundary.',
           expectedUpdatedAt: '2026-05-19T08:01:00.000Z',
         })
 
@@ -8112,6 +8181,7 @@ describe('Runtime Instance API', () => {
       .set('Authorization', `Bearer ${token}`)
       .send({
         reviewStatus: 'REJECTED',
+        rationale: 'Test rejection preserves the specified boundary.',
         expectedUpdatedAt: '2026-05-19T08:00:00.000Z',
       })
 
@@ -8330,6 +8400,7 @@ describe('Runtime Instance API', () => {
       .set('Authorization', `Bearer ${token}`)
       .send({
         reviewStatus: 'REJECTED',
+        rationale: 'Test rejection preserves the specified boundary.',
         expectedUpdatedAt: '2026-05-19T08:01:00.000Z',
       })
 
@@ -8389,6 +8460,7 @@ describe('Runtime Instance API', () => {
       .set('Authorization', `Bearer ${token}`)
       .send({
         reviewStatus: 'REJECTED',
+        rationale: 'Test rejection preserves the specified boundary.',
         expectedUpdatedAt: '2026-05-19T08:01:00.000Z',
       })
 
@@ -9589,6 +9661,10 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:04:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -9598,6 +9674,7 @@ describe('Runtime Instance API', () => {
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -10120,6 +10197,10 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:04:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -10129,6 +10210,7 @@ describe('Runtime Instance API', () => {
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -10301,6 +10383,10 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:04:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -10310,6 +10396,7 @@ describe('Runtime Instance API', () => {
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -10664,6 +10751,10 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:02:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -10673,6 +10764,7 @@ describe('Runtime Instance API', () => {
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -11118,6 +11210,10 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:06:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -11127,6 +11223,7 @@ describe('Runtime Instance API', () => {
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -12434,6 +12531,17 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
           || activation.contentHash,
       }))
     }
+    // Selected style eligibility reads its exact source even for metadata-only readiness.
+    versions = versions.map(version => version.knowledgeLayer === 'STYLE' ? {
+      ...version,
+      content: Object.hasOwn(options, 'styleContentOverride') && typeof options.styleContentOverride === 'string'
+        ? options.styleContentOverride : renderingStyleExecutableYaml,
+    } : version).map(version => version.knowledgeLayer === 'STYLE' ? {
+      ...version, contentHash: `sha256:${createHash('sha256').update(version.content).digest('hex')}`,
+    } : version)
+    activations = activations.map(activation => ({ ...activation,
+      contentHash: versions.find(version => version.versionId === activation.versionId).contentHash,
+    }))
     KnowledgePackActivation.find.mockReturnValue(buildRuntimeInstanceFindChain(activations))
     KnowledgePackVersion.find.mockImplementation((query = {}) => {
       const requestedVersionIds = query.versionId?.$in
@@ -12454,9 +12562,9 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     return activations
   }
 
-  test('ready Knowledge Pack fixtures preserve metadata without inventing executable content', () => {
+  test('ready Knowledge Pack fixtures retain exact selected style source and metadata-only other packs', async () => {
     const activations = mockRequestReadyOutcomeKnowledgePacks()
-    const versions = makeOutcomeKnowledgePackVersions(activations)
+    const versions = await KnowledgePackVersion.find({}).lean()
     for (const activation of activations) {
       expect(activation.knowledgeLayer).toEqual(expect.any(String))
       expect(activation.knowledgeLayer).not.toBe('')
@@ -12464,7 +12572,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       const version = versions.find((candidate) => candidate.versionId === activation.versionId)
       expect(version.knowledgeLayer).toBe(activation.knowledgeLayer)
       expect(version.purposeCategory).toBe(activation.purposeCategory)
-      expect(version.content).toBeUndefined()
+      if (activation.knowledgeLayer === 'STYLE') {
+        expect(version.content).toBe(renderingStyleExecutableYaml)
+        expect(version.contentHash).toBe(`sha256:${createHash('sha256').update(version.content).digest('hex')}`)
+      } else expect(version.content).toBeUndefined()
       expect(version.contentHash).toBe(activation.contentHash)
     }
   })
@@ -14774,6 +14885,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:06:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -14783,6 +14898,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -15705,6 +15821,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:02:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -15714,6 +15834,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -16141,6 +16262,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       runtimeStateVersion: 'legacy-runtime-state-v1',
       updatedAt: new Date('2026-05-19T08:00:00.000Z'),
     })
+    delete runtimeInstanceDoc.stateVersion
     RuntimeInstance.findOne = jest.fn().mockResolvedValue(runtimeInstanceDoc)
     const token = await getAccessTokenForUser(makeCustomerAdmin())
 
@@ -16183,6 +16305,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(RuntimeInstance.findOneAndUpdate).toHaveBeenCalledWith(
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:00:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -16313,7 +16439,9 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       RuntimeInstance.findOne = jest.fn().mockResolvedValue(runtime)
       RuntimePathRegistry.findOne = jest.fn().mockReturnValue(buildLeanQuery(makeRuntimePathRecord({ dataType: 'OBJECT' })))
       RuntimeInstance.findOneAndUpdate = jest.fn(async (filter, update, options) => {
-        expect(filter).toEqual({ _id: runtime._id, updatedAt: runtime.updatedAt, stateVersion: runtime.stateVersion })
+        expect(filter).toEqual({ _id: runtime._id, customerId: runtime.customerId, tenantId: runtime.tenantId,
+          runtimeInstanceKey: runtime.runtimeInstanceKey, controlledReplayIsolation: { $exists: false },
+          updatedAt: runtime.updatedAt, stateVersion: runtime.stateVersion })
         expect(options.session).toBe(session)
         order.push('cas')
         if (failure === 'cas') return null
@@ -16511,7 +16639,9 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       UIContract.findOne.mockReturnValue(buildLeanQuery(makeUIContract({ actions: [makeUIAction('RUN_VALIDATION')] })))
       WorkflowPolicy.find.mockReturnValue(buildLeanQuery([makeActionWorkflowPolicy('RUN_VALIDATION')]))
       RuntimeInstance.findOneAndUpdate = jest.fn(async (filter, update, options) => {
-        expect(filter).toEqual({ _id: runtime._id, updatedAt: runtime.updatedAt, stateVersion: runtime.stateVersion })
+        expect(filter).toEqual({ _id: runtime._id, customerId: runtime.customerId, tenantId: runtime.tenantId,
+          runtimeInstanceKey: runtime.runtimeInstanceKey, controlledReplayIsolation: { $exists: false },
+          updatedAt: runtime.updatedAt, stateVersion: runtime.stateVersion })
         expect(options.session).toBe(session)
         expect(update.$set.executionStatus).toBe(runtime.executionStatus)
         expect(update.$set.framework_state.lifecycle.stage).toBe(runtime.framework_state.lifecycle.stage)
@@ -16707,6 +16837,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:01:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -16716,6 +16850,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
           stateVersion: 'rsv2:00000000-0000-4000-8000-000000000001',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -16773,6 +16908,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(RuntimeInstance.findOneAndUpdate).toHaveBeenCalledWith(
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:00:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -17560,6 +17699,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:01:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -17574,6 +17717,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
           lockedReason: '',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -19458,7 +19602,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
         contentHashes: expect.arrayContaining([
           'sha256:executive-brief-output-type',
           'sha256:executive-brief-schema',
-          'sha256:executive-brief-style',
+          `sha256:${createHash('sha256').update(renderingStyleExecutableYaml).digest('hex')}`,
         ]),
       }),
       activePacks: expect.arrayContaining([
@@ -22453,6 +22597,746 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(AuditLog.createLog).not.toHaveBeenCalled()
   })
 
+  test.each([
+    ...['stale', 'duplicate', 'provider-failure', 'invalid-findings', 'result-write-failure', 'success'].flatMap(scenario =>
+      [[scenario, false], [scenario, true], [scenario, 'successor']]),
+    ['missing-prior', true], ['invalid-prior', true], ['stale-prior', true], ['wrong-profile', true],
+    ['missing-prior', 'successor'], ['invalid-prior', 'successor'], ['stale-prior', 'successor'], ['wrong-payload', 'successor'],
+    ['ack-write-failure', 'successor'], ['acknowledged-result-write-failure', 'successor'],
+  ])(
+    'Preview ARL preserves the one-time claim on %s (pair context: %s)', async (scenario, withPair) => {
+      const { generateRuntimeOutcomeResponse } = await import('../services/outcomeStudioService.js')
+      const { hashOutcomeQualityStageValue } = await import('../services/outcomeQualityStageExecutionService.js')
+      const { default: env } = await import('../config/env.js')
+      const runtime = makeOutputLabReadyRuntime()
+      const requestPlan = { requestId: 'preview-request', planId: 'preview-plan', planFingerprint: 'f'.repeat(64) }
+      const fingerprint = 'e'.repeat(64)
+      const successorMode = withPair === 'successor'
+      const sections = [
+        { sectionKey: 'direct-answer-or-current-conclusion', content: 'one two' },
+        { sectionKey: 'assumptions-limitations-and-uncertainty', content: 'three' },
+      ]
+      const successor = { parentPreviewFingerprint: scenario === 'stale' ? 'd'.repeat(64) : fingerprint,
+        payloadSha256: 'a'.repeat(64), edits: [[0, 0, 'one', 'first'], [0, 6, 'two', 'second'], [1, 0, 'three', 'third']]
+          .map(([i, index, before, after]) => ({ sectionKey: sections[i].sectionKey, index, before, after })) }
+      const successorFingerprint = hashOutcomeQualityStageValue([
+        { ...sections[0], content: 'first second' }, { ...sections[1], content: 'third' },
+      ])
+      const draftPreview = { edits: [] }
+      const review = { outputType: 'ARL_MEANING_REVIEW', schemaVersion: OUTCOME_ARL_MEANING_REVIEW_SCHEMA_VERSION,
+        overallStatus: 'PASS', findings: ['ANALYTICAL_STRENGTH', 'COHERENCE', 'PRIORITISATION', 'EVIDENCE_USE', 'DECISION_USEFULNESS']
+          .map(dimension => ({ dimension, status: 'PASS', requiredChange: false, finding: 'Supported.' })) }
+      const contextHash = 'c'.repeat(64)
+      const receipt = { payloadSha256: 'a'.repeat(64), contextHash,
+        transportVersion: successorMode ? 'arl-native-source-review.v4' : 'arl-native-source-review.v3' }
+      const firstFingerprint = scenario === 'stale-prior' ? 'b'.repeat(64) : fingerprint
+      const firstResult = { previewFingerprint: firstFingerprint, review, transportReceipt: receipt }
+      const resultHash = hashOutcomeQualityStageValue(firstResult)
+      const prior = { status: 'COMPLETE', previewFingerprint: firstFingerprint, result: firstResult,
+        resultHash: scenario === 'invalid-prior' ? '0'.repeat(64) : resultHash }
+      const priorKey = successorMode ? 'developmentPreviewPairReview' : 'developmentPreviewReview'
+      const session = makeOutcomeSessionRecord({ contextBindings: { requestPlan, developmentDraftPreview: draftPreview,
+        ...(withPair && scenario !== 'missing-prior' ? { [priorKey]: prior } : {}) } })
+      OutcomeSession.findOne.mockReturnValue(buildLeanQuery(session))
+      OutcomeKnowledgeCompositionPlan.findOne.mockReturnValue(buildLeanQuery({ _id: RUNTIME_INSTANCE_ID }))
+      const messageId = 'out_msg_plan_' + createHash('sha256').update('preview-request:preview-plan').digest('hex')
+      const providerResult = { previewFingerprint: successorMode ? successorFingerprint : fingerprint,
+        executionId: 'execution-reference', transportReceipt: { ...receipt,
+          ...(scenario === 'wrong-payload' ? { payloadSha256: 'b'.repeat(64) } : {}),
+          transportVersion: withPair && scenario !== 'wrong-profile' ? 'arl-native-source-review.v4' : receipt.transportVersion },
+        review: scenario === 'invalid-findings' ? { ...review, findings: review.findings.slice(1) } : review }
+      const run = jest.fn().mockResolvedValue(providerResult)
+      if (scenario === 'provider-failure') run.mockRejectedValueOnce(new Error('Review failed'))
+      if (['success', 'ack-write-failure', 'acknowledged-result-write-failure'].includes(scenario)) {
+        run.mockImplementationOnce(async ({ previewReview }) => {
+          await previewReview.onResponseAcknowledged('resp_saved_review')
+          return providerResult
+        })
+      }
+      const key = successorMode ? 'developmentPreviewSuccessor' : withPair ? 'developmentPreviewPairReview' : 'developmentPreviewReview'
+      const slot = `contextBindings.${key}`
+      const input = { runtimeInstanceId: RUNTIME_INSTANCE_ID, sessionId: session.sessionId, messageId,
+        [key]: successorMode ? successor : scenario === 'stale' ? 'd'.repeat(64) : fingerprint,
+        arlMeaningReviewProviderAdapterFactory: () => jest.fn(),
+        deps: { assertMutationPermission: async () => runtime,
+          readDevelopmentParagraphComparison: async () => ({ draftPreview: { fingerprint, sections } }),
+          authorizeOutcomeStudioLiveTestExecution: jest.fn(), approveOutcomeWorkingDraftMeaning: run } }
+      const previous = env.appEnv
+      try {
+        env.appEnv = 'development'
+        OutcomeSession.updateOne.mockResolvedValue({ matchedCount: 1 })
+          .mockResolvedValueOnce({ matchedCount: scenario === 'duplicate' ? 0 : 1 })
+        if (scenario === 'result-write-failure') OutcomeSession.updateOne.mockResolvedValueOnce({ matchedCount: 0 })
+        if (scenario === 'ack-write-failure') OutcomeSession.updateOne.mockRejectedValueOnce(new Error('Acknowledgement write uncertain'))
+        if (scenario === 'acknowledged-result-write-failure') OutcomeSession.updateOne
+          .mockResolvedValueOnce({ matchedCount: 1 }).mockResolvedValueOnce({ matchedCount: 0 })
+        if (scenario === 'success') {
+          const resultKey = successorMode ? 'successorReview' : withPair ? 'draftPreviewPairReview' : 'draftPreviewReview'
+          await expect(generateRuntimeOutcomeResponse(input)).resolves.toMatchObject({ [resultKey]: { status: 'COMPLETE', review } })
+        } else {
+          await expect(generateRuntimeOutcomeResponse(input)).rejects.toBeDefined()
+        }
+        const noDispatch = ['stale', 'duplicate', 'missing-prior', 'invalid-prior', 'stale-prior'].includes(scenario)
+        expect(run).toHaveBeenCalledTimes(noDispatch ? 0 : 1)
+        if (!noDispatch) {
+          expect(run).toHaveBeenCalledWith(expect.objectContaining({ previewReview: { input: draftPreview,
+            onResponseAcknowledged: expect.any(Function),
+            fingerprint: successorMode ? successorFingerprint : fingerprint,
+            ...(withPair ? { pairBasis: { resultHash, contextHash } } : {}), ...(successorMode ? { successor } : {}) } }))
+          if (withPair) expect(OutcomeSession.updateOne).toHaveBeenNthCalledWith(1, expect.objectContaining({
+            [`contextBindings.${priorKey}.resultHash`]: resultHash, [slot]: { $exists: false },
+          }), expect.anything(), { timestamps: false })
+          expect(OutcomeSession.updateOne).toHaveBeenLastCalledWith(
+            expect.objectContaining({ [`${slot}.status`]: 'CLAIMED' }),
+            scenario === 'success' ? expect.objectContaining({ $set: expect.objectContaining({
+              [slot]: expect.objectContaining({ status: 'COMPLETE', providerResponseId: 'resp_saved_review' }),
+            }) }) : { $set: { [`${slot}.status`]: 'SUBMISSION_UNCERTAIN' } },
+            { timestamps: false },
+          )
+          if (['success', 'ack-write-failure', 'acknowledged-result-write-failure'].includes(scenario)) {
+            expect(OutcomeSession.updateOne).toHaveBeenNthCalledWith(2,
+              expect.objectContaining({ [`${slot}.providerResponseId`]: { $exists: false } }),
+              { $set: { [`${slot}.providerResponseId`]: 'resp_saved_review' } }, { timestamps: false })
+            expect(OutcomeSession.updateOne).toHaveBeenCalledTimes(scenario === 'acknowledged-result-write-failure' ? 4 : 3)
+          }
+        }
+      } finally {
+        env.appEnv = previous
+      }
+    },
+  )
+
+  test.each(['success', 'stale', 'claimed-head', 'duplicate', 'wrong-digest', 'provider-failure', 'result-write-failure']
+    .flatMap(scenario => Array.from({ length: 12 }, (_, phase) => [scenario, phase]))
+    .concat([['not-exhausted', 1], ['mixed-edits', 1],
+      ...['missing-citation-review', 'corrupt-citation-review', 'changed-presentation'].flatMap(scenario => [
+        [scenario, 2], [scenario, 3], [scenario, 4], [scenario, 5], [scenario, 6], [scenario, 7], [scenario, 8], [scenario, 9], [scenario, 10], [scenario, 11],
+      ])]))(
+    'Preview ARL separate review preserves prior layers on %s (phase %d)', async (scenario, phase) => {
+      const [citationMode, citationRoles, retainedClaim, passageNine, secondLocator, secondCurrentness, citationHeading, departmentWording, remitDuplicate, separateRemitSources] =
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(minimum => phase >= minimum)
+      const exactHeading = phase === 11
+      const { reviseBriefingDepartmentWording, removeRemitDuplicate, reviseSeparateRemitSources, replaceExactBriefingHeading } = await import('../services/openAiOutcomeArlMeaningReviewProviderAdapter.js')
+      const { generateRuntimeOutcomeResponse } = await import('../services/outcomeStudioService.js')
+      const { buildDevelopmentDraftSuccessor } = await import('../services/outcomeArlMeaningReviewService.js')
+      const { hashOutcomeQualityStageValue } = await import('../services/outcomeQualityStageExecutionService.js')
+      const { default: env } = await import('../config/env.js')
+      const runtime = makeOutputLabReadyRuntime()
+      const requestPlan = { requestId: 'preview-request', planId: 'preview-plan', planFingerprint: 'f'.repeat(64) }
+      const key = 'direct-answer-or-current-conclusion', limitations = 'assumptions-limitations-and-uncertainty'
+      const sections = [{ sectionKey: key, content: 'one two' }, { sectionKey: limitations, content: 'three' }]
+      const preview = { title: 'Draft', sections, fingerprint: 'a'.repeat(64) }
+      const edits = [[key, 0, 'one', 'first'], [key, 6, 'two', 'second'], [limitations, 0, 'three', 'third']]
+        .map(([sectionKey, index, before, after]) => ({ sectionKey, index, before, after }))
+      const first = { parentPreviewFingerprint: preview.fingerprint, edits }
+      const one = buildDevelopmentDraftSuccessor(first, preview)
+      const second = { parentPreviewFingerprint: one.fingerprint, edits: [{ sectionKey: key, index: 0, before: 'first', after: 'fourth' }] }
+      const two = buildDevelopmentDraftSuccessor(second, one)
+      const third = { parentPreviewFingerprint: two.fingerprint, edits: [{ sectionKey: key, index: 0, before: 'fourth', after: 'fifth' }] }
+      let head = buildDevelopmentDraftSuccessor(third, two)
+      const review = { outputType: 'ARL_MEANING_REVIEW', schemaVersion: OUTCOME_ARL_MEANING_REVIEW_SCHEMA_VERSION, overallStatus: 'PASS',
+        findings: ['ANALYTICAL_STRENGTH', 'COHERENCE', 'PRIORITISATION', 'EVIDENCE_USE', 'DECISION_USEFULNESS']
+          .map(dimension => ({ dimension, status: 'PASS', requiredChange: false, finding: 'Supported.' })) }
+      const digest = 'b'.repeat(64)
+      const transportReceipt = { transportVersion: 'arl-native-source-review.v4', contextHash: 'c'.repeat(64), payloadSha256: digest }
+      const result = { previewFingerprint: head.fingerprint, review, transportReceipt }
+      const complete = (input, p) => {
+        const bound = { ...result, previewFingerprint: p.fingerprint }
+        return { status: 'COMPLETE', input, previewFingerprint: p.fingerprint, result: bound, resultHash: hashOutcomeQualityStageValue(bound) }
+      }
+      const draftPreview = { edits: [] }
+      const prior = complete(third, head)
+      if (scenario === 'claimed-head') prior.status = 'CLAIMED'
+      const history = { [two.fingerprint]: prior }
+      const priorLayers = [first, second, third]
+      if (citationMode && scenario !== 'not-exhausted') {
+        for (let index = 1; index <= 8; index += 1) {
+          const input = { parentPreviewFingerprint: head.fingerprint, edits: [{
+            sectionKey: key, index: 0, before: head.sections[0].content, after: `Revision ${index}`,
+          }] }
+          const next = buildDevelopmentDraftSuccessor(input, head)
+          history[head.fingerprint] = complete(input, next)
+          if (index === 8 && scenario === 'claimed-head') history[head.fingerprint].status = 'CLAIMED'
+          priorLayers.push(input)
+          head = next
+        }
+      }
+      const citationTarget = { sectionKey: key, passageOrdinal: 6 }
+      const citationOmission = { ...citationTarget, ...(citationRoles ? {
+        rolePresentation: exactHeading ? 'ABOUT_REMIT_ONLY' : separateRemitSources ? 'SEPARATE_REMIT_SOURCES' : remitDuplicate ? 'REMIT_DUPLICATE_REMOVAL'
+          : departmentWording ? 'DEPARTMENT_WORDING' : citationHeading ? 'BRIEFING_CITATION_HEADING'
+          : secondCurrentness ? 'PASSAGE_9_SECOND_CURRENTNESS' : secondLocator ? 'PASSAGE_9_SECOND_LOCATOR'
+          : passageNine ? 'PASSAGE_9_CURRENTNESS' : retainedClaim ? 'RETAINED_EVIDENCE_ONLY' : 'RETAINED_ONLY',
+      } : {}) }
+      const citationPresentation = { sectionKey: key, content: exactHeading ? 'x'.repeat(77_114) : 'Quote\n', manifest: { ...citationTarget, reviewedCandidateSha256: 'c'.repeat(64),
+        retainedEvidenceReference: 'evidence-6' } }
+      const structuredOmission = { claimKey: 'claim-6', decisionKey: 'decision_claim-6', retainedEvidenceReference: 'evidence-6',
+        reviewedCandidateSha256: 'd'.repeat(64) }
+      const insertion = ' This is the captured page’s wording. Current sponsorship is unverified.'
+      const currentnessPresentation = { sectionKey: key, offset: 5, insertion, content: `Quote${insertion}\n`,
+        evidenceReference: 'evidence-9', baselineCandidateSha256: 'd'.repeat(64), reviewedCandidateSha256: 'e'.repeat(64) }
+      const locator = ' (Source passage 9, UTF16_CODE_UNIT: 6473–6714)'
+      const secondLocatorPresentation = { sectionKey: key, offset: currentnessPresentation.content.length - 1,
+        insertion: locator, content: `Quote${insertion}${locator}\n`, evidenceReference: 'evidence-9',
+        baselineCandidateSha256: 'e'.repeat(64), reviewedCandidateSha256: 'f'.repeat(64) }
+      const headingBefore = 'Captured source citations', headingAfter = 'Sources cited in this briefing'
+      const passageNineText = `“Captured About wording”${locator}${insertion}\n\n`
+      const remitBlock = '- From Companies House About page: ' + passageNineText
+      const remitInterpretation = separateRemitSources
+        ? 'These passages support only that the GOV.UK pages describe Companies House’s remit in these terms. They do not, by themselves, prove the full legal scope of responsibilities, actual operational performance, or currentness beyond the captured text.' : 'Remit.'
+      const duplicateSection = remitDuplicate ? `1) Public remit / responsibilities\n${remitBlock}Interpretation (use-now vs needs-proof): ${remitInterpretation}\n\n2) Leadership\n` : ''
+      const departmentQuote = remitDuplicate ? '- Passage 9 (Companies House About page): ' + passageNineText : ''
+      const departmentSection = departmentWording
+        ? `${duplicateSection}6) Sponsoring-department descriptions (must be preserved as separate wordings; current sponsorship remains unverified)\n${departmentQuote}Interpretation (handling of variance): The evidence supports that two captured GOV.UK pages use two different department names in their sponsorship/agency wording. This draft does not resolve which is current or authoritative; it reports both as captured.\n` : ''
+      const caveatContent = `Quote${insertion}${locator}${insertion}\n${departmentSection}`
+      const secondCurrentnessPresentation = { sectionKey: key, offset: secondLocatorPresentation.content.length - 1,
+        insertion, content: citationHeading ? `${caveatContent}\n${headingBefore} (source assertions, not independent verification):\n- Passage 4`
+          : caveatContent, evidenceReference: 'evidence-9',
+        baselineCandidateSha256: 'f'.repeat(64), reviewedCandidateSha256: '9'.repeat(64) }
+      const headingPresentation = { sectionKey: key, offset: caveatContent.length + 1, before: headingBefore, after: headingAfter,
+        content: secondCurrentnessPresentation.content.replace(headingBefore, headingAfter),
+        baselineCandidateSha256: '9'.repeat(64), reviewedCandidateSha256: '8'.repeat(64) }
+      const departmentPresentation = departmentWording ? { ...reviseBriefingDepartmentWording(headingPresentation.content),
+        sectionKey: key, baselineCandidateSha256: '8'.repeat(64), reviewedCandidateSha256: '7'.repeat(64) } : null
+      const remitPresentation = remitDuplicate ? { ...removeRemitDuplicate(departmentPresentation.content, remitBlock), sectionKey: key,
+        evidenceReference: 'evidence-9', baselineCandidateSha256: '7'.repeat(64), reviewedCandidateSha256: '6'.repeat(64) } : null
+      const remitSourcesPresentation = separateRemitSources ? { ...reviseSeparateRemitSources(remitPresentation.content), sectionKey: key,
+        evidenceReferences: ['evidence-8', 'evidence-4'], baselineCandidateSha256: '6'.repeat(64), reviewedCandidateSha256: '5'.repeat(64) } : null
+      const aboutRemitPresentation = exactHeading ? { ...reviseSeparateRemitSources(remitSourcesPresentation.content, true), sectionKey: key,
+        evidenceReferences: ['evidence-8', 'evidence-4'], baselineCandidateSha256: '5'.repeat(64), reviewedCandidateSha256: '4'.repeat(64) } : null
+      const firstCitationInput = { edits: [], citationOmission: citationTarget, payloadSha256: digest }
+      const firstCitationResult = { ...result, previewFingerprint: head.fingerprint,
+        citationPresentation: { ...citationPresentation, ...(passageNine ? { structuredOmission } : {}),
+          ...(secondLocator ? { currentnessPresentation } : {}), ...(secondCurrentness ? { secondLocatorPresentation } : {}),
+          ...(citationHeading ? { secondCurrentnessPresentation } : {}), ...(departmentWording ? { headingPresentation } : {}),
+          ...(remitDuplicate ? { departmentPresentation } : {}), ...(separateRemitSources ? { remitPresentation } : {}),
+          ...(exactHeading ? { remitSourcesPresentation, aboutRemitPresentation } : {}) } }
+      const firstCitationReview = { ...complete(firstCitationInput, head), result: firstCitationResult,
+        resultHash: scenario === 'corrupt-citation-review' ? 'invalid' : hashOutcomeQualityStageValue(firstCitationResult) }
+      const headingEdit = exactHeading ? { parentResultHash: firstCitationReview.resultHash,
+        parentCandidateSha256: aboutRemitPresentation.reviewedCandidateSha256,
+        before: '1) Public remit / responsibilities', after: '1) Captured responsibilities' } : null
+      const exactHeadingPresentation = exactHeading ? { ...replaceExactBriefingHeading(aboutRemitPresentation.content, headingEdit),
+        sectionKey: key, parentResultHash: headingEdit.parentResultHash,
+        baselineCandidateSha256: headingEdit.parentCandidateSha256, reviewedCandidateSha256: '3'.repeat(64) } : null
+      if (exactHeading) citationOmission.headingEdit = headingEdit
+      const headingKey = exactHeading ? hashOutcomeQualityStageValue({ parentResultHash: headingEdit.parentResultHash,
+        before: headingEdit.before, after: headingEdit.after }) : null
+      const priorCitationKey = exactHeading ? 'developmentPreviewAboutRemitReview' : separateRemitSources ? 'developmentPreviewRemitDuplicateReview' : remitDuplicate ? 'developmentPreviewDepartmentWordingReview'
+        : departmentWording ? 'developmentPreviewBriefingCitationHeadingReview'
+        : citationHeading ? 'developmentPreviewPassageNineSecondCurrentnessReview'
+        : secondCurrentness ? 'developmentPreviewPassageNineLocatorReview'
+        : secondLocator ? 'developmentPreviewPassageNineReview' : passageNine ? 'developmentPreviewRetainedClaimReview'
+        : retainedClaim ? 'developmentPreviewCitationRoleReview' : 'developmentPreviewCitationReview'
+      const slot = exactHeading ? `contextBindings.developmentPreviewHeadingVariants.${headingKey}` : separateRemitSources ? 'contextBindings.developmentPreviewSeparateRemitSourcesReview' : remitDuplicate ? 'contextBindings.developmentPreviewRemitDuplicateReview'
+        : departmentWording ? 'contextBindings.developmentPreviewDepartmentWordingReview'
+        : citationHeading ? 'contextBindings.developmentPreviewBriefingCitationHeadingReview'
+        : secondCurrentness ? 'contextBindings.developmentPreviewPassageNineSecondCurrentnessReview'
+        : secondLocator ? 'contextBindings.developmentPreviewPassageNineLocatorReview' : passageNine ? 'contextBindings.developmentPreviewPassageNineReview'
+        : retainedClaim ? 'contextBindings.developmentPreviewRetainedClaimReview'
+        : citationRoles ? 'contextBindings.developmentPreviewCitationRoleReview'
+        : citationMode ? 'contextBindings.developmentPreviewCitationReview' : 'contextBindings.developmentPreviewOverlapReview'
+      const session = makeOutcomeSessionRecord({ contextBindings: { requestPlan, developmentDraftPreview: draftPreview,
+        developmentPreviewSuccessor: complete(first, one), developmentPreviewCoherence: complete(second, two),
+        developmentPreviewContinuations: history,
+        ...(citationRoles && scenario !== 'missing-citation-review' ? { [priorCitationKey]: firstCitationReview } : {}) } })
+      OutcomeSession.findOne.mockReturnValue(buildLeanQuery(session))
+      OutcomeKnowledgeCompositionPlan.findOne.mockReturnValue(buildLeanQuery({ _id: RUNTIME_INSTANCE_ID }))
+      const execute = jest.fn().mockResolvedValue({ ...result, previewFingerprint: head.fingerprint, executionId: 'review',
+        ...(citationMode ? { citationPresentation: { ...citationPresentation,
+          ...(scenario === 'changed-presentation' ? { content: 'changed' } : {}),
+          ...(retainedClaim ? { structuredOmission } : {}),
+          ...(passageNine ? { currentnessPresentation } : {}),
+          ...(secondLocator ? { secondLocatorPresentation } : {}),
+          ...(secondCurrentness ? { secondCurrentnessPresentation } : {}),
+          ...(citationHeading ? { headingPresentation } : {}),
+          ...(departmentWording ? { departmentPresentation } : {}),
+          ...(remitDuplicate ? { remitPresentation } : {}),
+          ...(separateRemitSources ? { remitSourcesPresentation } : {}),
+          ...(exactHeading ? { aboutRemitPresentation, exactHeadingPresentation } : {}),
+        } } : {}),
+        transportReceipt: { ...transportReceipt, payloadSha256: scenario === 'wrong-digest' ? 'd'.repeat(64) : digest } })
+      if (scenario === 'provider-failure') execute.mockRejectedValueOnce(new Error('Provider failure'))
+      const previous = env.appEnv
+      try {
+        env.appEnv = 'development'
+        OutcomeSession.updateOne.mockResolvedValue({ matchedCount: 1 }).mockResolvedValueOnce({ matchedCount: scenario === 'duplicate' ? 0 : 1 })
+        if (scenario === 'result-write-failure') OutcomeSession.updateOne.mockResolvedValueOnce({ matchedCount: 0 })
+        const input = { parentPreviewFingerprint: scenario === 'stale' ? two.fingerprint : head.fingerprint,
+          payloadSha256: digest, edits: scenario === 'mixed-edits' ? third.edits : [],
+          ...(citationMode ? { citationOmission } : {}) }
+        const call = generateRuntimeOutcomeResponse({ runtimeInstanceId: RUNTIME_INSTANCE_ID, sessionId: session.sessionId,
+          messageId: 'out_msg_plan_' + createHash('sha256').update('preview-request:preview-plan').digest('hex'),
+          developmentPreviewSuccessor: input, arlMeaningReviewProviderAdapterFactory: () => jest.fn(),
+          deps: { assertMutationPermission: async () => runtime, readDevelopmentParagraphComparison: async () => ({ draftPreview: preview }),
+            authorizeOutcomeStudioLiveTestExecution: jest.fn(), approveOutcomeWorkingDraftMeaning: execute } })
+        if (scenario === 'success') await expect(call).resolves.toMatchObject({
+          [exactHeading ? 'headingReview' : separateRemitSources ? 'separateRemitSourcesReview' : remitDuplicate ? 'remitDuplicateReview' : departmentWording ? 'departmentWordingReview' : citationHeading ? 'briefingCitationHeadingReview' : secondCurrentness ? 'passageNineSecondCurrentnessReview'
+            : secondLocator ? 'passageNineLocatorReview' : passageNine ? 'passageNineReview' : retainedClaim ? 'retainedClaimReview'
+            : citationRoles ? 'citationRoleReview' : citationMode ? 'citationReview' : 'overlapReview']: { status: 'COMPLETE' },
+        })
+        else await expect(call).rejects.toBeDefined()
+        if (exactHeading && scenario === 'success') {
+          const stored = OutcomeSession.updateOne.mock.calls[1][1].$set[slot]
+          expect(stored.result.citationPresentation).toEqual({ exactHeadingPresentation })
+          expect(stored.result.transportReceipt).toEqual(transportReceipt)
+          expect(stored.resultHash).toBe(hashOutcomeQualityStageValue(stored.result))
+          expect(Buffer.byteLength(JSON.stringify(stored))).toBeLessThan(64 * 1024)
+          expect(firstCitationReview.result.citationPresentation.content).toHaveLength(77_114)
+        }
+        const blocked = ['stale', 'claimed-head', 'duplicate', 'not-exhausted', 'mixed-edits',
+          'missing-citation-review', 'corrupt-citation-review'].includes(scenario)
+        expect(execute).toHaveBeenCalledTimes(blocked ? 0 : 1)
+        if (!blocked) {
+          expect(execute).toHaveBeenCalledWith(expect.objectContaining({ previewReview: expect.objectContaining({
+            fingerprint: head.fingerprint, priorLayers, successor: input,
+          }) }))
+          expect(OutcomeSession.updateOne).toHaveBeenNthCalledWith(1, expect.objectContaining({
+            'contextBindings.developmentPreviewContinuations': history, [slot]: { $exists: false },
+            ...(citationRoles ? { [`contextBindings.${priorCitationKey}.resultHash`]: firstCitationReview.resultHash } : {}),
+          }), expect.anything(), { timestamps: false })
+          if (scenario !== 'success') expect(OutcomeSession.updateOne).toHaveBeenLastCalledWith(expect.anything(),
+            { $set: { [`${slot}.status`]: 'SUBMISSION_UNCERTAIN' } }, { timestamps: false })
+        }
+      } finally { env.appEnv = previous }
+    },
+  )
+
+  test.each(['recovered', 'missing', 'ambiguous', 'wrong-digest', 'invalid-output', 'private-output', 'read-failure'])(
+    'Preview ARL reads an uncertain heading result without dispatch or writes (%s)', async scenario => {
+      const { readUnlinkedHeadingReview } = await import('../services/outcomeStudioService.js')
+      const { GovernedReasoningExecution, GovernedRuntimeArtifact, OutcomeSession } = await import('../models/index.js')
+      const scope = { tenantId: TENANT_ID, customerId: CUSTOMER_ID, runtimeInstanceId: RUNTIME_INSTANCE_ID }
+      const digest = 'a'.repeat(64), contextHash = 'b'.repeat(64)
+      const executionId = 'grr_exec_b7b023d8-4730-47ad-8012-296fc8ef47d5'
+      const generatedOutput = { outputType: 'ARL_MEANING_REVIEW',
+        schemaVersion: OUTCOME_ARL_MEANING_REVIEW_SCHEMA_VERSION, overallStatus: 'PASS',
+        findings: ['ANALYTICAL_STRENGTH', 'COHERENCE', 'PRIORITISATION', 'EVIDENCE_USE', 'DECISION_USEFULNESS']
+          .map(dimension => ({ dimension, status: 'PASS', requiredChange: false,
+            finding: scenario === 'private-output' ? 'grr_exec_do_not_expose' : 'Supported.' })) }
+      const artifact = { executionId, runtimeArtifactId: 'grr_art_03cd9a81-2365-4ff4-b921-89832874e0d7', generatedOutput,
+        safeJson: { output: scenario === 'invalid-output' ? {} : generatedOutput, metadata: {
+          requestIdentity: scenario === 'wrong-digest' ? 'c'.repeat(64) : digest,
+          transportReceipt: { payloadBytes: 1200, payloadSha256: digest, contextBytes: 1500,
+            contextHash, transportVersion: 'arl-native-source-review.v4', maxBytes: 160000, safetyMarginBytes: 1000 },
+        } } }
+      const query = value => ({ limit: jest.fn().mockReturnThis(), maxTimeMS: jest.fn().mockReturnThis(),
+        lean: scenario === 'read-failure' ? jest.fn().mockRejectedValue(new Error('offline')) : jest.fn().mockResolvedValue(value) })
+      const execFind = jest.spyOn(GovernedReasoningExecution, 'find').mockReturnValue(query(
+        scenario === 'missing' ? [] : scenario === 'ambiguous' ? [{ executionId }, { executionId }] : [{ executionId }]))
+      const artFind = jest.spyOn(GovernedRuntimeArtifact, 'find').mockReturnValue(query([artifact]))
+      try {
+        const result = await readUnlinkedHeadingReview({ scope, requestPlan: { planId: 'plan', planFingerprint: digest },
+          draftPreview: { expectedWorkingDraftOutputFingerprint: digest, expectedArlAttemptFingerprint: digest },
+          head: { preview: { fingerprint: digest }, record: { resultHash: digest } },
+          about: { result: { method: { id: 'method' }, transportReceipt: { contextHash } } },
+          priorLayers: Array.from({ length: 11 }, () => ({})),
+          record: { input: { payloadSha256: digest, parentPreviewFingerprint: digest, edits: [],
+            citationOmission: { rolePresentation: 'ABOUT_REMIT_ONLY', sectionKey: 'direct-answer-or-current-conclusion', passageOrdinal: 6 } } },
+        })
+        expect(result).toEqual(scenario === 'recovered' ? { review: generatedOutput, executionId, artifactId: artifact.runtimeArtifactId, payloadSha256: digest } : null)
+        expect(execFind).toHaveBeenCalledWith(expect.objectContaining({ ...scope, status: 'COMPLETED', providerMode: 'LIVE_TEST',
+          'knowledgeManifest.manifestId': 'plan', idempotencyKey: expect.stringMatching(/^DEV_ARL_PREVIEW:[a-f0-9]{64}$/) }), expect.anything())
+        expect(OutcomeSession.updateOne).not.toHaveBeenCalled()
+      } finally {
+        execFind.mockRestore()
+        artFind.mockRestore()
+      }
+    },
+  )
+
+  test('Preview ARL allows one independent copy of an unacknowledged unknown revision', async () => {
+    const { independentRevisionInput } = await import('../services/outcomeStudioService.js')
+    const { hashOutcomeQualityStageValue } = await import('../services/outcomeQualityStageExecutionService.js')
+    const variant = { headingEdit: {}, departmentEdit: {}, revisionEdit: {} }
+    const key = hashOutcomeQualityStageValue(variant)
+    const childKey = hashOutcomeQualityStageValue({ ...variant, successorOf: key })
+    const input = { payloadSha256: 'a'.repeat(64), citationOmission: variant }
+    const original = { status: 'SUBMISSION_UNCERTAIN', input }
+    expect(independentRevisionInput({ [key]: original }, key)).toEqual({
+      ...input, citationOmission: { ...variant, successorOf: key },
+    })
+    expect(independentRevisionInput({ [key]: original, [childKey]: {} }, key)).toBeNull()
+    const prior = { status: 'COMPLETE', input: { ...input, citationOmission: { ...variant, successorOf: key } },
+      result: { transportReceipt: { payloadSha256: input.payloadSha256 } } }
+    const history = { [key]: original, [childKey]: prior }
+    const corrected = independentRevisionInput(history, key, 'b'.repeat(64))
+    expect(corrected).toEqual({ ...prior.input, payloadSha256: 'b'.repeat(64),
+      citationOmission: { ...prior.input.citationOmission, requestCorrection: 'BASELINE_SCOPE_V1' } })
+    const correctedKey = hashOutcomeQualityStageValue(corrected.citationOmission)
+    expect(independentRevisionInput({ ...history, [correctedKey]: {} }, key, 'b'.repeat(64))).toBeNull()
+    expect(independentRevisionInput(history, key, input.payloadSha256)).toBeNull()
+    expect(independentRevisionInput({ ...history, [childKey]: { ...prior, status: 'CLAIMED' } }, key, 'b'.repeat(64))).toBeNull()
+    expect(independentRevisionInput({ ...history, [childKey]: { ...prior, input } }, key, 'b'.repeat(64))).toBeNull()
+    expect(independentRevisionInput({ ...history, [childKey]: { ...prior, result: {} } }, key, 'b'.repeat(64))).toBeNull()
+    expect(independentRevisionInput({ [key]: { ...original, status: 'CLAIMED' } }, key)).toBeNull()
+    expect(independentRevisionInput({ [key]: { ...original, providerResponseId: 'resp_known' } }, key)).toBeNull()
+    expect(independentRevisionInput({ wrong: original }, 'wrong')).toBeNull()
+    expect(original).toEqual({ status: 'SUBMISSION_UNCERTAIN', input })
+  })
+
+  test('Preview ARL uses a second bounded history page without replacing primary records', async () => {
+    const { readPreviewRevisionHistory } = await import('../services/outcomeStudioService.js')
+    const record = { input: { citationOmission: { revisionEdit: {} } } }
+    const primary = { one: {}, two: {}, three: {}, four: {} }
+    expect(readPreviewRevisionHistory(primary)).toEqual({ records: primary, target: 1, hasCapacity: true })
+    expect(readPreviewRevisionHistory(primary, { five: record })?.records).toEqual({ ...primary, five: record })
+    const successors = { five: record, six: record, seven: record, eight: record }
+    expect(readPreviewRevisionHistory(primary, successors)?.target).toBe(2)
+    expect(readPreviewRevisionHistory(primary, successors, { 0: { nine: record } })?.records).toEqual({ ...primary, ...successors, nine: record })
+    expect(readPreviewRevisionHistory(primary, successors, { 1: { nine: record } })).toBeNull()
+    expect(readPreviewRevisionHistory(primary, successors, { 0: { five: record } })).toBeNull()
+    expect(readPreviewRevisionHistory(primary, { five: record }, { 0: { nine: record } })).toBeNull()
+    const fullPages = Object.fromEntries(Array.from({ length: 6 }, (_, page) =>
+      [page, Object.fromEntries(Array.from({ length: 4 }, (_, n) => [`page-${page}-${n}`, record]))]))
+    expect(readPreviewRevisionHistory(primary, successors, fullPages)?.hasCapacity).toBe(false)
+    expect(readPreviewRevisionHistory(primary, successors, { ...fullPages, 6: { extra: record } })).toBeNull()
+    expect(readPreviewRevisionHistory(primary, { one: record })).toBeNull()
+    expect(readPreviewRevisionHistory(primary, { five: {} })).toBeNull()
+    expect(readPreviewRevisionHistory(primary, { five: { ...record, oversized: 'x'.repeat(64 * 1024) } })).toBeNull()
+    expect(readPreviewRevisionHistory({ one: {} }, { five: record })).toBeNull()
+    expect(primary).toEqual({ one: {}, two: {}, three: {}, four: {} })
+  })
+
+  test('Preview ARL preserves unknown history after an exact completed corrected successor', async () => {
+    const { hasCompletedUnknownSuccessor } = await import('../services/outcomeStudioService.js')
+    const { hashOutcomeQualityStageValue: hash } = await import('../services/outcomeQualityStageExecutionService.js')
+    const omission = { headingEdit: {}, departmentEdit: {}, revisionEdit: {} }
+    const key = hash(omission)
+    const input = { payloadSha256: 'a'.repeat(64), citationOmission: omission }
+    const linked = { ...omission, successorOf: key }
+    const corrected = { ...linked, requestCorrection: 'BASELINE_SCOPE_V1' }
+    const result = payload => ({ transportReceipt: { payloadSha256: payload },
+      citationPresentation: { exactRevisionPresentation: { revisedCandidateSha256: 'c'.repeat(64) } } })
+    const record = (citationOmission, payloadSha256) => {
+      const savedResult = result(payloadSha256)
+      return { status: 'COMPLETE', input: { ...input, citationOmission, payloadSha256 },
+        result: savedResult, resultHash: hash(savedResult) }
+    }
+    const original = { status: 'SUBMISSION_UNCERTAIN', input }
+    const normal = record(linked, 'a'.repeat(64))
+    const next = record(corrected, 'b'.repeat(64))
+    const records = { [key]: original, [hash(linked)]: normal, [hash(corrected)]: next }
+    expect(hasCompletedUnknownSuccessor(records, key)).toBe(true)
+    for (const invalid of [undefined, { ...next, status: 'CLAIMED' }, { ...next, resultHash: 'invalid' },
+      { ...next, input: normal.input }, record(corrected, 'a'.repeat(64))]) {
+      expect(hasCompletedUnknownSuccessor({ ...records, [hash(corrected)]: invalid }, key)).toBe(false)
+    }
+    const changed = record(corrected, 'b'.repeat(64))
+    changed.result.citationPresentation.exactRevisionPresentation.revisedCandidateSha256 = 'd'.repeat(64)
+    changed.resultHash = hash(changed.result)
+    expect(hasCompletedUnknownSuccessor({ ...records, [hash(corrected)]: changed }, key)).toBe(false)
+    expect(hasCompletedUnknownSuccessor({ ...records, [hash(linked)]: undefined }, key)).toBe(false)
+    expect(hasCompletedUnknownSuccessor(records, 'unrelated')).toBe(false)
+    expect(original).toEqual({ status: 'SUBMISSION_UNCERTAIN', input })
+  })
+
+  test('Preview ARL history rejects wrong keys and corrupt saved heading receipts', async () => {
+    const { readPreviewRevisionRecord } = await import('../services/outcomeStudioService.js')
+    const { hashOutcomeQualityStageValue } = await import('../services/outcomeQualityStageExecutionService.js')
+    const parentResultHash = 'a'.repeat(64), parentCandidateSha256 = 'b'.repeat(64), payloadSha256 = 'c'.repeat(64)
+    const sectionKey = 'direct-answer-or-current-conclusion'
+    const before = '1) Original heading', after = '1) Revised heading'
+    const content = 'Intro\n' + before + '\nBody\n'
+    const headingEdit = { parentResultHash, parentCandidateSha256, before, after }
+    const key = hashOutcomeQualityStageValue({ parentResultHash, before, after })
+    const preview = { fingerprint: 'd'.repeat(64) }
+    const about = { resultHash: parentResultHash, result: { citationPresentation: { aboutRemitPresentation: {
+      sectionKey, content, reviewedCandidateSha256: parentCandidateSha256,
+    } } } }
+    const result = { previewFingerprint: preview.fingerprint, transportReceipt: { payloadSha256 },
+      citationPresentation: { exactHeadingPresentation: { sectionKey, before, after, offset: 6,
+        content: content.replace(before, after), parentResultHash, baselineCandidateSha256: parentCandidateSha256,
+        reviewedCandidateSha256: 'e'.repeat(64),
+      } } }
+    const record = { status: 'COMPLETE', previewFingerprint: preview.fingerprint, result,
+      resultHash: hashOutcomeQualityStageValue(result), input: { payloadSha256, citationOmission: { headingEdit } } }
+    const base = { key, record, preview, about, headingVariants: {} }
+    expect(readPreviewRevisionRecord(base)?.review.status).toBe('COMPLETE')
+    expect(readPreviewRevisionRecord({ ...base, key: 'wrong' })).toBeNull()
+    expect(readPreviewRevisionRecord({ ...base, record: { ...record, resultHash: 'invalid' } })).toBeNull()
+    expect(readPreviewRevisionRecord({ ...base, record: { ...record, input: { ...record.input, payloadSha256: 'changed' } } })).toBeNull()
+    expect(readPreviewRevisionRecord({ ...base, about: { ...about, resultHash: 'changed' } })).toBeNull()
+    const badResult = structuredClone(result)
+    badResult.citationPresentation.exactHeadingPresentation.content += ' Changed'
+    expect(readPreviewRevisionRecord({ ...base, record: {
+      ...record, result: badResult, resultHash: hashOutcomeQualityStageValue(badResult),
+    } })).toBeNull()
+  })
+
+  test('Preview ARL reopens a compact exact revision only if the complete reconstructed text matches', async () => {
+    const { readExactRevisionPresentation } = await import('../services/outcomeStudioService.js')
+    const { hashOutcomeQualityStageValue } = await import('../services/outcomeQualityStageExecutionService.js')
+    const revision = { parentResultHash: 'a'.repeat(64), parentCandidateSha256: 'b'.repeat(64) }
+    const sections = [{ sectionKey: 'direct-answer-or-current-conclusion', content: 'Exact revised text' }]
+    const identity = { ...revision, revisedCandidateSha256: 'c'.repeat(64) }
+    const legacy = { ...identity, sections }
+    const compact = { ...identity, storageVersion: 1, sectionHashes: sections.map(({ sectionKey, content }) => ({
+      sectionKey, contentSha256: hashOutcomeQualityStageValue(content),
+    })) }
+    expect(readExactRevisionPresentation(legacy, sections, revision)).toEqual(legacy)
+    expect(readExactRevisionPresentation(compact, sections, revision)).toEqual(legacy)
+    expect(readExactRevisionPresentation(compact, [{ ...sections[0], content: 'Changed' }], revision)).toBeNull()
+    expect(readExactRevisionPresentation({ ...compact, storageVersion: 2 }, sections, revision)).toBeNull()
+    expect(readExactRevisionPresentation(compact, sections, { ...revision, parentResultHash: 'd'.repeat(64) })).toBeNull()
+  })
+
+  test('customer content preserves explicit renderer metadata after debug API retirement', async () => {
+    const { projectOutcomeCustomerContent } = await import('../services/outcomeStudioService.js')
+    const old = { markdown: '# Title' }
+    expect(projectOutcomeCustomerContent(old)).toEqual(old)
+    expect(projectOutcomeCustomerContent({ ...old, markdownHeadingOffset: 0 })).toEqual({ ...old, markdownHeadingOffset: 0 })
+    expect(projectOutcomeCustomerContent({ ...old, markdownHeadingOffset: 2 })).toEqual(old)
+    expect(projectOutcomeCustomerContent({ ...old, sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' })).toEqual({ ...old, sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' })
+    expect(projectOutcomeCustomerContent({ ...old, sourceQuoteFormat: 'UNKNOWN' })).toEqual(old)
+  })
+
+  test('reasoning review acknowledgement stays scoped and preserves uncertainty', async () => {
+    const { recordOutcomeRlReasoningClaimReceipt: record, outcomeRlReasoningClaimTerminalFields: finish } = await import('../services/outcomeStudioService.js')
+    const { projectOutcomeRlReasoningInvocationProfile, hashOutcomeRlReasoningInvocationProfile } = await import('../services/outcomeRlReasoningInvocationProfile.js')
+    const invocationProfile = projectOutcomeRlReasoningInvocationProfile()
+    const invocationProfileHash = hashOutcomeRlReasoningInvocationProfile(invocationProfile)
+    const fresh = () => ({ token: '11111111-1111-4111-8111-111111111111', status: 'CLAIMED',
+      expectedFailedFingerprint: 'a'.repeat(64), invocationProfile, invocationProfileHash })
+    const claim = fresh(), path = 'contextBindings.developmentRlReasoningReview'
+    const scope = { sessionRecordId: 'session-record', tenantId: 'tenant', customerId: 'customer',
+      runtimeInstanceId: 'runtime', planFingerprint: 'b'.repeat(64) }
+    const model = { updateOne: jest.fn(async () => ({ matchedCount: 1 })) }
+    const queued = { requestIdentity: 'c'.repeat(64), responseId: 'resp_actual_ack_unit', status: 'queued' }
+    await record({ ...scope, claim, receipt: queued, model })
+    expect(claim.providerReceipt).toEqual(queued)
+    expect(claim.providerUsageObservation).toBe('NOT_REPORTED')
+    expect(model.updateOne.mock.calls[0][0]).toEqual(expect.objectContaining({ _id: 'session-record', tenantId: 'tenant',
+      customerId: 'customer', runtimeInstanceId: 'runtime', 'contextBindings.requestPlan.planFingerprint': 'b'.repeat(64),
+      [path + '.token']: claim.token, [path + '.status']: 'CLAIMED', [path + '.invocationProfileHash']: invocationProfileHash,
+      [path + '.expectedFailedFingerprint']: 'a'.repeat(64), [path + '.providerReceipt']: { $exists: false } }))
+    const incomplete = { ...queued, status: 'incomplete', tokenUsage: { outputTokens: 4000, reasoningTokens: 0 } }
+    await record({ ...scope, claim, receipt: incomplete, model })
+    expect(claim.providerReceipt).toEqual(incomplete)
+    expect(claim.providerUsageObservation).toBe('REPORTED_WITH_THIS_RESPONSE')
+    await record({ ...scope, claim, receipt: { ...queued, status: 'incomplete' }, model })
+    expect(claim.providerReceipt.tokenUsage).toEqual({ outputTokens: 4000, reasoningTokens: 0 })
+    expect(claim.providerUsageObservation).toBe('PRESERVED_PREVIOUS_OBSERVATION')
+    model.updateOne.mockClear()
+    await expect(record({ ...scope, claim, receipt: { ...queued, responseId: 'resp_changed', status: 'incomplete' }, model })).rejects.toThrow()
+    await expect(record({ ...scope, claim, receipt: { ...queued, status: 'completed' }, model })).rejects.toThrow()
+    await expect(record({ ...scope, claim, receipt: { ...queued, tokenUsage: { reasoningTokens: -1 } }, model })).rejects.toThrow()
+    await expect(record({ ...scope, claim: { ...fresh(), invocationProfileHash: 'd'.repeat(64) }, receipt: queued, model })).rejects.toThrow()
+    expect(model.updateOne).not.toHaveBeenCalled()
+    const rejected = fresh()
+    await expect(record({ ...scope, claim: rejected, receipt: queued,
+      model: { updateOne: jest.fn(async () => ({ matchedCount: 0 })) } })).rejects.toThrow()
+    expect(rejected.providerReceipt).toBeUndefined()
+    const persisted = {}
+    await expect(record({ ...scope, claim: fresh(), receipt: queued, model: { updateOne: jest.fn(async (filter, update) => {
+      Object.assign(persisted, update.$set)
+      throw new Error('ambiguous write acknowledgement')
+    }) } })).rejects.toThrow()
+    Object.assign(persisted, finish({ completed: false }))
+    expect(persisted[path + '.providerReceipt']).toEqual(queued)
+    expect(persisted[path + '.status']).toBe('SUBMISSION_UNCERTAIN')
+    expect(finish({ completed: false, stageExecutionId: 'saved-failed-stage' })).toEqual({
+      [path + '.status']: 'REVIEW_SAVED', [path + '.stageExecutionId']: 'saved-failed-stage' })
+    expect(Object.keys(finish({ completed: true }))).toEqual([path + '.status'])
+    const locationPath = 'contextBindings.developmentNativeEvidenceLocationRevision'
+    const locationClaim = fresh()
+    model.updateOne.mockClear()
+    await record({ ...scope, claim: locationClaim, receipt: queued, claimPath: locationPath, model })
+    expect(model.updateOne.mock.calls[0][0][locationPath + '.token']).toBe(locationClaim.token)
+    expect(model.updateOne.mock.calls[0][1].$set[locationPath + '.providerReceipt']).toEqual(queued)
+    expect(finish({ completed: false, stageExecutionId: 'saved-location-review', claimPath: locationPath })).toEqual({
+      [locationPath + '.status']: 'REVIEW_SAVED', [locationPath + '.stageExecutionId']: 'saved-location-review' })
+    model.updateOne.mockClear()
+    await expect(record({ ...scope, claim: fresh(), receipt: queued, claimPath: 'contextBindings.arbitrary', model })).rejects.toThrow()
+    expect(model.updateOne).not.toHaveBeenCalled()
+    expect(() => finish({ completed: true, claimPath: 'contextBindings.arbitrary' })).toThrow()
+
+  })
+
+  test('keeps historical successor byte guards while public input is retired', async () => {
+    const { validateGenerateRuntimeOutcomeResponse } = await import('../validators/runtimeInstance.validator.js')
+    const { buildDevelopmentDraftSuccessor } = await import('../services/outcomeArlMeaningReviewService.js')
+    const sectionKey = 'direct-answer-or-current-conclusion'
+    const parentPreviewFingerprint = 'a'.repeat(64)
+    const before = 'é'.repeat(2304)
+    const parent = { fingerprint: parentPreviewFingerprint, title: 'Draft', sections: [{ sectionKey, content: before }] }
+    const edit = { sectionKey, index: 0, before, after: 'a'.repeat(4608) }
+    const successor = { parentPreviewFingerprint, edits: [edit], payloadSha256: 'b'.repeat(64) }
+    const accepts = body => {
+      const next = jest.fn()
+      validateGenerateRuntimeOutcomeResponse({ body }, { status: () => ({ json: () => {} }) }, next)
+      return next.mock.calls.length > 0
+    }
+    expect(accepts({ developmentPreviewSuccessor: successor })).toBe(false)
+    expect(buildDevelopmentDraftSuccessor(successor, parent)?.sections[0].content).toBe(edit.after)
+    for (const oversized of [{ ...edit, after: edit.after + 'a' }, { ...edit, before: before + 'a' }]) {
+      const input = { ...successor, edits: [oversized] }
+      expect(accepts({ developmentPreviewSuccessor: input })).toBe(false)
+      expect(buildDevelopmentDraftSuccessor(input, {
+        ...parent, sections: [{ sectionKey, content: oversized.before }],
+      })).toBeNull()
+    }
+    const legacy = { ...edit, before: 'a'.repeat(4097), after: 'b' }
+    expect(accepts({ developmentPreviewSuccessor: { ...successor, edits: Array(3).fill(legacy) } })).toBe(false)
+    expect(accepts({ developmentDraftPreview: { expectedWorkingDraftOutputFingerprint: 'a'.repeat(64),
+      expectedArlAttemptFingerprint: 'b'.repeat(64), edits: Array(4).fill(legacy) } })).toBe(false)
+    expect(buildDevelopmentDraftSuccessor(successor, { ...parent, fingerprint: 'c'.repeat(64) })).toBeNull()
+    expect(buildDevelopmentDraftSuccessor({ ...successor, edits: [{
+      ...edit, after: 'Captured source citations (',
+    }] }, parent)).toBeNull()
+  })
+
+  test('Preview ARL continuation derives only a reachable completed head', async () => {
+    const { readDevelopmentPreviewContinuations } = await import('../services/outcomeStudioService.js')
+    const { buildDevelopmentDraftSuccessor } = await import('../services/outcomeArlMeaningReviewService.js')
+    const { hashOutcomeQualityStageValue } = await import('../services/outcomeQualityStageExecutionService.js')
+    const sectionKey = 'assumptions-limitations-and-uncertainty'
+    const makeInput = (parent, before, after) => ({ parentPreviewFingerprint: parent.fingerprint,
+      edits: [{ sectionKey, index: 0, before, after }] })
+    const sections = [{ sectionKey, title: 'Limitations', content: 'a' }]
+    const root = { title: 'Draft', sections, fingerprint: hashOutcomeQualityStageValue(sections) }
+    const input = makeInput(root, 'a', 'b')
+    const child = buildDevelopmentDraftSuccessor(input, root)
+    const result = { previewFingerprint: child.fingerprint, transportReceipt: { payloadSha256: 'a'.repeat(64) } }
+    const record = { input, previewFingerprint: child.fingerprint, status: 'COMPLETE', result,
+      resultHash: hashOutcomeQualityStageValue(result) }
+    const history = { [root.fingerprint]: record }
+    const chain = readDevelopmentPreviewContinuations(root, history)
+    expect(chain.canContinue).toBe(true)
+    expect(chain.entries.at(-1).preview).toEqual(child)
+    const sameDraft = { parentPreviewFingerprint: child.fingerprint, edits: [] }
+    expect(buildDevelopmentDraftSuccessor(sameDraft, child)).toBe(child)
+    expect(buildDevelopmentDraftSuccessor(sameDraft, root)).toBeNull()
+    expect(readDevelopmentPreviewContinuations(root, { ...history, [child.fingerprint]: {
+      ...record, input: sameDraft, status: 'CLAIMED',
+    } })).toBeNull()
+    expect(buildDevelopmentDraftSuccessor(input, child)).toBeNull()
+    expect(readDevelopmentPreviewContinuations(root, { ...history, dangling: record })).toBeNull()
+    expect(readDevelopmentPreviewContinuations(root, { [child.fingerprint]: record })).toBeNull()
+    expect(readDevelopmentPreviewContinuations(root, { [root.fingerprint]: { ...record, status: 'CLAIMED' } }).canContinue).toBe(false)
+    expect(readDevelopmentPreviewContinuations(root, { [root.fingerprint]: { ...record, resultHash: 'changed' } }).canContinue).toBe(false)
+    const returning = { ...record, input: makeInput(child, 'b', 'a'), previewFingerprint: root.fingerprint, status: 'CLAIMED' }
+    expect(readDevelopmentPreviewContinuations(root, { ...history, [child.fingerprint]: returning })).toBeNull()
+    const fullHistory = {}
+    let head = root
+    for (let index = 0; index < 10; index += 1) {
+      if (index === 8) {
+        expect(readDevelopmentPreviewContinuations(root, fullHistory)).toMatchObject({ canContinue: true })
+      }
+      if (index === 9) {
+        const completed = readDevelopmentPreviewContinuations(root, fullHistory)
+        expect(completed.canContinue).toBe(false)
+        expect(completed.entries).toHaveLength(9)
+        expect(completed.entries.at(-1).preview).toEqual(head)
+      }
+      const edit = makeInput(head, head.sections[0].content, String(index))
+      const next = buildDevelopmentDraftSuccessor(edit, head)
+      const savedResult = { ...result, previewFingerprint: next.fingerprint }
+      fullHistory[head.fingerprint] = { ...record, input: edit, result: savedResult,
+        previewFingerprint: next.fingerprint, resultHash: hashOutcomeQualityStageValue(savedResult) }
+      head = next
+    }
+    expect(readDevelopmentPreviewContinuations(root, fullHistory)).toBeNull()
+    expect(readDevelopmentPreviewContinuations(root, { [root.fingerprint]: { ...record, padding: 'x'.repeat(256 * 1024) } })).toBeNull()
+  })
+
+  test('Save-only draft preview is scoped and write-once without invoking ARL', async () => {
+    const { generateRuntimeOutcomeResponse } = await import('../services/outcomeStudioService.js')
+    const { default: env } = await import('../config/env.js')
+    const runtime = makeOutputLabReadyRuntime()
+    const requestPlan = { requestId: 'preview-request', planId: 'preview-plan', planFingerprint: 'f'.repeat(64) }
+    const session = makeOutcomeSessionRecord({ contextBindings: { requestPlan } })
+    OutcomeSession.findOne.mockReturnValue(buildLeanQuery(session))
+    const messageId = 'out_msg_plan_' + createHash('sha256').update('preview-request:preview-plan').digest('hex')
+    const provider = jest.fn()
+    const preview = { status: 'UNREVIEWED', sections: [] }
+    const read = jest.fn().mockResolvedValue({ draftPreview: preview })
+    const input = { runtimeInstanceId: RUNTIME_INSTANCE_ID, sessionId: session.sessionId, messageId,
+      developmentDraftPreview: { edits: [] }, arlMeaningReviewProviderAdapterFactory: provider,
+      deps: { assertMutationPermission: async () => runtime, readDevelopmentParagraphComparison: read } }
+    const previous = env.appEnv
+    try {
+      env.appEnv = 'production'
+      await expect(generateRuntimeOutcomeResponse(input)).rejects.toMatchObject({ status: 403 })
+      env.appEnv = 'development'
+      await expect(generateRuntimeOutcomeResponse({ ...input, messageId: 'other' })).rejects.toMatchObject({ status: 409 })
+      expect(read).not.toHaveBeenCalled()
+      expect(OutcomeSession.updateOne).not.toHaveBeenCalled()
+      read.mockResolvedValueOnce({ draftPreview: null })
+      await expect(generateRuntimeOutcomeResponse(input)).rejects.toMatchObject({ status: 409 })
+      expect(OutcomeSession.updateOne).not.toHaveBeenCalled()
+      OutcomeSession.updateOne.mockResolvedValueOnce({ matchedCount: 1 }).mockResolvedValueOnce({ matchedCount: 0 })
+      await expect(generateRuntimeOutcomeResponse(input)).resolves.toEqual({ draftPreview: preview })
+      await expect(generateRuntimeOutcomeResponse(input)).rejects.toMatchObject({ status: 409 })
+      expect(OutcomeSession.updateOne).toHaveBeenCalledWith(expect.objectContaining({
+        tenantId: runtime.tenantId, customerId: runtime.customerId,
+        'contextBindings.developmentDraftPreview': { $exists: false },
+      }), { $set: { 'contextBindings.developmentDraftPreview': input.developmentDraftPreview } }, { timestamps: false })
+      expect(provider).not.toHaveBeenCalled()
+    } finally {
+      env.appEnv = previous
+    }
+  })
+
+  test('Save-only draft preview applies sequential edits and rejects stale or tampered parents', async () => {
+    const { buildDevelopmentDraftPreview, buildDevelopmentDraftSuccessor } = await import('../services/outcomeArlMeaningReviewService.js')
+    const sections = [
+      { sectionKey: 'direct-answer-or-current-conclusion', content: 'one two\nCaptured source citations (unchanged)' },
+      { sectionKey: 'assumptions-limitations-and-uncertainty', content: 'three' },
+      { sectionKey: 'implications-decisions-required-or-recommended-next-actions', content: 'four' },
+    ]
+    const draft = { outputFingerprint: 'parent', outputSnapshot: { sections } }
+    const review = { attemptFingerprint: 'review' }
+    const input = { expectedWorkingDraftOutputFingerprint: 'parent', expectedArlAttemptFingerprint: 'review',
+      edits: [[0, 0, 'one', 'first'], [0, 6, 'two', 'second'], [1, 0, 'three', 'third'], [2, 0, 'four', 'fourth']]
+        .map(([section, index, before, after]) => ({ sectionKey: sections[section].sectionKey, index, before, after })) }
+    const preview = buildDevelopmentDraftPreview(input, draft, review)
+    expect(preview.sections.map(row => row.content)).toEqual(['first second\nCaptured source citations (unchanged)', 'third', 'fourth'])
+    expect(buildDevelopmentDraftPreview(input, draft, review)).toEqual(preview)
+    expect(sections[0].content).toBe('one two\nCaptured source citations (unchanged)')
+    expect(buildDevelopmentDraftPreview(input, draft, { attemptFingerprint: 'stale' })).toBeNull()
+    expect(buildDevelopmentDraftPreview({ ...input, edits: [input.edits[0], { ...input.edits[1], index: 4 }, ...input.edits.slice(2)] }, draft, review)).toBeNull()
+    const successor = { parentPreviewFingerprint: preview.fingerprint,
+      edits: [[0, 0, 'first', 'one'], [0, 4, 'second', 'two'], [1, 0, 'third', 'three']]
+        .map(([section, index, before, after]) => ({ sectionKey: sections[section].sectionKey, index, before, after })) }
+    expect(buildDevelopmentDraftSuccessor(successor, preview).sections.map(row => row.content))
+      .toEqual(['one two\nCaptured source citations (unchanged)', 'three', 'fourth'])
+    expect(buildDevelopmentDraftSuccessor({ ...successor, parentPreviewFingerprint: 'stale' }, preview)).toBeNull()
+    expect(buildDevelopmentDraftSuccessor({ ...successor, edits: successor.edits.toReversed() }, preview)).toBeNull()
+    expect(preview.sections[0].content).toBe('first second\nCaptured source citations (unchanged)')
+    const savedSuccessor = buildDevelopmentDraftSuccessor(successor, preview)
+    const singleEdit = { parentPreviewFingerprint: savedSuccessor.fingerprint,
+      edits: [{ sectionKey: sections[0].sectionKey, index: 0, before: 'one', after: 'one (passage 4)' }] }
+    expect(buildDevelopmentDraftSuccessor(singleEdit, savedSuccessor).sections[0].content)
+      .toBe('one (passage 4) two\nCaptured source citations (unchanged)')
+    expect(buildDevelopmentDraftSuccessor(singleEdit, preview)).toBeNull()
+    expect(buildDevelopmentDraftSuccessor({ ...singleEdit, edits: [...singleEdit.edits, ...singleEdit.edits] }, savedSuccessor)).toBeNull()
+  })
+
+  test.each([
+    { allowReadyWithGaps: true },
+    { developmentComparison: {} },
+    { developmentPreviewReview: 'a'.repeat(64) },
+    { developmentPreviewPairReview: 'a'.repeat(64) },
+    { developmentPreviewSuccessor: { parentPreviewFingerprint: 'a'.repeat(64), payloadSha256: 'b'.repeat(64), edits: [] } },
+    { malformedEdit: true },
+  ])('Outcome Studio rejects an invalid save-only preview before runtime lookup (%j)', async ({ malformedEdit, ...flags }) => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const edit = { sectionKey: 'direct-answer-or-current-conclusion', index: 0, before: 'a', after: 'b' }
+    const res = await request
+      .post(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/outcome-studio/sessions/out_sess_existing_fixture/messages/out_msg_existing_fixture/generate-response`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ ...flags, developmentDraftPreview: {
+        expectedWorkingDraftOutputFingerprint: 'a'.repeat(64),
+        expectedArlAttemptFingerprint: 'b'.repeat(64),
+        edits: malformedEdit ? [edit] : [edit, edit, edit, edit],
+      } })
+
+    expect(res.status).toBe(422)
+    expect(RuntimeInstance.findOne).not.toHaveBeenCalled()
+    expect(OutcomeSession.updateOne).not.toHaveBeenCalled()
+  })
+
   test('Outcome Studio response generation rejects payload fields before runtime lookup', async () => {
     const token = await getAccessTokenForUser(makeCustomerAdmin())
 
@@ -24297,6 +25181,112 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(OutcomeAssetVersion.find).not.toHaveBeenCalled()
   })
 
+  describe('Outcome Studio retired debugging API boundary', () => {
+    const route = `/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/outcome-studio/sessions/out_sess_existing_fixture`
+    const retiredKeys = [
+    "developmentComparison",
+    "developmentDraftPreview",
+    "developmentPreviewReview",
+    "developmentPreviewPairReview",
+    "developmentPreviewSuccessor",
+    "developmentPreviewAdopt",
+    "developmentRlTransportReview",
+    "developmentNativeExpressionRevision",
+    "developmentNativeExpressionRefinement",
+    "developmentRlOutputContractReview",
+    "developmentRlAuditViewReview",
+    "developmentNativePresentationRevision",
+    "developmentNativeSurfaceRevision",
+    "developmentNativeScopedSurfaceRevision",
+    "developmentRlPlainSurfaceReview",
+    "developmentRlOutlineReview",
+    "developmentNativeNavigationRevision",
+    "developmentRlApprovedMeaningReview",
+    "developmentNativeAccessibilityRevision",
+    "developmentNativeDocumentRevision",
+    "developmentRlApplicabilityReview",
+    "developmentNativeSectionAlignmentRevision",
+    "developmentNativePortableQuotationRevision",
+    "developmentNativeVisibleQuotationRevision",
+    "developmentNativeQuoteSpacingRevision",
+    "developmentNativeAnswerSummaryRevision",
+    "developmentNativeLabelledQuoteRevision",
+    "developmentNativeQuoteLeadInRevision",
+    "developmentNativeContextualCitationRevision",
+    "developmentRlTitleScopeReview",
+    "developmentRlRenderingCueReview",
+    "developmentRlReasoningReview",
+    "developmentNativeEvidenceLocationRevision"
+]
+    const setup = () => {
+      RuntimeInstance.findOne = jest.fn().mockReturnValue(buildLeanQuery(makeOutputLabReadyRuntime()))
+      const stored = makeOutcomeSessionRecord({ contextBindings: {
+        requestPlan: { requestId: 'saved-request', planId: 'saved-plan', planFingerprint: 'a'.repeat(64) },
+        developmentDraftPreview: { retained: 'PRIVATE_SAVED_PREVIEW' },
+        developmentPreviewAdoption: { retained: 'PRIVATE_SAVED_ADOPTION' },
+      } })
+      OutcomeSession.findOne.mockReturnValue(buildLeanQuery(stored))
+      OutcomeMessage.find.mockReturnValue(buildRuntimeInstanceFindChain([]))
+      OutcomeDraft.find.mockReturnValue(buildRuntimeInstanceFindChain([]))
+      OutcomeAsset.find.mockReturnValue(buildRuntimeInstanceFindChain([]))
+      OutcomeQualityStageExecution.find.mockImplementation(() => { throw new Error('Retired debug read must not execute') })
+      return stored
+    }
+    test.each(['development', 'test', 'production'])('session detail omits all debug projections in %s without loading their records', async appEnv => {
+      const stored = setup(), original = JSON.stringify(stored)
+      const { default: env } = await import('../config/env.js')
+      const previous = env.appEnv
+      try {
+        env.appEnv = appEnv
+        const res = await request.get(route).set('Authorization', `Bearer ${await getAccessTokenForUser(makeCustomerAdmin())}`)
+        expect(res.status).toBe(200)
+        for (const key of ['currentLocalTrace', 'executionDiagnostics', 'developmentComparison', 'savedDraftLineage'])
+          expect(res.body.data).not.toHaveProperty(key)
+        expect(res.body.data).toMatchObject({ sessionId: stored.sessionId, messages: [], drafts: [], assets: [] })
+        expect(JSON.stringify(res.body.data)).not.toMatch(/PRIVATE_SAVED_PREVIEW|PRIVATE_SAVED_ADOPTION/)
+        expect(OutcomeQualityStageExecution.find).not.toHaveBeenCalled()
+        expect(GovernedRuntimeArtifact.findOne).not.toHaveBeenCalled()
+        expect(OutcomeKnowledgeCompositionPlan.findOne).not.toHaveBeenCalled()
+        expect(AuditLog.createLog).not.toHaveBeenCalled()
+        expect(JSON.stringify(stored)).toBe(original)
+      } finally { env.appEnv = previous }
+    })
+    test.each(retiredKeys)('generate rejects retired %s before runtime, provider, audit or persistence work', async key => {
+      setup()
+      const providerFactory = jest.fn()
+      app.locals.outcomeStudioReasoningDeps.arlMeaningReviewProviderAdapterFactory = providerFactory
+      const res = await request.post(`${route}/messages/out_msg_existing_fixture/generate-response`)
+        .set('Authorization', `Bearer ${await getAccessTokenForUser(makeCustomerAdmin())}`)
+        .send({ [key]: 'a'.repeat(64) })
+      expect(res.status).toBe(422)
+      expect(res.body.error.code).toBe('VALIDATION_FAILED')
+      expect(RuntimeInstance.findOne).not.toHaveBeenCalled()
+      expect(OutcomeSession.findOne).not.toHaveBeenCalled()
+      expect(OutcomeMessage.findOne).not.toHaveBeenCalled()
+      expect(providerFactory).not.toHaveBeenCalled()
+      expect(OutcomeQualityStageExecution.prototype.save).not.toHaveBeenCalled()
+      expect(OutcomeMessage.prototype.save).not.toHaveBeenCalled()
+      expect(AuditLog.createLog).not.toHaveBeenCalled()
+    })
+    test.each([{}, { allowReadyWithGaps: false }, { allowReadyWithGaps: true }])('normal Generate payload remains admitted: %j', async body => {
+      const { validateGenerateRuntimeOutcomeResponse } = await import('../validators/runtimeInstance.validator.js')
+      const req = { body: { ...body } }, next = jest.fn()
+      validateGenerateRuntimeOutcomeResponse(req, { status: () => ({ json: () => {} }) }, next)
+      expect(next).toHaveBeenCalledTimes(1)
+      expect(req.body).toEqual({ allowReadyWithGaps: body.allowReadyWithGaps ?? false })
+    })
+    test('session auth and selected runtime scope still reject before debug or session reads', async () => {
+      setup()
+      expect((await request.get(route)).status).toBe(401)
+      RuntimeInstance.findOne.mockReturnValue(buildLeanQuery(null))
+      const res = await request.get(`${route}?customerId=${OTHER_CUSTOMER_ID}&tenantId=${OTHER_TENANT_ID}`)
+        .set('Authorization', `Bearer ${await getAccessTokenForUser(makeCustomerAdmin())}`)
+      expect(res.status).toBe(404)
+      expect(OutcomeSession.findOne).not.toHaveBeenCalled()
+      expect(OutcomeQualityStageExecution.find).not.toHaveBeenCalled()
+    })
+  })
+
   test('Outcome Studio session detail returns a scoped sanitized session', async () => {
     const runtimeInstance = makeOutputLabReadyRuntime()
     RuntimeInstance.findOne = jest.fn().mockReturnValue(buildLeanQuery(runtimeInstance))
@@ -24330,6 +25320,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       .set('Authorization', `Bearer ${token}`)
 
     expect(res.status).toBe(200)
+    expect(JSON.stringify(res.body)).not.toContain('__evidenceSnapshotControl')
+    expect(JSON.stringify(res.body)).not.toContain('lockedEvidenceSnapshot')
+    expect(res.body.data).not.toHaveProperty('savedDraftLineage')
+    expect(OutcomeDraft.find).toHaveBeenCalledTimes(1)
     expect(OutcomeSession.findOne).toHaveBeenCalledWith({
       runtimeInstanceId: RUNTIME_INSTANCE_ID,
       sessionId: 'out_sess_existing_fixture',
@@ -25121,6 +26115,62 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(OutcomeAssetVersion.findOne).not.toHaveBeenCalled()
     expect(OutcomeAssetVersion.find).not.toHaveBeenCalled()
     expect(AuditLog.createLog).not.toHaveBeenCalled()
+  })
+
+  test('Outcome Studio saved governed draft preview admits exact historical aliases only with the iteration-owned current passed chain', async () => {
+    const runtimeInstance = makeOutputLabReadyRuntime()
+    const draft = makeOutcomeDraftRecord()
+    const requestPlan = { requestId: 'request-unit', planId: 'plan-unit', planFingerprint: 'a'.repeat(64) }
+    const stageKeys = ['FRAMEWORK_GUIDANCE', 'WORKING_DRAFT', 'ARL_MEANING_REVIEW', 'OUTCOME_NARRATIVE_PLAN', 'OUTPUT_SHAPING', 'RENDERED_EXPRESSION_RL']
+    const chain = { contractVersion: 'outcome-studio.governed-quality-chain.v1', status: 'PASSED', ...requestPlan,
+      draftId: draft.draftId, draftIterationId: draft.currentIterationId,
+      stages: stageKeys.map((stageKey, index) => ({ stageKey, stageOrder: index + 1, status: 'SUCCEEDED',
+        stageExecutionId: 'stage-' + index, attemptFingerprint: String(index + 1).repeat(64), outputFingerprint: 'b'.repeat(64),
+        predecessorStageExecutionId: index ? 'stage-' + (index - 1) : '',
+        predecessorAttemptFingerprint: index ? String(index).repeat(64) : '',
+        grrExecutionId: 'execution-' + index, grrRuntimeArtifactId: 'artifact-' + index })) }
+    const legacy = { validationScope: 'OUTCOME_DRAFT_ITERATION', status: 'PASS', result: 'ALLOW',
+      outcomeAssetId: draft.draftId, outcomeAssetVersionId: draft.currentIterationId }
+    const iteration = makeOutcomeDraftIterationRecord({ validationSummary: legacy,
+      lineageSummary: { grrProviderMode: 'LIVE_TEST', governedQualityChain: chain },
+      customerContent: { markdown: '# Source-attributed briefing\n\n> Captured passage.', sections: [],
+        markdownHeadingOffset: 0, sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } })
+    RuntimeInstance.findOne = jest.fn().mockReturnValue(buildLeanQuery(runtimeInstance))
+    const session = makeOutcomeSessionRecord()
+    session.contextBindings = { ...session.contextBindings, requestPlan }
+    OutcomeSession.findOne.mockReturnValue(buildLeanQuery(session))
+    OutcomeDraft.findOne.mockReturnValue(buildLeanQuery({ ...draft, lineageSummary: { governedQualityChain: chain } }))
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const read = value => {
+      OutcomeDraftIteration.findOne.mockReturnValue(buildLeanQuery(value))
+      return request.get(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/outcome-studio/sessions/out_sess_existing_fixture/drafts/${draft.draftId}/preview`)
+        .set('Authorization', `Bearer ${token}`)
+    }
+    const res = await read(iteration)
+    expect(res.status).toBe(200)
+    expect(res.body.data).toEqual(expect.objectContaining({ markdown: iteration.customerContent.markdown,
+      markdownHeadingOffset: 0, sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' }))
+    for (const change of [
+      { validationSummary: { ...legacy, outcomeAssetId: 'another-draft' } },
+      { validationSummary: { ...legacy, outcomeAssetVersionId: '' } },
+      { validationSummary: { ...legacy, draftId: draft.draftId } },
+      { validationSummary: { ...legacy, draftIterationId: 'different' } },
+      { validationSummary: { ...legacy, validationScope: 'OUTCOME_ASSET_VERSION' } },
+      { validationSummary: { ...legacy, status: 'FAIL', result: 'BLOCK' } },
+      { lineageSummary: {} },
+      { lineageSummary: { governedQualityChain: { ...chain, status: 'FAILED' } } },
+      { lineageSummary: { governedQualityChain: { ...chain, planId: 'old-plan' } } },
+      { lineageSummary: { governedQualityChain: { ...chain, stages: chain.stages.slice(1) } } },
+      { lineageSummary: { governedQualityChain: { ...chain, draftIterationId: 'old-iteration' } } },
+    ]) {
+      const blocked = await read({ ...iteration, ...change })
+      expect(blocked.status).toBe(409)
+    }
+    expect(OutcomeDraft.prototype.save).not.toHaveBeenCalled()
+    expect(OutcomeDraftIteration.prototype.save).not.toHaveBeenCalled()
+    expect(OutcomeSession.updateOne).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
+    expect(iteration.validationSummary).toEqual(legacy)
   })
 
   test('Outcome Studio working draft preview returns only current validated customer content without writes', async () => {
@@ -27318,7 +28368,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
                   displayProjection: expect.objectContaining({
                     suggestedFromDiscovery: expect.objectContaining({
                       bullets: expect.arrayContaining([
-                        'Offer-led business context',
+                        'Offer context',
                       ]),
                     }),
                     generatedInsight: expect.objectContaining({
@@ -30543,7 +31593,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       framework_state: baseFrameworkState,
     })
     const apiSectionPurpose =
-      'Capture the strategic outcomes this value narrative should support.'
+      'Capture the strategic outcomes this value narrative should support: procurement onboarding forecasting reporting collaboration documentation negotiation.'
     const candidateExecutionContract = makeCurrentProfileExecutionContract(fixture)
     candidateExecutionContract.sectionIdentity.purpose = apiSectionPurpose
     const { generated: candidateGenerated } = buildEnrichedGeneratedSection({
@@ -30626,11 +31676,13 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(calibration).toEqual(expect.objectContaining({
       version: 'business-interpretation-token-jaccard-v2',
       threshold: 0.75,
-      maximumScore: 0.771429,
+      maximumScore: 0.80597,
       topMatchSectionKey: 'released_clone',
       passed: false,
     }))
     expect(calibration.comparisons[0]).toEqual(expect.objectContaining({
+      targetTokenCount: 62,
+      peerTokenCount: 59,
       intersectionCount: 54,
       passed: false,
     }))
@@ -30701,7 +31753,8 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       similarityResult: expect.objectContaining({
         version: 'business-interpretation-token-jaccard-v2',
         threshold: 0.75,
-        maximumScore: 0.771429,
+        maximumScore: 0.80597,
+        comparisons: [expect.objectContaining({ targetTokenCount: 62, peerTokenCount: 59, intersectionCount: 54, passed: false })],
         topMatchSectionKey: 'released_clone',
         passed: false,
       }),
@@ -31126,8 +32179,8 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     }))
     expect(persistedSection.generated.content).not.toMatch(/\b\d+%|\bROI of\b|competitor/i)
     expect(persistedSection.intelligence.displayProjection.suggestedFromDiscovery.bullets).toEqual(expect.arrayContaining([
-      'Reduced manual workflow overhead',
-      'Governed execution and risk control',
+      'Offer context',
+      'Market and regional context',
     ]))
     expect(persistedSection.intelligence.displayProjection.supportingEvidence.items).toEqual(expect.arrayContaining([
       expect.stringContaining('Target offer: AI-native value management and governed output platform'),
@@ -31250,6 +32303,9 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
         lifecycle: { stage: 'DRAFT' },
         evidence_pack: makeReadyDiscoveryEvidencePack({
           accepted: true,
+          evidenceObjects: [makeDiscoveryEvidenceObject({ sourceId: 'input_companyWebsite',
+            extractedFact: 'Accepted scoped evidence describes governed workflow automation, structured narrative output, and reduced manual cycle effort.',
+            reviewStatus: 'ACCEPTED', validationStatus: 'VALIDATED' })],
           inputs: {
             companyWebsite: 'https://scoped.example',
             companyName: 'Scoped Context Co',
@@ -33270,6 +34326,10 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     expect(RuntimeInstance.findOneAndUpdate.mock.calls[1]).toEqual([
       {
         _id: RUNTIME_INSTANCE_ID,
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        runtimeInstanceKey: 'value-narrative-439111',
+        controlledReplayIsolation: { $exists: false },
         updatedAt: new Date('2026-05-19T08:01:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -33284,6 +34344,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
           lockedReason: '',
           updatedBy: CUSTOMER_ADMIN_ID,
         },
+        $unset: { controlledReplayIsolation: 1 },
       },
       {
         new: true,
@@ -36429,6 +37490,7 @@ describe('qualification-aware native REGENERATE owner', () => {
       status: 'ACTIVE', isRuntimeAccessible: true }] })]))
     const { RuntimeSupportAsset } = await import('../models/index.js')
     RuntimeSupportAsset.find = jest.fn().mockReturnValue(buildLeanQuery([{ assetKey: 'qualification-guide', assetType: 'TXT', mimeType: 'text/plain',
+      ownerType: 'RuntimeSkill', ownerKey: 'vmf-section-generator',
       content: assetText, byteLength: Buffer.byteLength(assetText), contentHash: createHash('sha256').update(assetText).digest('hex') }]))
     const input = 'Preserve the current decision context.'
     const state = { lifecycle: { stage: 'DRAFT' }, evidence_pack: makeReviewableDiscoveryEvidencePack({ accepted: true,
@@ -36455,8 +37517,14 @@ describe('qualification-aware native REGENERATE owner', () => {
       arlRlReviewChangeRationale: ['ARL_MEANING', 'RL_REPRESENTATION', 'CHANGE_RATIONALE'].map(reviewKey => ({ reviewKey, rationale: 'Preserve source qualification.', evidenceRefs: refs })) }
     const output = legacy ? intelligence : { qualificationBrief: { value: 'Evidence-bound unit provider output.' } }
     const provider = jest.fn().mockResolvedValue({ output, metadata: {} })
-    sectionReasoningProviderBoundary = { status: { configured: true }, providerAdapter: provider,
-      providerDescriptor: { providerKey: 'unit-boundary', model: 'unit-model', providerMode: 'UNIT_TEST' } }
+    const { buildRuntimeSectionReasoningProviderRuntime } = await import('../config/runtimeSectionReasoningProvider.js')
+    const forbiddenFetch = jest.fn(() => { throw new Error('UNIT_FIXTURE_MUST_NOT_DISPATCH') })
+    const unitRuntime = buildRuntimeSectionReasoningProviderRuntime({ config: {
+      appEnv: 'development', isAppProduction: false, vmfSectionReasoningProviderEnabled: true,
+      vmfSectionReasoningProviderKey: 'openai', vmfSectionReasoningProviderModel: 'gpt-4.1-mini',
+      vmfSectionReasoningProviderApiKey: 'unit-only-not-a-credential',
+    }, fetchImpl: forbiddenFetch })
+    sectionReasoningProviderBoundary = { ...unitRuntime, providerAdapter: provider }
     const previous = (await buildReasonedGeneratedSection({ actionKey: 'GENERATE_SECTION', frameworkPackage: pack, frameworkState: state,
       input, section, sectionExecutionContract: contract, runtimeInstance: {}, generatedAt: '2026-05-19T07:55:00.000Z' })).generated
     provider.mockClear()
@@ -36472,8 +37540,12 @@ describe('qualification-aware native REGENERATE owner', () => {
     RuntimeInstance.findOneAndUpdate = jest.fn(async (_filter, update) => makeRuntimeInstanceDocument({ ...doc,
       ...(update?.$set || {}), updatedAt: new Date('2026-05-19T08:01:00.000Z') }))
     const token = await getAccessTokenForUser(makeCustomerAdmin())
-    const dispatch = () => request.post(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/actions/REGENERATE_SECTION`)
-      .set('Authorization', `Bearer ${token}`).send({ expectedUpdatedAt: '2026-05-19T08:00:00.000Z', sectionKey: 'customer_problem' })
+    const dispatch = async () => {
+      const result = await request.post(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/actions/REGENERATE_SECTION`)
+        .set('Authorization', `Bearer ${token}`).send({ expectedUpdatedAt: '2026-05-19T08:00:00.000Z', sectionKey: 'customer_problem' })
+      expect(forbiddenFetch).not.toHaveBeenCalled()
+      return result
+    }
     return { dispatch, provider, previous, prepared, doc, state }
   }
   test('legacy matching governed mode missing both fields has genuine qualification change and archives old payload', async () => {
@@ -37317,6 +38389,26 @@ describe('inherited review mounted security without listeners', () => {
     }
     sourceModel.findOne = jest.fn(noControlledProvenance)
     RuntimeEvidenceObject.findOne = jest.fn(noControlledProvenance)
+    RuntimeInstance.aggregate.mockImplementation(pipeline => {
+      const filter = pipeline[0].$match
+      expect(String(filter._id)).toBe(String(runtime._id))
+      expect(String(filter.customerId)).toBe(CUSTOMER_ID)
+      expect(String(filter.tenantId)).toBe(TENANT_ID)
+      expect(filter.runtimeInstanceKey).toBe(runtime.runtimeInstanceKey)
+      expect(filter.stateVersion).toBe(runtime.stateVersion)
+      expect(filter.updatedAt).toEqual(new Date(runtime.updatedAt))
+      const pack = runtime.framework_state.evidence_pack
+      const fields = ['evidenceObjectId', 'sourceId', 'sourceType', 'lineageRef', 'extractedFact', 'reviewStatus', 'validationStatus']
+      const basis = { version: 1, scope: { runtimeInstanceId: String(runtime._id), customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID, runtimeInstanceKey: runtime.runtimeInstanceKey, stateVersion: runtime.stateVersion },
+      updatedAt: runtime.updatedAt, candidates: pack.discoveryHealth.contradictionCandidates,
+      reviews: pack.contradictionReviews, reviewEpoch: pack.contradictionReviewEpoch,
+      evidence: evidence.map(row => Object.fromEntries(fields.filter(key => row[key] !== undefined).map(key => [key, row[key]]))),
+      sources: evidence.map(row => ({ sourceId: row.sourceId, sourceType: row.sourceType })) }
+      const query = { session: jest.fn(() => query), option: jest.fn(() => query),
+        then: (resolve, reject) => Promise.resolve([basis]).then(resolve, reject) }
+      return query
+    })
     RuntimeInstance.findOne = jest.fn(filter => {
       expect(filter.$and).toHaveLength(3)
       const [identity, customer, tenant] = filter.$and

@@ -7,6 +7,7 @@ import {
 import { requiresVmfSectionReasoning } from './sectionExecutionContractService.js'
 import { buildRuntimeSectionEvidenceQualifications, SECTION_EVIDENCE_QUALIFICATION_VERSION } from './runtimeSectionEvidenceQualificationService.js'
 import { VMF_SECTION_REASONING_CONTRACT_VERSION } from '../constants/runtimeSectionReasoningContract.js'
+import { validatePackageReasoningEvidence, validateRuntimeSectionIntelligence } from './openAiRuntimeSectionReasoningAdapter.js'
 import {
   buildReasoningArtefactOutputs,
   resolvePackageReasoningArtefacts,
@@ -16,6 +17,7 @@ import {
 
 // Preserve the historical public export while the generic contract owns the implementation.
 export { VMF_SECTION_REASONING_CONTRACT_VERSION }
+export const PROVIDER_SECTION_PROJECTION_CONTRACT_VERSION = 'provider-section-projection.v1'
 
 const VMF_SECTION_REASONING_COVERAGE_VERSION = 'ss-016-vmf-full-evidence-v2'
 const MAX_ADDITIONAL_CONTEXT_CHARS = 4000
@@ -183,6 +185,24 @@ const providerConfigurationError = (status) => {
   return error
 }
 
+const fullEvidenceProjection = coverage => ({
+  algorithm: coverage.algorithm, version: coverage.version, eligibleAcceptedCount: coverage.eligibleAcceptedCount,
+  includedCount: coverage.includedCount, included: coverage.evidence.map(item => ({ evidenceObjectId: item.evidenceObjectId })),
+  excludedCount: coverage.excludedCount, excludedReasonCounts: coverage.excludedCount > 0
+    ? { COVERAGE_SYNTHESIS_BOUND: coverage.excludedCount } : {},
+  selectedCoverageAreas: coverage.dimensionCoverage.filter(item => item.selectedCount > 0).map(item => item.dimensionKey),
+  gaps: coverage.dimensionCoverage.filter(item => item.selectedCount === 0).map(item => `NO_${item.dimensionKey.toUpperCase()}_EVIDENCE`),
+  dimensionCoverage: coverage.dimensionCoverage, allEvidenceHash: coverage.allEvidenceHash, selectedEvidenceHash: coverage.selectedEvidenceHash,
+})
+
+const buildProviderProposalEligibility = (hasCitations = true) => ({
+  eligible: hasCitations,
+  status: hasCitations ? 'ELIGIBLE' : 'INSUFFICIENT_EVIDENCE',
+  messages: [{ severity: hasCitations ? 'INFO' : 'WARNING', message: hasCitations
+    ? 'Governed provider reasoning is schema-valid and cited to admitted source assertions. Human review is required; this does not establish independent truth or complete business context.'
+    : 'Package-declared output is schema-valid but has no validated native citations. Source-backed readiness is not established.' }],
+})
+
 export const prepareRuntimeSectionEvidenceQualificationContext = (args = {}) => {
   const { actionKey, frameworkPackage, frameworkState = {}, section, sectionExecutionContract } = args
   const sectionKey = text(section?.sectionKey || section?.key).toLowerCase()
@@ -194,27 +214,25 @@ export const prepareRuntimeSectionEvidenceQualificationContext = (args = {}) => 
   if (!declarations.length && !legacy) return null
   const evidencePack = frameworkState.evidence_pack || frameworkState.evidencePack || {}
   let base, coverage, admittedEvidenceIds, evidenceObjects
-  if (declarations.length) {
-    base = buildEnrichedGeneratedSection(args)
-    admittedEvidenceIds = (base.generated.evidenceProjection?.included || []).map(row => text(row.evidenceObjectId)).filter(Boolean)
-    evidenceObjects = evidencePack.evidenceObjects || []
-  } else {
-    const acceptedIds = new Set(getAcceptedDiscoveryEvidenceObjects(evidencePack).map(row => text(row.evidenceObjectId)))
-    evidenceObjects = (Array.isArray(evidencePack.evidenceObjects) ? evidencePack.evidenceObjects : [])
-      .filter(row => acceptedIds.has(text(row?.evidenceObjectId)))
-    coverage = buildVmfSectionReasoningCoverage({ evidenceObjects, sectionKey })
-    if (coverage.includedCount !== acceptedIds.size) {
-      const error = new Error('Accepted evidence could not be resolved completely to its stored records.')
-      error.status = 409
-      error.code = 'VMF_SECTION_REASONING_EVIDENCE_MISSING'
-      throw error
-    }
-    admittedEvidenceIds = coverage.evidence.map(row => row.evidenceObjectId)
+  const acceptedIds = new Set(getAcceptedDiscoveryEvidenceObjects(evidencePack).map(row => text(row.evidenceObjectId)))
+  evidenceObjects = (Array.isArray(evidencePack.evidenceObjects) ? evidencePack.evidenceObjects : [])
+    .filter(row => acceptedIds.has(text(row?.evidenceObjectId)))
+  // Generic declared schemas may describe non-evidence outputs. Their valid
+  // shape alone never establishes source-backed review eligibility.
+  const genericWithoutNative = declarations.length > 0 && !legacy && acceptedIds.size === 0
+  coverage = genericWithoutNative ? null : buildVmfSectionReasoningCoverage({ evidenceObjects, sectionKey })
+  if (coverage && coverage.includedCount !== acceptedIds.size) {
+    const error = new Error('Accepted evidence could not be resolved completely to its stored records.')
+    error.status = 409
+    error.code = 'VMF_SECTION_REASONING_EVIDENCE_MISSING'
+    throw error
   }
+  admittedEvidenceIds = coverage ? coverage.evidence.map(row => row.evidenceObjectId) : []
   const evidenceQualifications = buildRuntimeSectionEvidenceQualifications({ evidenceObjects,
     sourceRegistry: evidencePack.sourceRegistry || [], lineageSources: evidencePack.lineage?.sources || [], admittedEvidenceIds })
   let evidence
   if (declarations.length) {
+    base = buildEnrichedGeneratedSection(args)
     // Qualification validation above resolves unique native owners; never substitute summary text for their passages.
     const records = new Map(evidenceObjects.filter(row => row).map(row => [text(row.evidenceObjectId), row]))
     evidence = admittedEvidenceIds.map(evidenceObjectId => {
@@ -226,8 +244,9 @@ export const prepareRuntimeSectionEvidenceQualificationContext = (args = {}) => 
       }
       return { evidenceObjectId, sourceId: text(record.sourceId), extractedFact: record.extractedFact }
     })
-    base = { ...base, generated: { ...base.generated, evidenceHash: hashSectionInput({
-      version: 'package-selected-evidence-v1', baseEvidenceHash: base.generated.evidenceHash, evidence,
+    if (coverage) base = { ...base, generated: { ...base.generated, evidenceHash: hashSectionInput({
+      version: 'package-full-native-evidence-v1', allEvidenceHash: coverage.allEvidenceHash,
+      selectedEvidenceHash: coverage.selectedEvidenceHash, evidence,
     }) } }
   }
   return { branch: declarations.length ? 'PACKAGE' : 'VMF', declarations, base, coverage, admittedEvidenceIds,
@@ -250,11 +269,12 @@ const buildPackageReasonedGeneratedSection = async ({
   if (runtime?.status?.configured !== true || typeof runtime.providerAdapter !== 'function') {
     throw providerConfigurationError(runtime?.status)
   }
-  const { base, admittedEvidenceIds: evidenceIds, evidenceQualifications, evidenceQualificationHash, evidence } = preparedContext
+  const { base, coverage, admittedEvidenceIds: evidenceIds, evidenceQualifications, evidenceQualificationHash, evidence } = preparedContext
   const providerResult = await runtime.providerAdapter({
     providerContext: {
       evidenceQualifications,
       evidence,
+      ...(coverage ? { reasoningCoverage: fullEvidenceProjection(coverage) } : {}),
       contractVersion: REASONING_ARTEFACT_CONTRACT_VERSION,
       framework: {
         frameworkKey: text(frameworkPackage?.frameworkKey),
@@ -280,8 +300,10 @@ const buildPackageReasonedGeneratedSection = async ({
     allowedEvidenceIds: evidenceIds,
     reasoningArtefactDeclarations: declarations,
   })
+  const { output, evidenceRefs } = validatePackageReasoningEvidence({ candidate: providerResult.output, declarations,
+    allowedEvidenceIds: evidenceIds, requireCitations: false })
   const artefacts = buildReasoningArtefactOutputs({
-    candidate: providerResult.output,
+    candidate: output,
     declarations,
     packageKey: frameworkPackage?.packageKey,
     packageVersion: frameworkPackage?.version,
@@ -293,22 +315,45 @@ const buildPackageReasonedGeneratedSection = async ({
     sectionContractHash: sectionExecutionContract?.sectionContractHash,
     generatedAt,
   })
+  const sections = declarations.filter(declaration => Object.hasOwn(artefacts.values, declaration.artefactKey)).map(declaration => {
+    const value = artefacts.values[declaration.artefactKey]
+    return { heading: declaration.label, body: value && typeof value === 'object' && !Array.isArray(value)
+      && Object.keys(value).join() === 'value' && typeof value.value === 'string' ? value.value : JSON.stringify(value, null, 2), bullets: [] }
+  })
+  const content = sections.map(item => `${item.heading}\n\n${item.body}`).join('\n\n')
+  if (Array.from(content).length > 8000 || byteLength(artefacts.values) > MAX_SECTION_INTELLIGENCE_BYTES) {
+    throw Object.assign(new Error('Package section presentation exceeds its existing persistence bound.'), {
+      status: 409, code: 'VMF_SECTION_REASONING_OUTPUT_TOO_LARGE' })
+  }
+  const summary = evidenceRefs.length
+    ? `Package-declared reasoning supplied for human review against ${evidenceIds.length} accepted evidence items.`
+    : 'Package-declared output supplied for inspection. No validated native citations were supplied; source-backed readiness is not established.'
+  const truthEligibility = buildProviderProposalEligibility(evidenceRefs.length > 0)
+  const boundaries = [...base.generated.generationBoundaries.filter(message => message !== 'Evidence is not sufficient to derive this section safely.'),
+    'This package-declared reasoning is a proposal for human review. Unstated goals, metrics and source qualifications remain unknown.']
+  const projection = coverage ? fullEvidenceProjection(coverage) : base.generated.evidenceProjection
+  const coverageReceipt = { ...projection }; delete coverageReceipt.included
+  const cited = evidence.filter(item => evidenceRefs.includes(item.evidenceObjectId))
+  const sourceRefs = cited.map(item => ({ refKey: item.evidenceObjectId, label: item.evidenceObjectId,
+    type: 'DISCOVERY_EVIDENCE_OBJECT', safeDisplay: item.extractedFact }))
   const generated = {
     ...base.generated,
+    content, summary, sections, truthEligibility, generationBoundaries: boundaries,
+    supportingEvidenceRefs: evidenceRefs, evidenceProjection: projection,
     boundedContextHash: hashSectionInput({ boundedContextHash: base.generated.boundedContextHash, evidenceQualificationHash, evidence }),
     // Package-declared artefacts may be authored against the existing
     // sectionIntelligence envelope. Preserve that source location alongside
     // the canonical reasoningArtefacts projection so generation, readiness,
     // and handoff resolve the same contract.
     sectionIntelligence: {
-      ...(base.generated.sectionIntelligence || {}),
-      ...(providerResult.output && typeof providerResult.output === 'object' ? providerResult.output : {}),
+      ...artefacts.values,
     },
     reasoningArtefacts: artefacts.values,
     reasoningArtefactReceipts: artefacts.receipts,
     generator: {
       ...base.generated.generator,
       mode: 'GOVERNED_PACKAGE_REASONING',
+      projectionContractVersion: PROVIDER_SECTION_PROJECTION_CONTRACT_VERSION,
       adapter: REASONING_ARTEFACT_CONTRACT_VERSION,
       provider: runtime.providerDescriptor || providerResult.provider,
       reasoningArtefactKeys: declarations.map((declaration) => declaration.artefactKey),
@@ -321,6 +366,23 @@ const buildPackageReasonedGeneratedSection = async ({
     generated,
     intelligence: {
       ...base.intelligence,
+      truthEligibility,
+      sourceProjection: { summary, themes: [], generatedAt, projectionHash: generated.evidenceHash },
+      generationBoundaries: boundaries.map(message => base.intelligence.generationBoundaries.find(item => item.message === message)
+        || { severity: 'INFO', message }),
+      supportingEvidence: cited.map(item => ({ refKey: item.evidenceObjectId, label: item.evidenceObjectId,
+        summary: item.extractedFact, type: 'DISCOVERY_EVIDENCE_OBJECT' })),
+      boundedContext: { ...base.intelligence.boundedContext, evidenceHash: generated.evidenceHash,
+        boundedContextHash: generated.boundedContextHash },
+      tokenSafety: { ...base.intelligence.tokenSafety, tokenClass: 'B_LIGHT_SYNTHESIS', boundedContextHash: generated.boundedContextHash },
+      scopedEvidence: { ...base.intelligence.scopedEvidence, sourceRefs, evidenceHash: generated.evidenceHash, projection: coverageReceipt },
+      reasoningCoverage: coverageReceipt,
+      displayProjection: { ...base.intelligence.displayProjection,
+        suggestedFromDiscovery: { title: 'Admitted source evidence', summary, bullets: [], evidenceScope: 'Accepted evidence is supplied for interpretation; review does not independently verify source assertions.' },
+        generatedInsight: { title: 'Generated Insight', summary, sections },
+        supportingEvidence: { title: 'Referenced evidence', items: cited.map(item => `${item.evidenceObjectId}: ${item.extractedFact}`) },
+        boundaries: { title: 'Boundaries / Not Assumed', items: boundaries },
+        confidence: { label: 'Unassessed', signals: ['Human review is required. Source assertion truth is not independently established.'] } },
       reasoningArtefacts: Object.keys(artefacts.receipts).map((artefactKey) => artefacts.receipts[artefactKey]),
     },
   }
@@ -413,13 +475,16 @@ export const buildReasonedGeneratedSection = async ({
     providerContext,
     allowedEvidenceIds: coverage.evidence.map((item) => item.evidenceObjectId),
   })
-  const sectionIntelligence = providerResult.output
-  if (byteLength(sectionIntelligence) > MAX_SECTION_INTELLIGENCE_BYTES) {
+  if (byteLength(providerResult.output) > MAX_SECTION_INTELLIGENCE_BYTES) {
     const error = new Error('VMF section intelligence exceeds the persistence bound.')
     error.status = 409
     error.code = 'VMF_SECTION_REASONING_OUTPUT_TOO_LARGE'
     throw error
   }
+  const sectionIntelligence = validateRuntimeSectionIntelligence(providerResult.output, {
+    allowedEvidenceIds: coverage.evidence.map(item => item.evidenceObjectId),
+  })
+  const truthEligibility = buildProviderProposalEligibility()
 
   const base = buildEnrichedGeneratedSection({
     actionKey,
@@ -453,6 +518,7 @@ export const buildReasonedGeneratedSection = async ({
     // Claims, commercial interpretation and handoff remain in the structured fields.
     content: sectionIntelligence.sectionNarrative,
     summary: sectionIntelligence.sectionSummary,
+    truthEligibility,
     sections,
     sectionIntelligence,
     ...(declaredArtefacts.length > 0
@@ -474,34 +540,14 @@ export const buildReasonedGeneratedSection = async ({
         })()
       : {}),
     supportingEvidenceRefs: sectionIntelligence.sourceTraceability,
-    evidenceProjection: {
-      algorithm: coverage.algorithm,
-      version: coverage.version,
-      eligibleAcceptedCount: coverage.eligibleAcceptedCount,
-      includedCount: coverage.includedCount,
-      included: coverage.evidence.map((item) => ({
-        evidenceObjectId: item.evidenceObjectId,
-      })),
-      excludedCount: coverage.excludedCount,
-      excludedReasonCounts: coverage.excludedCount > 0
-        ? { COVERAGE_SYNTHESIS_BOUND: coverage.excludedCount }
-        : {},
-      selectedCoverageAreas: coverage.dimensionCoverage
-        .filter((item) => item.selectedCount > 0)
-        .map((item) => item.dimensionKey),
-      gaps: coverage.dimensionCoverage
-        .filter((item) => item.selectedCount === 0)
-        .map((item) => `NO_${item.dimensionKey.toUpperCase()}_EVIDENCE`),
-      dimensionCoverage: coverage.dimensionCoverage,
-      allEvidenceHash: coverage.allEvidenceHash,
-      selectedEvidenceHash: coverage.selectedEvidenceHash,
-    },
+    evidenceProjection: fullEvidenceProjection(coverage),
     generationBoundaries: sectionIntelligence.evidenceBoundaries.map((item) => item.boundary),
     evidenceHash,
     boundedContextHash,
     generator: {
       ...base.generated.generator,
       mode: 'GOVERNED_PROVIDER_SECTION_REASONING',
+      projectionContractVersion: PROVIDER_SECTION_PROJECTION_CONTRACT_VERSION,
       adapter: VMF_SECTION_REASONING_CONTRACT_VERSION,
       provider: runtime.providerDescriptor || providerResult.provider,
       supportAssetHashes: assetHashes,
@@ -518,8 +564,17 @@ export const buildReasonedGeneratedSection = async ({
   delete coverageReceipt.included
   const intelligence = {
     ...base.intelligence,
+    truthEligibility,
+    sourceProjection: { summary: generated.summary, themes: [], generatedAt, projectionHash: evidenceHash },
+    generationBoundaries: generated.generationBoundaries.map(message => ({ severity: 'INFO', message })),
+    supportingEvidence: referencedEvidence.map(item => ({ refKey: item.evidenceObjectId, label: item.evidenceObjectId,
+      summary: item.excerpt, type: 'DISCOVERY_EVIDENCE_OBJECT' })),
+    boundedContext: { ...base.intelligence.boundedContext, evidenceHash, boundedContextHash },
+    tokenSafety: { ...base.intelligence.tokenSafety, tokenClass: 'B_LIGHT_SYNTHESIS', boundedContextHash },
     displayProjection: {
       ...base.intelligence.displayProjection,
+      suggestedFromDiscovery: { title: 'Admitted source evidence', summary: generated.summary, bullets: [],
+        evidenceScope: 'Accepted evidence is supplied for interpretation; review does not independently verify source assertions.' },
       generatedInsight: {
         title: 'Generated Insight',
         summary: generated.summary,
@@ -533,6 +588,7 @@ export const buildReasonedGeneratedSection = async ({
         title: 'Boundaries / Not Assumed',
         items: generated.generationBoundaries,
       },
+      confidence: { label: 'Unassessed', signals: ['Human review is required. Source assertion truth is not independently established.'] },
     },
     scopedEvidence: {
       ...base.intelligence.scopedEvidence,

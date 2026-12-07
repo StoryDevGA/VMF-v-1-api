@@ -1,17 +1,12 @@
 import { assertResearchDispatchPayload } from './researchConfigurationContract.js'
-import { resolveResearchDispatchConfiguration, loadResearchConfigurationForReceipt } from './researchConfigurationService.js'
-import { resolvePublicResearchExecution, executePublicResearchOperations } from './publicResearchOrchestrationService.js'
-import { isPublicResearchRunVersion } from './publicResearchContract.js'
 import mongoose from 'mongoose'
 import { attachNativeControlledReplayIsolation, assertNoControlledReplayIsolation, controlledReplayIsolationCas,
   controlledReplayIsolationWrite, controlledReplayIsolationAudit, controlledReplayIsolationRollback } from './controlledReplayIsolationService.js'
-import { resolveControlledReplayAcquisition, assertControlledReplayCurrent, PROVIDER_FREE_SEARCH_FIXTURE,
-  dispatchProviderFreeSearchFixture, loadProviderFreeSearchFixture } from './controlledReplayAcquisitionService.js'
+import { PROVIDER_FREE_SEARCH_FIXTURE } from './controlledReplayAcquisitionService.js'
 import { resolveInstalledPackageDiscoveryPolicy, summarizeDiscoveryPolicyResolution,
   permitsLocalDiscoveryCandidateAcquisition, fenceInstalledDiscoveryPolicy } from './discoveryPolicyContract.js'
 import { lookupAcquisitionRequest, startAcquisitionRun, executeAcquisitionBuild, withAcquisitionTransaction,
-  replayRegisteredProviderFreeSearchRequest, recordProviderFreeTavilyReceipt,
-  replayPublicResearchRequest, reservePublicResearchOperation, recordPublicResearchOperation, assertPublicResearchOperationCurrent,
+  replayRegisteredProviderFreeSearchRequest, replayPublicResearchRequest,
   recordAcquisitionTerminal, readCommittedAcquisition, handleAcquisitionFailure, bindAcquisitionSourceProcessing, assertAcquisitionResearchConfigurationCurrent } from './acquisitionRunService.js'
 import { assertCustomerSectionTarget, buildRuntimeManagedSourceReceipt } from './runtimeManagedSectionService.js'
 import { FrameworkPackage, RuntimeInstance } from '../models/index.js'
@@ -59,7 +54,8 @@ import {
   invalidateRuntimeSectionEvidence,
   normalizeRuntimeSectionObject,
 } from './runtimeSectionModelService.js'
-import { buildReasonedGeneratedSection, prepareRuntimeSectionEvidenceQualificationContext } from './runtimeSectionReasoningService.js'
+import { buildReasonedGeneratedSection, prepareRuntimeSectionEvidenceQualificationContext,
+  PROVIDER_SECTION_PROJECTION_CONTRACT_VERSION } from './runtimeSectionReasoningService.js'
 import { buildRuntimeSectionReasoningProviderRuntime, compareSectionProviderContext } from '../config/runtimeSectionReasoningProvider.js'
 import { resolveSectionExecutionContract } from './sectionExecutionContractService.js'
 import { executeSectionValidationRules } from './sectionValidationExecutorService.js'
@@ -315,6 +311,7 @@ const buildRegenerationEligibility = ({
   const generator = previousGenerated?.generator || {}
   const previousEvidenceQualificationHash = generator.evidenceQualificationHash ?? null
   const previousEvidenceQualificationContractVersion = generator.evidenceQualificationContractVersion ?? null
+  const previousProjectionContractVersion = generator.projectionContractVersion ?? null
   let providerContextChange = null
   let providerRuntime
   if (qualification) {
@@ -336,6 +333,12 @@ const buildRegenerationEligibility = ({
           message: 'The section provider context is invalid or unavailable.', reason: RUNTIME_INSTANCE_ERROR_REASONS.RUNTIME_ACTION_NOT_AVAILABLE })
       }
       if (providerContextChange.changed) reasons.push('SECTION_PROVIDER_CONTEXT_CHANGED')
+      if (Object.hasOwn(generator, 'projectionContractVersion')) {
+        if (generator.projectionContractVersion !== PROVIDER_SECTION_PROJECTION_CONTRACT_VERSION) {
+          throw buildActionError({ status: 409, code: 'SECTION_PROJECTION_RECEIPT_INVALID',
+            message: 'The previous section projection contract is invalid or unsupported.', reason: RUNTIME_INSTANCE_ERROR_REASONS.RUNTIME_ACTION_NOT_AVAILABLE })
+        }
+      } else reasons.push('SECTION_PROJECTION_CONTEXT_CHANGED')
     }
     if (generator.mode === expectedMode && ((!hasHash && !hasVersion)
       || previousEvidenceQualificationHash !== qualification.evidenceQualificationHash)) {
@@ -429,6 +432,8 @@ const buildRegenerationEligibility = ({
     currentEvidenceQualificationContractVersion: qualification?.evidenceQualificationContractVersion ?? null,
     previousEvidenceQualificationHash,
     previousEvidenceQualificationContractVersion,
+    previousProjectionContractVersion,
+    currentProjectionContractVersion: qualification ? PROVIDER_SECTION_PROJECTION_CONTRACT_VERSION : null,
     ...(providerContextChange ? {
       previousProviderContext: providerContextChange.previousProviderContext,
       currentProviderContext: providerContextChange.currentProviderContext,
@@ -1032,6 +1037,8 @@ const applyRuntimeSectionGeneration = async ({
             currentEvidenceQualificationContractVersion: regenerationEligibility.currentEvidenceQualificationContractVersion,
             previousEvidenceQualificationHash: regenerationEligibility.previousEvidenceQualificationHash,
             previousEvidenceQualificationContractVersion: regenerationEligibility.previousEvidenceQualificationContractVersion,
+            previousProjectionContractVersion: regenerationEligibility.previousProjectionContractVersion,
+            currentProjectionContractVersion: regenerationEligibility.currentProjectionContractVersion,
             ...(regenerationEligibility.currentProviderContext ? {
               previousProviderContext: regenerationEligibility.previousProviderContext,
               currentProviderContext: regenerationEligibility.currentProviderContext,
@@ -1053,7 +1060,6 @@ const applyRuntimeDiscoveryAction = async ({
   actorUserId,
   payload,
   runtimeInstance,
-  controlledContext,
   acquisitionExecution,
 }) => {
   const normalizedActionKey = normalizeRuntimeActionToken(actionKey)
@@ -1072,7 +1078,6 @@ const applyRuntimeDiscoveryAction = async ({
       previousEvidencePack,
       reason: normalizedActionKey,
       runtimeInstance,
-      controlledContext,
       acquisitionExecution,
     })
   }
@@ -1870,29 +1875,9 @@ const persistActionWithAudit = async ({
   return updatedRuntimeInstance
 }
 
-// Shared with the saved-configuration projection: eligibility must reflect the
-// actual package, entitlement, renderer declaration and lifecycle action gate.
-export const assertProviderFreeSearchStartAction = async ({ runtimeInstanceId, scopes, actorUserId }) => {
-  const runtime = await resolveRuntimeInstanceDocument({ runtimeInstanceId })
-  assertSupportedRuntimeType(runtime)
-  const customerId = toIdString(runtime.customerId), tenantId = toIdString(runtime.tenantId)
-  await assertRuntimePermission({ actorUserId, scopes, customerId, tenantId, permission: 'VMF_UPDATE' })
-  const { customer } = await assertCustomerTenantContext({ customerId, tenantId })
-  await assertFeatureEntitlement({ customerId, customer, feature: getFeatureForRuntimeType(runtime.runtimeType) })
-  const frameworkPackage = await FrameworkPackage.findById(runtime.packageId)
-  if (!frameworkPackage) throw buildActionError({ status: 404, code: 'NOT_FOUND', message: 'Framework package not found.',
-    reason: RUNTIME_INSTANCE_ERROR_REASONS.PACKAGE_NOT_FOUND })
-  const policyResolution = await resolveInstalledPackageDiscoveryPolicy({ frameworkPackage, runtimeInstance: runtime })
-  if (policyResolution.status !== 'LEGACY_FALLBACK'
-    && !permitsLocalDiscoveryCandidateAcquisition({ frameworkPackage, resolution: policyResolution })) throw buildActionError({
-    status: 409, code: 'CONFLICT', message: 'Discovery configuration is awaiting verification.', reason: policyResolution.reason })
-  const renderer = await getRuntimeRenderer({ scopes, runtimeInstanceId })
-  resolveRendererAction({ renderer, actionKey: 'BUILD_EVIDENCE_PACK' })
-  const gate = getRuntimeActionStateGate({ actionKey: 'BUILD_EVIDENCE_PACK', frameworkPackage,
-    runtimeInstance: runtime, frameworkState: runtime.framework_state })
-  if (!gate.allowed) throw buildActionError({ status: 409, code: 'CONFLICT', message: 'Runtime action is not currently executable.',
-    reason: RUNTIME_INSTANCE_ERROR_REASONS.RUNTIME_ACTION_NOT_AVAILABLE })
-}
+const retiredResearchExecution = () => buildActionError({ status: 409, code: 'CONFLICT',
+  message: 'This earlier research execution path is retired. Use direct web research or inspect its saved Run.',
+  reason: 'RESEARCH_EXECUTION_RETIRED' })
 
 export const executeRuntimeAction = async ({
   actionKey,
@@ -1912,6 +1897,7 @@ export const executeRuntimeAction = async ({
     const replay = await replayPublicResearchRequest({ runtimeInstanceId, actorUserId, scopes, payload, auditRequest,
       actionKey: normalizedActionKey })
     if (replay) return { acquisitionRun: replay }
+    throw retiredResearchExecution()
   }
 
   if (payload?.providerFreeSearch) {
@@ -1919,21 +1905,10 @@ export const executeRuntimeAction = async ({
     if (selector.fixtureId !== PROVIDER_FREE_SEARCH_FIXTURE.fixtureId || selector.fixtureVersion !== PROVIDER_FREE_SEARCH_FIXTURE.fixtureVersion
       || selector.fixtureFileSha256 !== PROVIDER_FREE_SEARCH_FIXTURE.fixtureFileSha256) throw buildActionError({
       status: 409, code: 'CONFLICT', message: 'Provider-free fixture identity changed.', reason: 'PROVIDER_FREE_SEARCH_ASSET_UNVERIFIED' })
-    await loadProviderFreeSearchFixture()
     const args = { runtimeInstanceId, actorUserId, scopes, payload, auditRequest }
     const replay = await replayRegisteredProviderFreeSearchRequest(args)
     if (replay) return { acquisitionRun: replay }
-    await assertProviderFreeSearchStartAction(args)
-    const { configuration } = await loadResearchConfigurationForReceipt(args)
-    if (!configuration || configuration.settings.startingUrls.length !== 1
-      || configuration.settings.startingUrls[0] !== PROVIDER_FREE_SEARCH_FIXTURE.targetUrl
-      || payload.acquisitionProfile !== undefined && configuration.coverage !== payload.acquisitionProfile) throw buildActionError({ status: 409, code: 'CONFLICT',
-      message: 'Provider-free fixture settings changed.', reason: 'RESEARCH_FIXTURE_SETTINGS_UNSUPPORTED' })
-    const fixture = await dispatchProviderFreeSearchFixture({ selector: payload.researchConfiguration, settings: configuration.settings })
-    return { acquisitionRun: await recordProviderFreeTavilyReceipt({ ...args, payload: { requestKey: payload.requestKey,
-      expectedUpdatedAt: payload.expectedUpdatedAt, fixture,
-      ...(payload.predecessorRunId ? { predecessorRunId: payload.predecessorRunId,
-        predecessorExecutionAttemptId: payload.predecessorExecutionAttemptId } : {}) } }) }
+    throw retiredResearchExecution()
   }
 
   const runtimeInstance = await resolveRuntimeInstanceDocument({ runtimeInstanceId })
@@ -1951,8 +1926,7 @@ export const executeRuntimeAction = async ({
     permission: 'VMF_UPDATE',
   })
 
-  const controlledContext = await resolveControlledReplayAcquisition({ payload, runtimeInstance,
-    actorUserId, actionKey: normalizedActionKey })
+  if (Object.hasOwn(payload || {}, 'controlledReplay')) throw retiredResearchExecution()
 
   const { customer } = await assertCustomerTenantContext({ customerId, tenantId })
   await assertFeatureEntitlement({
@@ -1962,7 +1936,7 @@ export const executeRuntimeAction = async ({
   })
 
   await attachNativeControlledReplayIsolation(runtimeInstance)
-  if (!controlledContext) assertNoControlledReplayIsolation(runtimeInstance)
+  assertNoControlledReplayIsolation(runtimeInstance)
   const frameworkPackage = await FrameworkPackage.findById(runtimeInstance.packageId)
   if (!frameworkPackage) {
     throw buildActionError({
@@ -1986,19 +1960,8 @@ export const executeRuntimeAction = async ({
     if (candidateAcquisition) localDiscoveryPackage = frameworkPackage
   }
   const acquisitionContext = DISCOVERY_BUILD_ACTIONS.has(normalizedActionKey)
-    ? await lookupAcquisitionRequest({ runtimeInstance, payload, actorUserId, actionKey: normalizedActionKey, auditRequest, controlledContext }) : null
+    ? await lookupAcquisitionRequest({ runtimeInstance, payload, actorUserId, actionKey: normalizedActionKey, auditRequest }) : null
   if (acquisitionContext?.replay) return { acquisitionRun: acquisitionContext.replay }
-  if (payload?.publicResearch) {
-    const { configuration } = await loadResearchConfigurationForReceipt({ scopes, actorUserId, runtimeInstanceId })
-    acquisitionContext.scopes = scopes
-    acquisitionContext.researchConfiguration = configuration
-    acquisitionContext.publicResearchExecution = await resolvePublicResearchExecution({ payload, configuration,
-      runtimeInstance, actorUserId, controlledContext })
-    acquisitionContext.publicResearchExecution.assertActionAvailable = () => assertProviderFreeSearchStartAction({ runtimeInstanceId, scopes, actorUserId })
-  } else if (payload?.researchConfiguration) acquisitionContext.researchConfiguration = await resolveResearchDispatchConfiguration({
-    payload, fixtureUrl: controlledContext.descriptor.binding.fixture.sourceUrl, scopes, actorUserId, runtimeInstanceId,
-  })
-  if (controlledContext) assertControlledReplayCurrent(controlledContext, runtimeInstance, payload)
 
   assertExpectedUpdatedAt({ runtimeInstance, expectedUpdatedAt })
   const renderer = await getRuntimeRenderer({ scopes, runtimeInstanceId })
@@ -2053,41 +2016,19 @@ export const executeRuntimeAction = async ({
     })
   } else if (isDiscoveryAction(normalizedActionKey)) {
     const build = async () => {
-      let discoveryPayload = payload
-      if (acquisitionContext?.publicResearchExecution) {
-        await executePublicResearchOperations({ context: acquisitionContext, execution: acquisitionContext.publicResearchExecution,
-          reserve: input => reservePublicResearchOperation(acquisitionContext, input),
-          complete: (ordinal, patch) => recordPublicResearchOperation(acquisitionContext, ordinal, patch),
-          assertActive: () => assertPublicResearchOperationCurrent(acquisitionContext) })
-        if (!acquisitionContext.publicResearchMaySave) return null
-        const urls = [...acquisitionContext.publicResearchCaptures.keys()]
-        discoveryPayload = { ...payload, acquisitionProfile: acquisitionContext.researchConfiguration.coverage,
-          inputs: { ...acquisitionContext.researchConfiguration.context, companyWebsite: urls[0], websiteSources: urls } }
-      }
       return applyRuntimeDiscoveryAction({
       actionKey: normalizedActionKey,
       actorUserId,
-      payload: discoveryPayload,
+      payload,
       runtimeInstance,
-      controlledContext,
       acquisitionExecution: acquisitionContext,
       })
     }
     resolvedTransition = acquisitionContext ? await executeAcquisitionBuild(acquisitionContext, build) : await build()
-    if (acquisitionContext?.publicResearchExecution && !resolvedTransition) {
-      await withAcquisitionTransaction(session => recordAcquisitionTerminal({ context: acquisitionContext, session }), acquisitionContext)
-      return { acquisitionRun: await readCommittedAcquisition(acquisitionContext) }
-    }
     if (acquisitionContext) acquiredPack = resolvedTransition.nextFrameworkState.evidence_pack
     if (acquisitionContext) {
       bindAcquisitionSourceProcessing(acquisitionContext, acquiredPack)
       acquiredPack.acquisition.runId = acquisitionContext.runId
-      if (isPublicResearchRunVersion(acquisitionContext.row.contractVersion)) {
-        delete acquiredPack.acquisition.websiteAcquisition
-        acquiredPack.acquisition.publicResearch = { contractVersion: acquisitionContext.row.contractVersion,
-          mode: acquisitionContext.row.publicResearch.plan.mode, planHash: acquisitionContext.row.publicResearch.plan.planHash,
-          receiptHash: acquisitionContext.row.publicResearch.ledgerHash }
-      }
     }
   }
   resolvedTransition = rebuildRuntimeIntelligenceGraphForAction({
@@ -2171,8 +2112,6 @@ export const executeRuntimeAction = async ({
 
   if (acquisitionContext) {
     response.acquisitionRun = await readCommittedAcquisition(acquisitionContext)
-    const { retainNativeResearchOriginals } = await import('./publicResearchOriginalRetentionService.js')
-    await retainNativeResearchOriginals({ context: acquisitionContext, response, runtimeInstanceId, scopes, actorUserId, auditRequest })
   }
   return response
   } catch (error) {

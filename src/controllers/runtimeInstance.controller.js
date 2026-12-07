@@ -1142,6 +1142,27 @@ const publicOutcomePlanningCodes = new Set([
   'OUTCOME_PLANNING_CONFIRMATION_REQUIRED', 'OUTCOME_PLANNING_IDENTITY_INVALID',
   'OUTCOME_PLANNING_TRUTH_BLOCKED',
 ])
+const sourceProposalFailureFields = new Map([
+  ['CONFIGURATION_INVALID', [undefined]], ['CONTEXT_INVALID', [undefined, 'context']],
+  ['OUTPUT_INVALID', [undefined, 'assignments', 'narrative', 'requestUse', 'omissions', 'coverage']],
+  ['NARRATIVE_BUDGET', ['narrative', 'narrativeTotal']], ['DESCRIPTOR_BUDGET', ['proposal']],
+  ['PROVIDER_REJECTED', [undefined, 'response']], ['RESPONSE_INVALID', [undefined, 'response']],
+  ['RESPONSE_TOO_LARGE', [undefined, 'response']], ['TIMEOUT', [undefined]], ['RESPONSE_UNAVAILABLE', [undefined]],
+])
+const projectSourceProposalFailure = error => {
+  if (error?.status !== 503 || error?.code !== 'OUTCOME_SOURCE_ASSERTION_PROPOSAL_UNAVAILABLE') return null
+  const { reason, field, observedBytes, maxBytes } = error.details || {}
+  if (!sourceProposalFailureFields.get(reason)?.includes(field)) return null
+  const diagnostic = { reason, ...(field ? { field } : {}) }
+  const expectedLimit = reason === 'DESCRIPTOR_BUDGET' ? 4000
+    : reason === 'NARRATIVE_BUDGET' ? field === 'narrative' ? 600 : 1200 : null
+  if (expectedLimit && maxBytes === expectedLimit && Number.isSafeInteger(observedBytes)
+    && observedBytes > expectedLimit && observedBytes <= 1000000) {
+    diagnostic.observedBytes = observedBytes
+    diagnostic.maxBytes = expectedLimit
+  }
+  return diagnostic
+}
 const outcomePlanningHandler = (operation) => async (req, res) => {
   try {
     const data = await operation({ actorUserId: req.context?.userId || req.userId, scopes: req.scopes,
@@ -1161,8 +1182,10 @@ const outcomePlanningHandler = (operation) => async (req, res) => {
     const status = error.status
     const code = publicOutcomePlanningCodes.has(error?.code)
       ? error.code : 'OUTCOME_PLANNING_UNAVAILABLE'
+    const sourceProposal = projectSourceProposalFailure(error)
     return res.status(status).json({ error: { code, message: 'Outcome planning is blocked. Check the request or retry after the required evidence is available.',
-      details: { reason: code, execution: { status: 'BLOCKED', canExecute: false } } }, meta: { requestId: req.requestId, version: 'v1' } })
+      details: { reason: code, execution: { status: 'BLOCKED', canExecute: false },
+        ...(sourceProposal ? { sourceProposal } : {}) } }, meta: { requestId: req.requestId, version: 'v1' } })
   }
 }
 export const planRuntimeOutcomeRequest = outcomePlanningHandler(planOutcomeStudioRequest)

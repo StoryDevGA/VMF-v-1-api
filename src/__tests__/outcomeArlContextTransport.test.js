@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { encodeOutcomeArlContext, decodeOutcomeArlContext } from '../services/outcomeArlContextTransport.js'
+import { encodeOutcomeArlContext, decodeOutcomeArlContext, encodeOutcomeContextKeys,
+  decodeOutcomeContextKeys } from '../services/outcomeArlContextTransport.js'
 
 const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8')
 const clone = value => JSON.parse(JSON.stringify(value))
@@ -100,4 +101,66 @@ test('decodes historical v2 reference and text dictionary without accepting v3 m
 })
 test.each([{ $r: -1 }, { $r: 0.5 }, { $r: 0, extra: true }, { $t: ['x'] }, { $t: ['x', {}] }, { $ref: 0 }])('rejects malformed v3 form %j', context => {
   expect(() => decodeOutcomeArlContext({ transportVersion: 'arl-context-values.v3', contextHash: 'a'.repeat(64), values: [], context }, { expectedBytes: 1000 })).toThrow()
+})
+
+test('optional key table restores the exact existing dictionary envelope and its original context', () => {
+  const original = source(), dictionary = encodeOutcomeArlContext(original), before = JSON.stringify(dictionary)
+  const encoded = encodeOutcomeContextKeys(dictionary)
+  const restored = decodeOutcomeContextKeys(encoded, { expectedBytes: bytes(dictionary) })
+  expect(encoded).toEqual(encodeOutcomeContextKeys(dictionary))
+  expect(encoded.keys).toContain('$r')
+  expect(JSON.stringify(restored)).toBe(before)
+  expect(JSON.stringify(decodeOutcomeArlContext(restored, { expectedBytes: bytes(original) }))).toBe(JSON.stringify(original))
+  expect(JSON.stringify(dictionary)).toBe(before)
+  expect(Object.isFrozen(restored)).toBe(true)
+  expect(Object.getPrototypeOf(restored)).toBe(Object.prototype)
+})
+
+test.each([
+  { keys: ['field', 'field'], tree: [0, 0, 'x'] },
+  { keys: ['unused'], tree: null },
+  { keys: ['field'], tree: [0, 1, 'x'] },
+  { keys: ['field'], tree: [0, -1, 'x'] },
+  { keys: ['field'], tree: [0, 0.5, 'x'] },
+  { keys: ['field'], tree: [0, 0, 'x', 0, 'y'] },
+  { keys: ['field'], tree: [0, 0] },
+  { keys: [], tree: [] },
+  { keys: [], tree: [2] },
+  { keys: [], tree: [-1] },
+  { keys: [], tree: {} },
+  { keys: [], tree: [1, Infinity] },
+  { keys: [], tree: [1, NaN] },
+  { keys: [], tree: [1, undefined] },
+  { keys: [], tree: [1], extra: true },
+])('key table rejects malformed envelope %j', envelope => {
+  expect(() => decodeOutcomeContextKeys(envelope, { expectedBytes: 1000 })).toThrow()
+})
+
+test.each(['__proto__', 'prototype', 'constructor'])('key table rejects unsafe object key %s', key => {
+  const value = JSON.parse(`{"${key}":"unsafe"}`)
+  expect(() => encodeOutcomeContextKeys(value)).toThrow()
+  expect(() => decodeOutcomeContextKeys({ keys: [key], tree: [0, 0, 'unsafe'] }, { expectedBytes: bytes(value) })).toThrow()
+})
+
+test('key table retains marker-like arrays, Unicode, finite scalar values and authored dictionary controls exactly', () => {
+  const original = { empty: {}, arrays: [[], [0], [1], [0, 1, null]], scalars: ['Névé\n漢字', 0, false, null],
+    dictionary: { $r: 0, $t: ['literal', { $r: 1 }] } }
+  const restored = decodeOutcomeContextKeys(encodeOutcomeContextKeys(original), { expectedBytes: bytes(original) })
+  expect(JSON.stringify(restored)).toBe(JSON.stringify(original))
+})
+
+test('key table enforces depth, key-count and exact decoded byte budgets', () => {
+  const original = source(), wire = encodeOutcomeContextKeys(original)
+  expect(() => decodeOutcomeContextKeys(wire)).toThrow()
+  expect(() => decodeOutcomeContextKeys(wire, { expectedBytes: 1 })).toThrow()
+  expect(() => decodeOutcomeContextKeys(wire, { expectedBytes: bytes(original) + 1 })).toThrow()
+  expect(() => encodeOutcomeContextKeys({ value: Infinity })).toThrow()
+  expect(() => encodeOutcomeContextKeys(Object.create({ inherited: true }))).toThrow()
+  let nested = null, tree = null
+  for (let index = 0; index < 66; index++) { nested = [nested]; tree = [1, tree] }
+  expect(() => encodeOutcomeContextKeys(nested)).toThrow()
+  expect(() => decodeOutcomeContextKeys({ keys: [], tree }, { expectedBytes: 1000 })).toThrow()
+  const keys = Array.from({ length: 4097 }, (_, index) => `key${index}`)
+  expect(() => encodeOutcomeContextKeys(Object.fromEntries(keys.map(key => [key, 0])))).toThrow()
+  expect(() => decodeOutcomeContextKeys({ keys, tree: [0] }, { expectedBytes: 100000 })).toThrow()
 })

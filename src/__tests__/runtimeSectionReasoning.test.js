@@ -10,6 +10,7 @@ import {
 import {
   createOpenAiRuntimeSectionReasoningAdapter,
   runtimeSectionIntelligenceJsonSchema,
+  validatePackageReasoningEvidence,
   validateRuntimeSectionIntelligence,
 } from '../services/openAiRuntimeSectionReasoningAdapter.js'
 import {
@@ -17,7 +18,7 @@ import {
   executeSectionValidationRules,
 } from '../services/sectionValidationExecutorService.js'
 import { requiresVmfSectionReasoning } from '../services/sectionExecutionContractService.js'
-import { buildRuntimeSectionRevision, getAcceptedDiscoveryEvidenceObjects, hashSectionInput, normalizeRuntimeSectionObject } from '../services/runtimeSectionModelService.js'
+import { buildEnrichedGeneratedSection, buildRuntimeSectionRevision, getAcceptedDiscoveryEvidenceObjects, hashSectionInput, normalizeRuntimeSectionObject } from '../services/runtimeSectionModelService.js'
 import RuntimeStateSection from '../models/RuntimeStateSection.js'
 import { createRuntimeStateLegacySourceRowSet } from '../services/runtimeStateLegacyMapper.js'
 import {
@@ -1051,27 +1052,35 @@ describe('VMF Customer Context section reasoning', () => {
 })
 
 describe('qualification transport preserves native admission and hashes', () => {
-  const run = async ({ packagePath = false, registry = [], evidence = [makeEvidence(1), makeEvidence(2), makeEvidence(3)], adapter } = {}) => {
+  const run = async ({ packagePath = false, registry = [], evidence = [makeEvidence(1), makeEvidence(2), makeEvidence(3)], adapter, output,
+    section = { sectionKey: 'customer-context', runtimePath: 'framework_state.sections.customer_context' } } = {}) => {
     const frameworkPackage = makeFrameworkPackage()
     const declaration = { artefactKey: 'qualificationBrief', label: 'Brief', purpose: 'Qualified interpretation.', required: true,
       lifecycleStage: 'GENERATED', sectionKeys: ['customer-context'], workflowActionKeys: ['GENERATE_SECTION'],
       sourcePath: 'sectionIntelligence.qualificationBrief',
       writePath: 'framework_state.sections.customer_context.generated.reasoningArtefacts.qualificationBrief',
-      schema: { type: 'object', additionalProperties: false, required: ['value'], properties: { value: { type: 'string', minLength: 1 } } },
-      validation: { maxBytes: 4096 }, handoff: { eligible: false } }
-    const contract = { ...makeExecutionContract(), ...(packagePath ? { reasoningArtefacts: [declaration] } : {}) }
-    const providerAdapter = adapter || jest.fn().mockResolvedValue({ output: packagePath ? { qualificationBrief: { value: 'Bounded declared output.' } } : makeOutput(), metadata: {} })
+      schema: { type: 'object', additionalProperties: false, required: ['value'], properties: {
+        value: { type: 'string', minLength: 1 }, evidenceRefs: { type: 'array', items: { type: 'string' } },
+      } },
+      validation: { maxBytes: 16000 }, handoff: { eligible: false } }
+    const contract = { ...makeExecutionContract(), ...(packagePath ? { reasoningArtefacts: [declaration] } : {}),
+      sectionIdentity: { ...makeExecutionContract().sectionIdentity, ...section } }
+    const providerAdapter = adapter || jest.fn().mockResolvedValue({ output: output || (packagePath ? {
+      qualificationBrief: { value: 'Bounded declared output. Goals and metrics remain unknown.',
+        evidenceRefs: evidence.slice(0, 3).map(row => row.evidenceObjectId) },
+    } : makeOutput()), metadata: {} })
     const state = { evidence_pack: { accepted: true, evidenceObjects: evidence, sourceRegistry: registry,
       lineage: { sources: registry.map(row => ({ sourceId: row.sourceId, type: 'USER_PROVIDED_WEBSITE', status: 'USER_PROVIDED' })) } } }
     const before = structuredClone(state)
     const args = { actionKey: 'GENERATE_SECTION', actorUserId: 'actor', frameworkPackage,
       frameworkState: state, generatedAt: '2026-10-13T00:00:00.000Z', input: 'Author a decision context.',
       providerRuntime: { status: { configured: true }, providerAdapter }, runtimeInstance: {},
-      section: { sectionKey: 'customer-context', runtimePath: 'framework_state.sections.customer_context' }, sectionExecutionContract: contract }
+      section, sectionExecutionContract: contract }
     const prepared = prepareRuntimeSectionEvidenceQualificationContext(args)
     const generated = await buildReasonedGeneratedSection(args)
     expect(state).toEqual(before)
-    return { generated: generated.generated, call: providerAdapter.mock.calls[0][0], providerAdapter, prepared }
+    return { args, generated: generated.generated, intelligence: generated.intelligence,
+      call: providerAdapter.mock.calls[0][0], providerAdapter, prepared }
   }
   test.each([false, true])('actual provider path package=%s receives qualified admitted records and binds digest', async packagePath => {
     const registry = [1, 2, 3].map(n => ({ sourceId: `source_${n}`, sourceType: 'WEBSITE', acquisitionStatus: 'CAPTURED' }))
@@ -1109,12 +1118,12 @@ describe('qualification transport preserves native admission and hashes', () => 
       { sourceId: 'source_1', sourceType: 'UPLOADED_DOCUMENT' }] })).rejects.toMatchObject({ code: 'SECTION_EVIDENCE_QUALIFICATION_INVALID' })
     expect(adapter).not.toHaveBeenCalled()
   })
-  test('shared preparation preserves declared ten-record subset versus full VMF admission', async () => {
+  test('shared preparation admits the full accepted native manifest for PACKAGE and typed VMF', async () => {
     const evidence = Array.from({ length: 14 }, (_, index) => makeEvidence(index + 1))
     const legacy = await run({ evidence })
     const declared = await run({ evidence, packagePath: true })
     expect(legacy.prepared.admittedEvidenceIds).toHaveLength(14)
-    expect(declared.prepared.admittedEvidenceIds).toHaveLength(10)
+    expect(declared.prepared.admittedEvidenceIds).toHaveLength(14)
     for (const result of [legacy, declared]) {
       expect(result.prepared.admittedEvidenceIds).toEqual(result.call.allowedEvidenceIds)
       expect(result.prepared.evidenceQualificationHash).toBe(result.generated.generator.evidenceQualificationHash)
@@ -1129,7 +1138,7 @@ describe('qualification transport preserves native admission and hashes', () => 
     evidence.push({ ...makeEvidence(15), reviewStatus: 'PENDING', extractedFact: 'Excluded pending statement.' })
     const fetchImpl = jest.fn().mockResolvedValue({ ok: true, headers: { get: () => 'request' }, json: async () => ({
       id: 'response', status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text',
-        text: JSON.stringify({ qualificationBrief: { value: 'Bounded interpretation, with uncertainty retained.' } }) }] }],
+        text: JSON.stringify({ qualificationBrief: { value: 'Bounded interpretation, with uncertainty retained.', evidenceRefs: ['evidence_1'] } }) }] }],
     }) })
     const adapter = jest.fn(createOpenAiRuntimeSectionReasoningAdapter({ apiKey: 'test-key', model: 'test-model', maxRetries: 0, fetchImpl }))
     const result = await run({ packagePath: true, evidence, adapter })
@@ -1138,7 +1147,7 @@ describe('qualification transport preserves native admission and hashes', () => 
       const row = evidence.find(item => item.evidenceObjectId === id)
       return { evidenceObjectId: id, sourceId: row.sourceId, extractedFact: row.extractedFact }
     })
-    expect(expected).toHaveLength(10)
+    expect(expected).toHaveLength(14)
     expect(wire.evidence).toEqual(expected)
     expect(wire.evidence).toEqual(result.prepared.evidence)
     expect(wire.evidence.find(row => row.evidenceObjectId === 'evidence_1').extractedFact).toBe(evidence[0].extractedFact)
@@ -1178,16 +1187,18 @@ describe('qualification transport preserves native admission and hashes', () => 
     expect(adapter).not.toHaveBeenCalled()
   })
 
-  test.each([null, '   '])('PACKAGE native projection omits empty passage %j instead of fabricating evidence', async extractedFact => {
-    const result = await run({ packagePath: true, evidence: [{ ...makeEvidence(1), extractedFact }] })
-    expect(result.prepared.admittedEvidenceIds).toEqual([])
-    expect(result.call.providerContext.evidence).toEqual([])
+  test.each([null, '   '])('PACKAGE with only empty passage %j fails closed before provider', async extractedFact => {
+    const adapter = jest.fn()
+    await expect(run({ packagePath: true, evidence: [{ ...makeEvidence(1), extractedFact }], adapter }))
+      .rejects.toMatchObject({ code: 'VMF_SECTION_REASONING_EVIDENCE_MISSING' })
+    expect(adapter).not.toHaveBeenCalled()
   })
 
-  test('PACKAGE empty custom evidence remains empty without inventing passages', async () => {
-    const result = await run({ packagePath: true, evidence: [] })
-    expect(result.call.allowedEvidenceIds).toEqual([])
-    expect(result.call.providerContext.evidence).toEqual([])
+  test('PACKAGE without accepted evidence fails closed before provider', async () => {
+    const adapter = jest.fn()
+    await expect(run({ packagePath: true, evidence: [], adapter }))
+      .rejects.toMatchObject({ code: 'VMF_SECTION_REASONING_EVIDENCE_MISSING' })
+    expect(adapter).not.toHaveBeenCalled()
   })
 
   test('oversized PACKAGE passages fail under the existing adapter cap before fetch', async () => {
@@ -1196,6 +1207,130 @@ describe('qualification transport preserves native admission and hashes', () => 
     await expect(run({ packagePath: true, evidence: [{ ...makeEvidence(1), extractedFact: `Company ${'x'.repeat(230 * 1024)}` }], adapter }))
       .rejects.toMatchObject({ code: 'VMF_SECTION_REASONING_PROVIDER_FAILED', details: { reason: 'PROVIDER_CONTEXT_TOO_LARGE' } })
     expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  test('PACKAGE projection uses cited declared values when accepted remit passages match no legacy theme', async () => {
+    const id = 'evidence_website_000000000001'
+    const evidence = [{ ...makeEvidence(1), evidenceObjectId: id, category: 'Company', coverageArea: 'Company',
+      extractedFact: 'We incorporate and dissolve limited companies. We register company information and make it available to the public.' }]
+    const value = `The stated remit supports an information-registration objective [${id}]. Delivery dates and quantified targets remain unknown.`
+    const result = await run({ packagePath: true, evidence, output: { qualificationBrief: { value } } })
+    expect(buildEnrichedGeneratedSection(result.args).generated.truthEligibility.eligible).toBe(false)
+    expect(result.generated).toMatchObject({ content: `Brief\n\n${value}`, sections: [{ heading: 'Brief', body: value, bullets: [] }],
+      supportingEvidenceRefs: [id], truthEligibility: { eligible: true } })
+    expect(result.generated.content).not.toContain('Insufficient Evidence')
+    expect(result.generated.reasoningArtefacts).toEqual({ qualificationBrief: { value } })
+    expect(result.generated.reasoningArtefactReceipts.qualificationBrief).toMatchObject({ evidenceHash: result.generated.evidenceHash })
+    expect(result.intelligence.displayProjection.generatedInsight.sections).toEqual(result.generated.sections)
+    expect(result.intelligence.truthEligibility).toEqual(result.generated.truthEligibility)
+    expect(result.intelligence.scopedEvidence.sourceRefs.map(row => row.refKey)).toEqual([id])
+    expect(result.intelligence.tokenSafety).toMatchObject({ tokenClass: 'B_LIGHT_SYNTHESIS', boundedContextHash: result.generated.boundedContextHash })
+    expect(result.generated.truthEligibility.messages[0].message).toContain('Human review is required')
+    expect(result.generated.generator.projectionContractVersion).toBe('provider-section-projection.v1')
+    expect(result.generated).not.toHaveProperty('accepted')
+  })
+
+  test('typed statutory stakeholder proposal preserves unknown buying roles without the deterministic theme gate', async () => {
+    const evidence = [1, 2, 3].map(index => ({ ...makeEvidence(index), category: 'Company', coverageArea: 'Company',
+      extractedFact: 'We incorporate and dissolve limited companies. We register company information and make it available to the public.' }))
+    const output = { ...makeOutput(), sectionSummary: 'Attributed statutory registration responsibilities.',
+      sectionNarrative: 'The stated registrar remit identifies a statutory role. Procurement ownership, budget authority and buying influence remain unknown.',
+      validationGaps: [{ gap: 'Procurement ownership, budget authority and buying influence remain unknown.', evidenceRefs: [] }] }
+    const result = await run({ evidence, output,
+      section: { sectionKey: 'stakeholder-register', runtimePath: 'framework_state.sections.stakeholder_register' } })
+    expect(buildEnrichedGeneratedSection(result.args).generated.truthEligibility.eligible).toBe(false)
+    expect(result.generated.truthEligibility).toMatchObject({ eligible: true, status: 'ELIGIBLE' })
+    expect(result.intelligence.truthEligibility).toEqual(result.generated.truthEligibility)
+    expect(result.generated.content).toBe(output.sectionNarrative)
+    expect(result.generated.sectionIntelligence).toEqual(output)
+    expect(result.generated.supportingEvidenceRefs).toEqual(output.sourceTraceability)
+    expect(result.generated.generator.projectionContractVersion).toBe('provider-section-projection.v1')
+    expect(result.generated.truthEligibility.messages[0].message).toContain('Human review is required')
+    expect(result.intelligence.sourceProjection).toMatchObject({ summary: output.sectionSummary, themes: [] })
+    expect(result.intelligence.generationBoundaries.map(item => item.message)).toEqual(result.generated.generationBoundaries)
+    expect(result.intelligence.supportingEvidence.map(item => item.refKey)).toEqual(output.sourceTraceability)
+    expect(result.intelligence.tokenSafety).toMatchObject({ tokenClass: 'B_LIGHT_SYNTHESIS', boundedContextHash: result.generated.boundedContextHash })
+    expect(result.intelligence.displayProjection.confidence.label).toBe('Unassessed')
+    expect(result.generated).not.toHaveProperty('accepted')
+  })
+
+  test.each([
+    ['invalid schema', candidate => { delete candidate.sectionNarrative }, 'PROVIDER_OUTPUT_SCHEMA_INVALID'],
+    ['unknown claim reference', candidate => { candidate.supportedClaims[0].evidenceRefs = ['unknown_evidence'] }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    ['malformed native reference', candidate => { candidate.supportedClaims[0].evidenceRefs = ['evidence_website_bad'] }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+  ])('typed injected adapter rejects %s before proposal eligibility', async (_label, alter, reason) => {
+    const output = makeOutput()
+    alter(output)
+    await expect(run({ output })).rejects.toMatchObject({ details: { reason } })
+  })
+
+  test('PACKAGE full-manifest hash changes the existing regeneration basis without changing input or old generation', async () => {
+    const evidence = Array.from({ length: 15 }, (_, index) => makeEvidence(index + 1))
+    const result = await run({ packagePath: true, evidence })
+    const legacy = buildEnrichedGeneratedSection(result.args).generated
+    const before = structuredClone(legacy)
+    expect(legacy.evidenceProjection.includedCount).toBeLessThan(15)
+    expect(result.generated.evidenceProjection).toMatchObject({ includedCount: 15, eligibleAcceptedCount: 15, excludedCount: 0 })
+    expect(result.prepared.base.generated.evidenceHash).toBe(result.generated.evidenceHash)
+    expect(result.generated.evidenceHash).not.toBe(legacy.evidenceHash)
+    expect(result.generated.inputHash).toBe(legacy.inputHash)
+    expect(result.generated.dependencyHash).toBe(legacy.dependencyHash)
+    expect(buildRuntimeSectionRevision({ generated: legacy, reason: 'SECTION_GENERATION_REPLACED', revisionNumber: 1 }).generated).toEqual(before)
+    expect(legacy).toEqual(before)
+  })
+
+  test.each([
+    ['unknown nested native evidence', { qualificationBrief: { value: 'A declared interpretation.', evidenceRefs: ['unknown'] } }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    ['unknown inline native evidence', { qualificationBrief: { value: 'Unsupported reference evidence_website_ffffffffffff.', evidenceRefs: ['evidence_1'] } }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    ['malformed inline native evidence alongside a valid citation', { qualificationBrief: { value: 'Malformed reference evidence_website_bad.', evidenceRefs: ['evidence_1'] } }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    ['undeclared root supplies the only citation', { qualificationBrief: { value: 'Uncited declared value.' }, extra: { evidenceRefs: ['evidence_1'] } }, 'PROVIDER_OUTPUT_SCHEMA_INVALID'],
+  ])('PACKAGE injected adapter rejects %s', async (_label, output, reason) => {
+    await expect(run({ packagePath: true, output })).rejects.toMatchObject({ details: { reason } })
+  })
+
+  test('PACKAGE content exceeding the stored string bound is rejected rather than truncated', async () => {
+    await expect(run({ packagePath: true, output: { qualificationBrief: {
+      value: 'x'.repeat(8001), evidenceRefs: ['evidence_1'],
+    } } })).rejects.toMatchObject({ code: 'VMF_SECTION_REASONING_OUTPUT_TOO_LARGE' })
+  })
+
+  test('schema-valid uncited PACKAGE output remains ineligible for source-backed acceptance', async () => {
+    const output = { qualificationBrief: { value: 'Uncited package output. Buying authority remains unknown.' } }
+    const result = await run({ packagePath: true, output })
+    expect(result.generated.reasoningArtefacts).toEqual(output)
+    expect(result.generated.truthEligibility).toMatchObject({ eligible: false, status: 'INSUFFICIENT_EVIDENCE' })
+    expect(result.intelligence.truthEligibility).toEqual(result.generated.truthEligibility)
+    expect(result.generated.supportingEvidenceRefs).toEqual([])
+    expect(result.intelligence.scopedEvidence.sourceRefs).toEqual([])
+    expect(result.generated.summary).toContain('No validated native citations')
+    expect(result.generated).not.toHaveProperty('accepted')
+  })
+})
+
+describe('declared PACKAGE citation validation', () => {
+  const declarations = [{ artefactKey: 'brief', label: 'Brief', purpose: 'Bounded source interpretation.', required: true,
+    lifecycleStage: 'GENERATED', sectionKeys: ['customer-context'], workflowActionKeys: ['GENERATE_SECTION'],
+    sourcePath: 'sectionIntelligence.brief', writePath: 'framework_state.sections.customer_context.generated.reasoningArtefacts.brief',
+    handoff: { eligible: false }, schema: { type: 'object', additionalProperties: false,
+    required: ['value'], properties: { value: { type: 'string' }, evidenceRefs: { type: 'array', items: { type: 'string' } } } },
+  validation: { maxBytes: 4096 } }]
+  const id = 'evidence_website_000000000001'
+  test('transport preserves declared values while source admission validates their citations', () => {
+    const candidate = { brief: { value: `A qualified source assertion [${id}]. Source URL https://example.test/evidence_website_bad.` } }
+    expect(validateRuntimeSectionIntelligence(candidate, { allowedEvidenceIds: [id], reasoningArtefactDeclarations: declarations })).toEqual(candidate)
+    expect(validatePackageReasoningEvidence({ candidate, declarations, allowedEvidenceIds: [id] })).toEqual({ output: candidate, evidenceRefs: [id] })
+  })
+  test.each([
+    [{ brief: { value: 'Uncited.' } }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    [{ brief: { value: `Only a URL https://example.test/${id}` } }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    [{ brief: { value: 'Unsupported.', evidenceRefs: ['unknown'] } }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    [{ brief: { value: 'Malformed.', evidenceRefs: [''] } }, 'PROVIDER_OUTPUT_TRACEABILITY_INVALID'],
+    [{ brief: { value: 'Uncited.' }, other: { value: id } }, 'PROVIDER_OUTPUT_SCHEMA_INVALID'],
+  ])('source admission rejects unsupported/undeclared citations %#', (candidate, reason) => {
+    try {
+      validatePackageReasoningEvidence({ candidate, allowedEvidenceIds: [id], declarations })
+      throw new Error('Expected invalid provider output to be rejected.')
+    } catch (error) { expect(error.details?.reason).toBe(reason) }
   })
 })
 

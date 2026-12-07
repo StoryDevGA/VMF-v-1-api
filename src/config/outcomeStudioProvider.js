@@ -4,6 +4,7 @@ import { createOpenAiOutcomeFrameworkGuidanceProviderAdapter } from '../services
 import { createOpenAiOutcomeWorkingDraftProviderAdapter } from '../services/openAiOutcomeWorkingDraftProviderAdapter.js'
 import { createOpenAiOutcomeArlMeaningReviewProviderAdapter } from '../services/openAiOutcomeArlMeaningReviewProviderAdapter.js'
 import { createOpenAiOutcomeRenderedExpressionRlProviderAdapter } from '../services/openAiOutcomeRenderedExpressionRlProviderAdapter.js'
+import { createOpenAiOutcomeSourceAssertionProviderAdapter } from '../services/openAiOutcomeSourceAssertionProviderAdapter.js'
 
 const STABLE_KEY_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,138}[a-z0-9])?$/
 const LIVE_TEST_APP_ENVIRONMENTS = new Set(['development', 'test'])
@@ -87,6 +88,13 @@ export const buildOutcomeStudioProviderRuntime = ({
       sleep,
       timeoutMs: 60000,
     })
+  const sourceAssertionProposalProviderAdapterFactory = () => createOpenAiOutcomeSourceAssertionProviderAdapter({
+    apiKey,
+    model,
+    fetchImpl,
+    timeoutMs: Math.min(config.outcomeStudioProviderTimeoutMs, 120000),
+    maxOutputTokens: Math.min(config.outcomeStudioProviderMaxOutputTokens, 3000),
+  })
   const arlMeaningReviewProviderAdapterFactory = () => createOpenAiOutcomeArlMeaningReviewProviderAdapter({
     apiKey,
     completionTimeoutMs: 300000,
@@ -120,6 +128,7 @@ export const buildOutcomeStudioProviderRuntime = ({
       renderedExpressionRlProviderAdapterFactory,
       frameworkGuidanceProviderAdapterFactory,
       workingDraftProviderAdapterFactory,
+      sourceAssertionProposalProviderAdapterFactory,
       arlMeaningReviewProviderAdapterFactory,
     },
     status: {

@@ -1,4 +1,6 @@
+import { projectOutcomeRlReasoningInvocationProfile, hashOutcomeRlReasoningInvocationProfile, projectOutcomeRlReasoningProviderReceipt } from './outcomeRlReasoningInvocationProfile.js'
 import { originalOutcomeQualityStageFilter } from '../utils/outcomeQualityStageSubjects.js'
+import { runOutcomeDevelopmentTrace, observeOutcomeDevelopmentCheckpoint } from './outcomeDevelopmentTraceService.js'
 import { assertNormalOutcomeRuntime } from './syntheticOutcomeIsolationService.js'
 import { createHash, randomUUID } from 'node:crypto'
 import mongoose from 'mongoose'
@@ -51,6 +53,8 @@ import {
   OutcomeMessage,
   OutcomeKnowledgeCompositionPlan,
   OutcomeQualityStageExecution,
+  GovernedRuntimeArtifact,
+  GovernedReasoningExecution,
   OutcomeSession,
   TruthSignature,
 } from '../models/index.js'
@@ -64,7 +68,10 @@ import {
 } from './outcomeStudioKnowledgeContextService.js'
 import { governedApprovalScope, governedApprovalSourceFingerprint, governedFinalisationConflict, prepareGovernedOutcomeApprovalRender, readCommittedGovernedApproval, readGovernedApprovalState } from './outcomeGovernedFinalisationService.js'
 import { assertOutcomeQualityStageTransactionSupport, hashOutcomeQualityStageValue } from './outcomeQualityStageExecutionService.js'
-import { validateOutcomeGovernedQualityChain, loadOutcomeGovernedQualityChainStyleSource } from './outcomeGovernedQualityChainValidationService.js'
+import { normalizeOutcomeArlProviderReview } from './outcomeArlReviewContract.js'
+import { assertOutcomeArlTransportReceipt, NATIVE_CITATION_RECONCILIATION_TRANSPORT_VERSION } from './outcomeArlTransportRecoveryService.js'
+import { assertOutcomeSelectedDocumentPrivacy } from './outcomeStudioProviderSafeContextService.js'
+import { validateOutcomeGovernedQualityChain, loadOutcomeGovernedQualityChainStyleSource, projectOutcomeGovernedQualityStageReceipt } from './outcomeGovernedQualityChainValidationService.js'
 import { requireOutcomeSuccessorSessionClaim, assertOutcomeSuccessorExecutionClaim, projectOutcomeSuccessorLineage,
   sanitizeOutcomeSuccessorLineage, assertOutcomeSuccessorApprovedDraftBinding } from './outcomeSuccessorOperationService.js'
 import { assertOutcomeKnowledgeCompositionPlanIntegrity } from './outcomeKnowledgeCompositionPlanService.js'
@@ -112,6 +119,8 @@ import {
   validateOutcomeBoundaryReceipt,
 } from './outcomeBoundaryReceiptService.js'
 import { validateOutcomeCustomerLanguage } from './outcomeCustomerLanguageService.js'
+import { buildGovernedDraftCustomerContent } from './outcomeGovernedDraftContentService.js'
+export { buildGovernedDraftCustomerContent } from './outcomeGovernedDraftContentService.js'
 import {
   executeTruthCertificationPack,
   TRUTH_CERTIFICATION_EXECUTOR_KEY,
@@ -168,11 +177,15 @@ import { buildOutcomeStudioLiveComposition, resolveOutcomeStudioCompositionInput
 import { buildOutcomeStudioProviderRuntime } from '../config/outcomeStudioProvider.js'
 import { executeOutcomeFrameworkGuidance } from './outcomeFrameworkGuidanceExecutionService.js'
 import { executeOutcomeWorkingDraft } from './outcomeWorkingDraftExecutionService.js'
-import { approveOutcomeWorkingDraftMeaning } from './outcomeArlMeaningReviewService.js'
+import { approveOutcomeWorkingDraftMeaning, buildOutcomeArlMeaningReviewOutput, developmentParagraphComparisonEnabled,
+  buildDevelopmentDraftSuccessor, readDevelopmentParagraphComparison } from './outcomeArlMeaningReviewService.js'
+import { removeRemitDuplicate, reviseBriefingDepartmentWording, reviseSeparateRemitSources, replaceExactBriefingHeading, replaceExactDepartmentInterpretation, applyExactBriefingRevision } from './openAiOutcomeArlMeaningReviewProviderAdapter.js'
 import {
   createOutcomeNarrativePlan,
   createOutcomeShapedCandidate,
+  createOutcomeShapedCandidateRevision,
 } from './outcomePostArlQualityChainService.js'
+import { projectOutcomeArlWorkingDraftCandidate } from './outcomeArlMeaningReviewProviderSafeContextService.js'
 import { executeOutcomeRenderedExpressionRl } from './outcomeRenderedExpressionRlExecutionService.js'
 import {
   OUTCOME_QUALITY_STAGE_SEQUENCE,
@@ -287,6 +300,63 @@ const createOutcomeStudioError = ({
     ...details,
   }
   return err
+}
+
+const RL_REASONING_CLAIM_PATH = 'contextBindings.developmentRlReasoningReview'
+const RL_EVIDENCE_LOCATION_CLAIM_PATH = 'contextBindings.developmentNativeEvidenceLocationRevision'
+const assertRlReasoningClaimPath = claimPath => {
+  if (![RL_REASONING_CLAIM_PATH, RL_EVIDENCE_LOCATION_CLAIM_PATH].includes(claimPath)) throw reasoningAckPersistenceError()
+  return claimPath
+}
+const reasoningAckPersistenceError = () => createOutcomeStudioError({ status: 503, code: 'SERVICE_UNAVAILABLE',
+  message: 'The provider acknowledgement could not be saved. The review remains locked; reload its saved status.',
+  reason: 'RL_REASONING_ACK_PERSISTENCE_FAILED' })
+
+export const recordOutcomeRlReasoningClaimReceipt = async ({ sessionRecordId, tenantId, customerId,
+  runtimeInstanceId, planFingerprint, claim, receipt, claimPath = RL_REASONING_CLAIM_PATH, model = OutcomeSession }) => {
+  assertRlReasoningClaimPath(claimPath)
+  if (!sessionRecordId || !tenantId || !customerId || !runtimeInstanceId || !/^[a-f0-9]{64}$/.test(planFingerprint || '')
+    || claim?.status !== 'CLAIMED' || !/^[a-f0-9-]{36}$/.test(claim.token || '')) throw reasoningAckPersistenceError()
+  const invocationProfileHash = hashOutcomeRlReasoningInvocationProfile(projectOutcomeRlReasoningInvocationProfile())
+  if (claim.invocationProfileHash !== invocationProfileHash
+    || hashOutcomeRlReasoningInvocationProfile(claim.invocationProfile) !== invocationProfileHash
+    || !/^[a-f0-9]{64}$/.test(claim.expectedFailedFingerprint || '')) throw reasoningAckPersistenceError()
+  const incoming = projectOutcomeRlReasoningProviderReceipt(receipt)
+  const previous = claim.providerReceipt && projectOutcomeRlReasoningProviderReceipt(claim.providerReceipt)
+  if (previous && (previous.requestIdentity !== incoming.requestIdentity || previous.responseId !== incoming.responseId)) {
+    throw reasoningAckPersistenceError()
+  }
+  if (previous && ['completed', 'failed', 'incomplete', 'cancelled'].includes(previous.status)
+    && previous.status !== incoming.status) throw reasoningAckPersistenceError()
+  const tokenUsage = incoming.tokenUsage || previous?.tokenUsage
+  const providerReceipt = projectOutcomeRlReasoningProviderReceipt({ ...incoming, ...(tokenUsage ? { tokenUsage } : {}) })
+  const providerUsageObservation = incoming.tokenUsage ? 'REPORTED_WITH_THIS_RESPONSE'
+    : previous?.tokenUsage ? 'PRESERVED_PREVIOUS_OBSERVATION' : 'NOT_REPORTED'
+  const filter = { _id: sessionRecordId, tenantId, customerId, runtimeInstanceId,
+    'contextBindings.requestPlan.planFingerprint': planFingerprint,
+    [claimPath + '.token']: claim.token, [claimPath + '.status']: 'CLAIMED',
+    [claimPath + '.expectedFailedFingerprint']: claim.expectedFailedFingerprint,
+    [claimPath + '.invocationProfileHash']: invocationProfileHash,
+    ...(previous ? { [claimPath + '.providerReceipt.requestIdentity']: previous.requestIdentity,
+      [claimPath + '.providerReceipt.responseId']: previous.responseId }
+      : { [claimPath + '.providerReceipt']: { $exists: false } }) }
+  let saved
+  try {
+    saved = await model.updateOne(filter, { $set: { [claimPath + '.providerReceipt']: providerReceipt,
+      [claimPath + '.providerUsageObservation']: providerUsageObservation } }, { timestamps: false })
+  } catch { throw reasoningAckPersistenceError() }
+  if (saved?.matchedCount !== 1) throw reasoningAckPersistenceError()
+  claim.providerReceipt = providerReceipt
+  claim.providerUsageObservation = providerUsageObservation
+  return providerReceipt
+}
+
+export const outcomeRlReasoningClaimTerminalFields = ({ completed, stageExecutionId, claimPath = RL_REASONING_CLAIM_PATH }) => {
+  assertRlReasoningClaimPath(claimPath)
+  return {
+    [claimPath + '.status']: completed ? 'COMPLETE' : stageExecutionId ? 'REVIEW_SAVED' : 'SUBMISSION_UNCERTAIN',
+    ...(stageExecutionId ? { [claimPath + '.stageExecutionId']: stageExecutionId } : {}),
+  }
 }
 
 const OUTPUT_CONTRACT_CLARIFICATION_CODE = 'OUTCOME_OUTPUT_CONTRACT_CLARIFICATION_REQUIRED'
@@ -517,6 +587,7 @@ export const projectOutcomeCustomerContent = (value = {}) => {
     : []
   return {
     ...(markdown ? { markdown } : {}),
+    ...(source.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(source.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}),
     ...(sections.length > 0 ? { sections } : {}),
   }
 }
@@ -3991,6 +4062,7 @@ const assertOutcomeDraftPreviewValidation = ({
   draft = {},
   iteration = {},
   sessionId = '',
+  requestPlan = null,
 } = {}) => {
   const validationSummary = iteration?.validationSummary
     && typeof iteration.validationSummary === 'object'
@@ -4000,10 +4072,20 @@ const assertOutcomeDraftPreviewValidation = ({
   const validationMatchesIteration = normalizeText(validationSummary?.draftIterationId)
     === normalizeText(iteration.draftIterationId)
 
+  // Historical governed writes used asset field names for these same draft identities.
+  // Admit only that exact unmixed form, backed by the iteration's current passed chain.
+  const legacyGovernedIdentityMatches = validationSummary?.validationScope === 'OUTCOME_DRAFT_ITERATION'
+    && !normalizeText(validationSummary.draftId) && !normalizeText(validationSummary.draftIterationId)
+    && Boolean(normalizeText(draft.draftId)) && Boolean(normalizeText(iteration.draftIterationId))
+    && normalizeText(validationSummary.outcomeAssetId) === normalizeText(draft.draftId)
+    && normalizeText(validationSummary.outcomeAssetVersionId) === normalizeText(iteration.draftIterationId)
+    && Boolean(iteration.lineageSummary?.governedQualityChain)
+    && Boolean(requestPlan)
+    && buildGovernedQualityChainApprovalReadiness({ draft, iteration, requestPlan }).status === 'PASSED'
+
   if (
     isOutcomePostValidationAllowed(validationSummary)
-    && validationMatchesDraft
-    && validationMatchesIteration
+    && ((validationMatchesDraft && validationMatchesIteration) || legacyGovernedIdentityMatches)
   ) {
     return
   }
@@ -4031,7 +4113,7 @@ const getOutcomeDraftIterationPreviewContent = ({
   const sections = Array.isArray(customerContent.sections) ? customerContent.sections : []
 
   if (markdown || sections.length > 0) {
-    return { markdown, sections }
+    return { markdown, sections, ...(customerContent.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(customerContent.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}) }
   }
 
   throw createOutcomeStudioError({
@@ -4066,6 +4148,7 @@ const serializeDraftCompareVersion = ({
     title: normalizeText(serializedIteration.title) || 'Working draft',
     contentFormat: content.markdown ? 'MARKDOWN' : 'SECTIONS',
     markdown: content.markdown,
+    ...(content.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(content.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}),
     sections: content.sections,
     generatedAt: serializedIteration.generatedAt,
   }
@@ -4163,9 +4246,9 @@ const getOutcomeAssetVersionCustomerContent = ({
 
   if (format === OUTCOME_STUDIO_EXPORT_FORMATS.MARKDOWN) {
     const markdown = normalizeText(customerContent.markdown)
-    if (markdown) return { customerContent, markdown }
+    if (markdown) return { customerContent, markdown, ...(customerContent.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(customerContent.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}) }
   } else if (Object.keys(customerContent).length > 0) {
-    return { customerContent, markdown: normalizeText(customerContent.markdown) }
+    return { customerContent, markdown: normalizeText(customerContent.markdown), ...(customerContent.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(customerContent.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}) }
   }
 
   throw createOutcomeStudioError({
@@ -4211,6 +4294,7 @@ const getOutcomeAssetVersionPreviewContent = ({
     return {
       markdown,
       sections,
+      ...(customerContent.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(customerContent.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}),
     }
   }
 
@@ -6284,6 +6368,332 @@ export const getRuntimeOutcomeStudio = async ({
   return buildOutcomeStudioCustomerProjection(projection)
 }
 
+const outcomeDevelopmentTraceScope = ({ runtimeInstance, session }) => {
+  const binding = sanitizePersistedRequestPlan(session.contextBindings || {})
+  const tenantId = toIdString(runtimeInstance.tenantId)
+  const customerId = toIdString(runtimeInstance.customerId)
+  const runtimeInstanceId = toIdString(runtimeInstance._id || runtimeInstance.id)
+  if (!binding || toIdString(session.tenantId) !== tenantId || toIdString(session.customerId) !== customerId
+    || toIdString(session.runtimeInstanceId) !== runtimeInstanceId) return null
+  return { tenantId, customerId, runtimeInstanceId, sessionId: normalizeText(session.sessionId),
+    requestId: binding.requestId, planId: binding.planId, planFingerprint: binding.planFingerprint }
+}
+
+const developmentComparisonBinding = (runtime, session) => {
+  const requestPlan = sanitizePersistedRequestPlan(session.contextBindings || {})
+  const requestId = requestPlan?.requestId || '', planId = requestPlan?.planId || ''
+  return { runtime, sessionId: session.sessionId, requestPlan,
+    messageId: requestId && planId ? buildConfirmedPlanMessageId({ requestId, planId }) : '',
+    requestBinding: requestId && planId ? { requestId,
+      draftId: `outcome_draft_${buildDeterministicOutcomeUuid(`SS-033:DRAFT:${requestId}:${planId}`)}`,
+      draftIterationId: `outcome_draft_iteration_${buildDeterministicOutcomeUuid(`SS-033:ITERATION:1:${requestId}:${planId}`)}` } : null }
+}
+
+const readSavedPreviewReview = (record, preview) => {
+  if (!preview || record?.previewFingerprint !== preview.fingerprint) return null
+  if (record.status !== 'COMPLETE') return { status: record.status === 'CLAIMED' ? 'CLAIMED' : 'SUBMISSION_UNCERTAIN' }
+  const { result } = record
+  if (result?.previewFingerprint !== preview.fingerprint || hashOutcomeQualityStageValue(result) !== record.resultHash) {
+    return { status: 'SUBMISSION_UNCERTAIN' }
+  }
+  return { status: 'COMPLETE', executionId: result.executionId,
+    payloadSha256: result.transportReceipt.payloadSha256, review: result.review }
+}
+
+const continuationSlot = 'contextBindings.developmentPreviewContinuations'
+const citationReviewKey = 'developmentPreviewCitationReview'
+const citationRoleReviewKey = 'developmentPreviewCitationRoleReview'
+const retainedClaimReviewKey = 'developmentPreviewRetainedClaimReview'
+const passageNineReviewKey = 'developmentPreviewPassageNineReview'
+const passageNineLocatorReviewKey = 'developmentPreviewPassageNineLocatorReview'
+const passageNineSecondCurrentnessReviewKey = 'developmentPreviewPassageNineSecondCurrentnessReview'
+const briefingCitationHeadingReviewKey = 'developmentPreviewBriefingCitationHeadingReview'
+const departmentWordingReviewKey = 'developmentPreviewDepartmentWordingReview'
+const remitDuplicateReviewKey = 'developmentPreviewRemitDuplicateReview'
+const separateRemitSourcesReviewKey = 'developmentPreviewSeparateRemitSourcesReview'
+const aboutRemitReviewKey = 'developmentPreviewAboutRemitReview'
+const headingVariantsKey = 'developmentPreviewHeadingVariants'
+const headingVariantsSlot = `contextBindings.${headingVariantsKey}`
+const revisionSuccessorsKey = 'developmentPreviewRevisionSuccessors'
+const revisionSuccessorsSlot = `contextBindings.${revisionSuccessorsKey}`
+const revisionPagesKey = 'developmentPreviewRevisionPages'
+const revisionPagesSlot = `contextBindings.${revisionPagesKey}`
+const additionalRevisionPagesMax = 6
+const headingVariantsMaxRecords = 4
+const headingVariantsMaxBytes = 64 * 1024
+const headingVariantKey = ({ parentResultHash, before, after }) => hashOutcomeQualityStageValue({ parentResultHash, before, after })
+const previewVariantKey = ({ headingEdit, departmentEdit, revisionEdit, successorOf, requestCorrection }) => departmentEdit
+  ? hashOutcomeQualityStageValue({ headingEdit, departmentEdit, revisionEdit, ...(successorOf ? { successorOf } : {}),
+    ...(requestCorrection ? { requestCorrection } : {}) })
+  : headingVariantKey(headingEdit)
+
+export const independentRevisionInput = (records, key, correctedPayload) => {
+  const record = records[key]
+  const omission = record?.input?.citationOmission
+  if (record?.status !== 'SUBMISSION_UNCERTAIN' || record.providerResponseId || !omission?.revisionEdit
+    || omission.successorOf || previewVariantKey(omission) !== key) return null
+  const originalOmission = { ...omission, successorOf: key }
+  const prior = records[previewVariantKey(originalOmission)]
+  if (correctedPayload !== undefined && (!/^[a-f0-9]{64}$/.test(correctedPayload)
+    || correctedPayload === record.input.payloadSha256 || prior?.status !== 'COMPLETE'
+    || hashOutcomeQualityStageValue(prior.input) !== hashOutcomeQualityStageValue({ ...record.input, citationOmission: originalOmission })
+    || prior.result?.transportReceipt?.payloadSha256 !== record.input.payloadSha256)) return null
+  const citationOmission = { ...originalOmission, ...(correctedPayload ? { requestCorrection: 'BASELINE_SCOPE_V1' } : {}) }
+  return Object.hasOwn(records, previewVariantKey(citationOmission)) ? null : {
+    ...record.input, ...(correctedPayload ? { payloadSha256: correctedPayload } : {}), citationOmission,
+  }
+}
+const revisionSectionsFrom = (preview, parent, revision) => {
+  const before = preview.sections.map(({ sectionKey, content }) => ({ sectionKey,
+    content: sectionKey === parent.sectionKey ? parent.content : content }))
+  const projected = applyExactBriefingRevision(before, revision.edits)
+  return projected?.filter((row, index) => row.content !== before[index].content)
+}
+export const hasCompletedUnknownSuccessor = (records, key) => {
+  const original = records[key]
+  if (original?.status !== 'SUBMISSION_UNCERTAIN' || original.providerResponseId) return false
+  const omission = original.input?.citationOmission
+  if (!omission?.revisionEdit || omission.successorOf || previewVariantKey(omission) !== key) return false
+  const linkedOmission = { ...omission, successorOf: key }
+  const prior = records[previewVariantKey(linkedOmission)]
+  const correctedOmission = { ...linkedOmission, requestCorrection: 'BASELINE_SCOPE_V1' }
+  const corrected = records[previewVariantKey(correctedOmission)]
+  return Boolean(prior?.status === 'COMPLETE' && corrected?.status === 'COMPLETE'
+    && prior.resultHash === hashOutcomeQualityStageValue(prior.result)
+    && corrected.resultHash === hashOutcomeQualityStageValue(corrected.result)
+    && hashOutcomeQualityStageValue(prior.input) === hashOutcomeQualityStageValue({ ...original.input, citationOmission: linkedOmission })
+    && hashOutcomeQualityStageValue(corrected.input) === hashOutcomeQualityStageValue({
+      ...original.input, payloadSha256: corrected.input?.payloadSha256, citationOmission: correctedOmission,
+    })
+    && prior.result.transportReceipt?.payloadSha256 === original.input.payloadSha256
+    && corrected.result.transportReceipt?.payloadSha256 === corrected.input.payloadSha256
+    && corrected.input.payloadSha256 !== original.input.payloadSha256
+    && /^[a-f0-9]{64}$/.test(prior.result.citationPresentation?.exactRevisionPresentation?.revisedCandidateSha256 || '')
+    && corrected.result.citationPresentation?.exactRevisionPresentation?.revisedCandidateSha256
+      === prior.result.citationPresentation?.exactRevisionPresentation?.revisedCandidateSha256)
+}
+const summarizeRevisionSections = sections => sections.map(({ sectionKey, content }) => ({
+  sectionKey, contentSha256: hashOutcomeQualityStageValue(content),
+}))
+export const readExactRevisionPresentation = (stored, expected, revision) => {
+  if (!stored || !expected) return null
+  if (stored.storageVersion === undefined) return matchesExactRevision(stored, expected, revision) ? stored : null
+  if (stored.storageVersion !== 1 || stored.sections !== undefined || !Array.isArray(stored.sectionHashes)
+    || hashOutcomeQualityStageValue(stored.sectionHashes) !== hashOutcomeQualityStageValue(summarizeRevisionSections(expected))) return null
+  const presentation = { parentResultHash: stored.parentResultHash, parentCandidateSha256: stored.parentCandidateSha256,
+    revisedCandidateSha256: stored.revisedCandidateSha256, sections: expected }
+  return matchesExactRevision(presentation, expected, revision) ? presentation : null
+}
+const compactRevisionPresentation = ({ sections, ...identity }) => ({
+  ...identity, storageVersion: 1, sectionHashes: summarizeRevisionSections(sections),
+})
+const matchesExactRevision = (actual, expected, revision) => Boolean(actual && expected)
+  && actual.parentResultHash === revision.parentResultHash && actual.parentCandidateSha256 === revision.parentCandidateSha256
+  && /^[a-f0-9]{64}$/.test(actual.revisedCandidateSha256 || '') && actual.revisedCandidateSha256 !== revision.parentCandidateSha256
+  && hashOutcomeQualityStageValue(actual.sections) === hashOutcomeQualityStageValue(expected)
+const headingVariantsFit = variants => variants && typeof variants === 'object' && !Array.isArray(variants)
+  && Object.keys(variants).length <= headingVariantsMaxRecords
+  && Buffer.byteLength(JSON.stringify(variants), 'utf8') <= headingVariantsMaxBytes
+const revisionHistoryBytesFit = (primary, successors, pages) =>
+  Buffer.byteLength(JSON.stringify({ [headingVariantsKey]: primary, [revisionSuccessorsKey]: successors, [revisionPagesKey]: pages }), 'utf8') < 512 * 1024
+export const readPreviewRevisionHistory = (primary = {}, successors = {}, additionalPages = {}) => {
+  if (!additionalPages || typeof additionalPages !== 'object' || Array.isArray(additionalPages)) return null
+  const keys = Object.keys(additionalPages)
+  if (keys.length > additionalRevisionPagesMax || keys.some((key, index) => key !== String(index))) return null
+  const pages = [primary, successors, ...keys.map(key => additionalPages[key])]
+  const records = {}
+  let target = null
+  for (const [index, page] of pages.entries()) {
+    if (!headingVariantsFit(page)) return null
+    const entries = Object.entries(page)
+    if (index >= 2 && !entries.length) return null
+    if (target !== null && entries.length) return null
+    for (const [key, record] of entries) {
+      if (Object.hasOwn(records, key) || (index > 0 && !record?.input?.citationOmission?.revisionEdit)) return null
+      Object.defineProperty(records, key, { value: record, enumerable: true })
+    }
+    if (target === null && entries.length < headingVariantsMaxRecords) target = index
+  }
+  if (!revisionHistoryBytesFit(primary, successors, additionalPages)) return null
+  if (target === null && keys.length < additionalRevisionPagesMax) target = pages.length
+  return { records, target, hasCapacity: target !== null }
+}
+const matchesExactDepartment = (presentation, baseline, parent) => {
+  const expected = replaceExactDepartmentInterpretation(baseline)
+  return Boolean(expected && presentation && presentation.sectionKey === 'direct-answer-or-current-conclusion')
+    && Object.entries({ ...expected, ...parent }).every(([key, value]) => presentation[key] === value)
+    && /^[a-f0-9]{64}$/.test(presentation.reviewedCandidateSha256 || '')
+    && presentation.reviewedCandidateSha256 !== parent.parentCandidateSha256
+}
+const matchesExactHeading = (result, baseline, edit) => {
+  if (!result || !baseline || edit.parentCandidateSha256 !== baseline.reviewedCandidateSha256) return false
+  const delta = replaceExactBriefingHeading(baseline.content, edit)
+  return Boolean(delta) && result.sectionKey === baseline.sectionKey && result.parentResultHash === edit.parentResultHash
+    && result.baselineCandidateSha256 === edit.parentCandidateSha256
+    && Object.entries(delta).every(([key, value]) => result[key] === value)
+    && /^[a-f0-9]{64}$/.test(result.reviewedCandidateSha256 || '')
+    && result.reviewedCandidateSha256 !== result.baselineCandidateSha256
+}
+const matchesSeparateRemitSources = (presentation, baseline, aboutOnly = false) => {
+  if (!presentation || typeof baseline?.content !== 'string') return false
+  const expected = reviseSeparateRemitSources(baseline.content, aboutOnly)
+  return Boolean(expected) && presentation.sectionKey === baseline.sectionKey && presentation.content === expected.content
+    && presentation.before === expected.before && presentation.after === expected.after && presentation.offset === expected.offset
+    && presentation.evidenceReferences?.length === 2 && new Set(presentation.evidenceReferences).size === 2
+    && presentation.evidenceReferences.every(reference => typeof reference === 'string' && reference.length > 0)
+    && (!aboutOnly || presentation.evidenceReferences.every((reference, index) => reference === baseline.evidenceReferences?.[index]))
+    && presentation.baselineCandidateSha256 === baseline.reviewedCandidateSha256
+    && /^[a-f0-9]{64}$/.test(presentation.baselineCandidateSha256 || '')
+    && /^[a-f0-9]{64}$/.test(presentation.reviewedCandidateSha256 || '')
+    && presentation.reviewedCandidateSha256 !== presentation.baselineCandidateSha256
+}
+const matchesRemitDuplicateRemoval = (presentation, baseline, evidenceReference) => {
+  if (!presentation || typeof baseline?.content !== 'string') return false
+  const expected = removeRemitDuplicate(baseline.content, presentation.removed)
+  return Boolean(expected) && presentation.sectionKey === baseline.sectionKey && presentation.content === expected.content
+    && presentation.offset === expected.offset && Boolean(evidenceReference) && presentation.evidenceReference === evidenceReference
+    && presentation.baselineCandidateSha256 === baseline.reviewedCandidateSha256
+    && /^[a-f0-9]{64}$/.test(presentation.baselineCandidateSha256 || '')
+    && /^[a-f0-9]{64}$/.test(presentation.reviewedCandidateSha256 || '')
+    && presentation.reviewedCandidateSha256 !== presentation.baselineCandidateSha256
+}
+const matchesDepartmentWording = (presentation, baseline) => {
+  if (!presentation || typeof baseline?.content !== 'string') return false
+  const expected = reviseBriefingDepartmentWording(baseline.content)
+  return Boolean(expected) && presentation.sectionKey === baseline.sectionKey && presentation.content === expected.content
+    && hashOutcomeQualityStageValue(presentation.changes) === hashOutcomeQualityStageValue(expected.changes)
+    && presentation.baselineCandidateSha256 === baseline.reviewedCandidateSha256
+    && /^[a-f0-9]{64}$/.test(presentation.baselineCandidateSha256 || '')
+    && /^[a-f0-9]{64}$/.test(presentation.reviewedCandidateSha256 || '')
+    && presentation.reviewedCandidateSha256 !== presentation.baselineCandidateSha256
+}
+const matchesBriefingCitationHeading = (presentation, baseline) => {
+  const { sectionKey, content, offset, before, after, baselineCandidateSha256, reviewedCandidateSha256 } = presentation || {}
+  return sectionKey === baseline?.sectionKey && typeof baseline?.content === 'string' && Number.isSafeInteger(offset)
+    && offset >= 2 && before === 'Captured source citations' && after === 'Sources cited in this briefing'
+    && baseline.content.slice(offset - 2, offset + before.length + 2) === `\n\n${before} (`
+    && content === baseline.content.slice(0, offset) + after + baseline.content.slice(offset + before.length)
+    && baselineCandidateSha256 === baseline.reviewedCandidateSha256 && /^[a-f0-9]{64}$/.test(baselineCandidateSha256 || '')
+    && /^[a-f0-9]{64}$/.test(reviewedCandidateSha256 || '') && reviewedCandidateSha256 !== baselineCandidateSha256
+}
+const matchesPassageNineInsertion = (presentation, baseline, expectedInsertion, expectedBaselineHash) => {
+  const { sectionKey, content, insertion, offset, evidenceReference, baselineCandidateSha256, reviewedCandidateSha256 } = presentation || {}
+  return sectionKey === baseline.sectionKey && typeof baseline.content === 'string' && Number.isSafeInteger(offset)
+    && offset >= 0 && offset < baseline.content.length && baseline.content[offset] === '\n'
+    && insertion === expectedInsertion
+    && content === baseline.content.slice(0, offset) + insertion + baseline.content.slice(offset)
+    && typeof evidenceReference === 'string' && evidenceReference.length > 0
+    && baselineCandidateSha256 === expectedBaselineHash
+    && /^[a-f0-9]{64}$/.test(baselineCandidateSha256 || '') && /^[a-f0-9]{64}$/.test(reviewedCandidateSha256 || '')
+    && reviewedCandidateSha256 !== baselineCandidateSha256
+}
+export const readPreviewRevisionRecord = ({ key, record, preview, about, headingVariants }) => {
+  const headingParent = about?.result?.citationPresentation?.aboutRemitPresentation
+  if (!headingParent) return null
+  const omission = record?.input?.citationOmission
+  const edit = omission?.headingEdit
+  if (!edit || edit.parentResultHash !== about.resultHash || previewVariantKey(omission) !== key) return null
+  const review = readSavedPreviewReview(record, preview)
+  if (!review || review.status !== record.status) return null
+  const delta = replaceExactBriefingHeading(headingParent.content, edit)
+  if (!delta || edit.parentCandidateSha256 !== headingParent.reviewedCandidateSha256) return null
+  const department = omission.departmentEdit
+  const revision = omission.revisionEdit
+  const departmentParent = revision && headingVariants[previewVariantKey({ headingEdit: edit, departmentEdit: department })]
+  const departmentSource = departmentParent?.result?.citationPresentation?.exactDepartmentPresentation
+  if (revision && (readSavedPreviewReview(departmentParent, preview)?.status !== 'COMPLETE'
+    || departmentParent.resultHash !== revision.parentResultHash
+    || departmentSource?.reviewedCandidateSha256 !== revision.parentCandidateSha256)) return null
+  const presentation = revision ? readExactRevisionPresentation(record.result?.citationPresentation?.exactRevisionPresentation,
+    revisionSectionsFrom(preview, departmentSource, revision), revision)
+    : department ? record.result?.citationPresentation?.exactDepartmentPresentation
+    : record.result?.citationPresentation?.exactHeadingPresentation
+  if (review.status === 'COMPLETE' && (review.payloadSha256 !== record.input.payloadSha256
+    || !(revision ? Boolean(presentation) : department ? matchesExactDepartment(presentation, delta?.content, department)
+      : matchesExactHeading(presentation, headingParent, edit)))) return null
+  return { review, edit, delta, department, revision, presentation }
+}
+
+const readCompletedCitationReview = (record, preview) => {
+  const review = readSavedPreviewReview(record, preview)
+  const manifest = record?.result?.citationPresentation?.manifest
+  return review?.status === 'COMPLETE' && review.payloadSha256 === record.input?.payloadSha256
+    && manifest?.sectionKey === 'direct-answer-or-current-conclusion' && manifest.passageOrdinal === 6
+    && /^[a-f0-9]{64}$/.test(manifest.reviewedCandidateSha256 || '') ? review : null
+}
+// The session claim remains uncertain even if GRR kept a readable result.
+export const readUnlinkedHeadingReview = async ({ scope, requestPlan, draftPreview, head, about, priorLayers, record }) => {
+  try {
+    const { input } = record
+    const payload = input.payloadSha256
+    const previewFingerprint = head.preview.fingerprint
+    if (!/^[a-f0-9]{64}$/.test(payload) || input.parentPreviewFingerprint !== previewFingerprint
+      || input.edits?.length !== 0 || input.citationOmission?.rolePresentation !== 'ABOUT_REMIT_ONLY'
+      || input.citationOmission.sectionKey !== 'direct-answer-or-current-conclusion' || input.citationOmission.passageOrdinal !== 6
+      || !about.result.method || priorLayers.length !== 11) return null
+    const { expectedWorkingDraftOutputFingerprint: workingDraft, expectedArlAttemptFingerprint: failedReview } = draftPreview
+    if (![requestPlan.planFingerprint, workingDraft, failedReview].every(value => /^[a-f0-9]{64}$/.test(value))) return null
+    const binding = hashOutcomeQualityStageValue({ planFingerprint: requestPlan.planFingerprint, previewFingerprint,
+      workingDraft, failedReview, method: about.result.method, profile: 'SOURCE_PAIR_SUCCESSOR',
+      priorResultHash: head.record.resultHash, parent: previewFingerprint, payload, priorLayers, citationOmission: input.citationOmission })
+    const outputTypeKey = 'ARL_MEANING_REVIEW'
+    const executions = await GovernedReasoningExecution.find({ ...scope, outputTypeKey, status: 'COMPLETED',
+      providerMode: 'LIVE_TEST', 'knowledgeManifest.manifestId': requestPlan.planId, idempotencyKey: 'DEV_ARL_PREVIEW:' + binding,
+    }, { executionId: 1 }).limit(2).maxTimeMS(3000).lean()
+    const executionId = executions[0]?.executionId
+    if (executions.length !== 1 || !/^grr_exec_[a-f0-9-]{36}$/.test(executionId || '')) return null
+    const artifacts = await GovernedRuntimeArtifact.find({ ...scope, executionId, outputTypeKey, status: 'GENERATED',
+      'safeJson.metadata.requestIdentity': payload,
+    }, { runtimeArtifactId: 1, executionId: 1, generatedOutput: 1, 'safeJson.output': 1,
+      'safeJson.metadata.requestIdentity': 1, 'safeJson.metadata.transportReceipt': 1 }).limit(2).maxTimeMS(3000).lean()
+    const artifact = artifacts[0]
+    if (artifacts.length !== 1 || artifact.executionId !== executionId
+      || !/^grr_art_[a-f0-9-]{36}$/.test(artifact.runtimeArtifactId || '')
+      || artifact.safeJson?.metadata?.requestIdentity !== payload || !artifact.safeJson.output
+      || Buffer.byteLength(JSON.stringify(artifact.generatedOutput) || '') > 100000
+      || hashOutcomeQualityStageValue(artifact.generatedOutput) !== hashOutcomeQualityStageValue(artifact.safeJson.output)) return null
+    const receipt = assertOutcomeArlTransportReceipt(artifact.safeJson.metadata.transportReceipt, { succeeded: true })
+    if (receipt.payloadSha256 !== payload || receipt.transportVersion !== NATIVE_CITATION_RECONCILIATION_TRANSPORT_VERSION
+      || receipt.contextHash !== about.result.transportReceipt.contextHash) return null
+    const review = normalizeOutcomeArlProviderReview(artifact.generatedOutput)
+    for (const item of review.findings) {
+      assertOutcomeSelectedDocumentPrivacy(item.finding)
+      if (/\b(?:grr_exec_|grr_art_|resp_)[A-Za-z0-9_-]+/.test(item.finding)) return null
+    }
+    return { review, executionId, artifactId: artifact.runtimeArtifactId, payloadSha256: payload }
+  } catch {
+    return null
+  }
+}
+
+// The ninth review uses the two anchors and eight prior continuations (ARL allows ten prior layers).
+const continuationMaxRecords = 9
+const continuationMaxBytes = 256 * 1024
+
+export const readDevelopmentPreviewContinuations = (root, history = {}) => {
+  if (!root || !history || typeof history !== 'object' || Array.isArray(history)) return null
+  const count = Object.keys(history).length
+  if (count > continuationMaxRecords || Buffer.byteLength(JSON.stringify(history), 'utf8') > continuationMaxBytes) return null
+  let preview = root
+  const entries = []
+  const seen = new Set()
+  while (Object.hasOwn(history, preview.fingerprint)) {
+    const parentFingerprint = preview.fingerprint
+    if (seen.has(parentFingerprint)) return null
+    seen.add(parentFingerprint)
+    const record = history[parentFingerprint]
+    if (record?.input?.edits?.length !== 1) return null
+    preview = buildDevelopmentDraftSuccessor(record?.input, preview)
+    const review = readSavedPreviewReview(record, preview)
+    if (!review || !preview) return null
+    entries.push({ parentFingerprint, preview, review, record })
+    if (review.status !== 'COMPLETE') break
+  }
+  if (entries.length !== count || seen.has(preview.fingerprint)) return null
+  return { entries, canContinue: count < continuationMaxRecords
+    && (!entries.length || entries.at(-1).review.status === 'COMPLETE') }
+}
+
 export const getRuntimeOutcomeSession = async ({
   runtimeInstanceId,
   scopes,
@@ -6445,6 +6855,7 @@ export const getRuntimeOutcomeAssetPreview = async ({
     previewAvailable: true,
     contentFormat: 'MARKDOWN',
     markdown: previewContent.markdown,
+    ...(previewContent.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(previewContent.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}),
     sections: previewContent.sections,
     warnings: serializedVersion.warnings,
     limitations: serializedVersion.limitations,
@@ -6516,6 +6927,7 @@ export const getRuntimeOutcomeDraftPreview = async ({
     draft: activeDraft,
     iteration: currentIteration,
     sessionId: serializedSession.sessionId,
+    requestPlan: serializedSession.requestPlan,
   })
 
   const title = normalizeText(serializedIteration.title || serializedDraft.title) || 'Working draft'
@@ -6538,6 +6950,7 @@ export const getRuntimeOutcomeDraftPreview = async ({
     previewAvailable: true,
     contentFormat: previewContent.markdown ? 'MARKDOWN' : 'SECTIONS',
     markdown: previewContent.markdown,
+    ...(previewContent.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}), ...(previewContent.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}),
     sections: previewContent.sections,
     generatedAt: serializedIteration.generatedAt,
   }
@@ -6607,6 +7020,7 @@ export const getRuntimeOutcomeDraftCompare = async ({
     draft: activeDraft,
     iteration: currentIteration,
     sessionId: serializedSession.sessionId,
+    requestPlan: serializedSession.requestPlan,
   })
 
   const previousIterationId = normalizeText(currentIteration.previousIterationId)
@@ -6646,6 +7060,7 @@ export const getRuntimeOutcomeDraftCompare = async ({
     draft: activeDraft,
     iteration: previousIteration,
     sessionId: serializedSession.sessionId,
+    requestPlan: serializedSession.requestPlan,
   })
 
   return {
@@ -7472,23 +7887,7 @@ export const buildGovernedQualityChainManifest = ({ plan, requestBinding, stages
       details: error.details,
     })
   }
-  const normalizedStages = accepted.map((stage, index) => {
-    const expectedStageKey = OUTCOME_GOVERNED_EXECUTION_SEQUENCE[index]
-    return {
-      stageKey: expectedStageKey,
-      stageOrder: index + 1,
-      status: stage.status,
-      stageExecutionId: normalizeText(stage.stageExecutionId),
-      attemptFingerprint: normalizeText(stage.attemptFingerprint).toLowerCase(),
-      outputFingerprint: normalizeText(stage.outputFingerprint).toLowerCase(),
-      predecessorStageExecutionId: normalizeText(stage.predecessorStageExecutionId),
-      sourceStageExecutionId: normalizeText(stage.inputSnapshot?.sourceStage?.stageExecutionId),
-      sourceAttemptFingerprint: normalizeText(stage.inputSnapshot?.sourceStage?.attemptFingerprint),
-      predecessorAttemptFingerprint: normalizeText(stage.predecessorAttemptFingerprint).toLowerCase(),
-      grrExecutionId: normalizeText(stage.executionIdentity?.grrExecutionId),
-      grrRuntimeArtifactId: normalizeText(stage.executionIdentity?.grrRuntimeArtifactId),
-    }
-  })
+  const normalizedStages = accepted.map(projectOutcomeGovernedQualityStageReceipt)
   return {
     contractVersion: 'outcome-studio.governed-quality-chain.v1',
     status: 'PASSED',
@@ -7499,24 +7898,6 @@ export const buildGovernedQualityChainManifest = ({ plan, requestBinding, stages
     draftIterationId: requestBinding.draftIterationId,
     stages: normalizedStages,
   }
-}
-
-export const buildGovernedDraftCustomerContent = (shapedStage) => {
-  const output = shapedStage?.outputSnapshot || {}
-  const title = normalizeText(output.title) || 'Governed Outcome'
-  const limitations = Array.isArray(output.visibleGaps)
-    ? output.visibleGaps.map(normalizeText).filter(Boolean)
-    : []
-  const sections = Array.isArray(output.sections) ? output.sections.map((section, index) => ({
-    key: normalizeText(section?.sectionKey) || `section-${index + 1}`,
-    label: normalizeText(section?.heading) || `Section ${index + 1}`,
-    body: [normalizeText(section?.body), normalizeText(section?.qualification)].filter(Boolean).join('\n\n'),
-  })) : []
-  const markdown = [
-    `# ${title}`,
-    ...sections.flatMap((section) => [`## ${section.label}`, section.body]),
-  ].filter(Boolean).join('\n\n')
-  return { title, customerContent: { markdown, sections }, limitations }
 }
 
 export const assertGovernedDraftMatchesShapedOutput = ({ draft, iteration, shapedStage }) => {
@@ -7647,7 +8028,13 @@ export const persistGovernedQualityDraft = async ({
   if (!isOutcomePostValidationAllowed(validationSummary)) {
     throw buildCustomerContentReviewError({ action: 'create this governed draft' })
   }
-  validationSummary.validationScope = 'OUTCOME_DRAFT_ITERATION'
+  Object.assign(validationSummary, {
+    validationScope: 'OUTCOME_DRAFT_ITERATION',
+    outcomeAssetId: '',
+    outcomeAssetVersionId: '',
+    draftId: requestBinding.draftId,
+    draftIterationId: requestBinding.draftIterationId,
+  })
   const lineageSummary = {
     sourceOutputAssetId,
     sourceOutputTypeKey: outputTypeKey,
@@ -7838,6 +8225,34 @@ export const executeRequestScopedQualityCheckpoint = async ({
   knowledgePackBinding,
   providerDescriptor,
   renderedExpressionRlProviderAdapterFactory,
+  rlTransportReviewFingerprint,
+  nativeExpressionRevisionFingerprint,
+  nativeExpressionRefinementFingerprint,
+  rlOutputContractReviewFingerprint,
+  rlAuditViewReviewFingerprint,
+  nativePresentationRevisionFingerprint,
+  nativeSurfaceRevisionFingerprint,
+  nativeScopedSurfaceRevisionFingerprint,
+  nativeNavigationRevisionFingerprint,
+  nativeAccessibilityRevisionFingerprint,
+  nativeDocumentRevisionFingerprint,
+  nativeSectionAlignmentRevisionFingerprint,
+  nativePortableQuotationRevisionFingerprint,
+  nativeVisibleQuotationRevisionFingerprint,
+  nativeQuoteSpacingRevisionFingerprint,
+  nativeAnswerSummaryRevisionFingerprint,
+  nativeLabelledQuoteRevisionFingerprint,
+  nativeQuoteLeadInRevisionFingerprint,
+  nativeContextualCitationRevisionFingerprint,
+  nativeEvidenceLocationRevisionFingerprint,
+  rlTitleScopeReviewFingerprint,
+  rlRenderingCueReviewFingerprint,
+  rlReasoningReviewFingerprint,
+  captureRlReasoningResponse,
+  rlPlainSurfaceReviewFingerprint,
+  rlOutlineReviewFingerprint,
+  rlApprovedMeaningReviewFingerprint,
+  rlApplicabilityReviewFingerprint,
   requestPlan,
   runtimeInstance,
   runtimeInstanceId,
@@ -7873,16 +8288,18 @@ export const executeRequestScopedQualityCheckpoint = async ({
         planId,
         planFingerprint,
       }).lean()
-  if (!plan) {
-    throw createOutcomeStudioError({
-      status: 409,
-      code: 'CONFLICT',
-      message: 'Outcome Studio could not resolve the exact confirmed request plan.',
-      reason: OUTCOME_STUDIO_ERROR_REASONS.OUTCOME_RESPONSE_GENERATION_BLOCKED,
-      details: { blockerReason: 'OUTCOME_REQUEST_PLAN_NOT_CURRENT', requestId, planId },
-    })
-  }
-  ;(deps.assertPlan || assertOutcomeKnowledgeCompositionPlanIntegrity)(plan)
+  observeOutcomeDevelopmentCheckpoint('PLAN_VALIDATION', () => {
+    if (!plan) {
+      throw createOutcomeStudioError({
+        status: 409,
+        code: 'CONFLICT',
+        message: 'Outcome Studio could not resolve the exact confirmed request plan.',
+        reason: OUTCOME_STUDIO_ERROR_REASONS.OUTCOME_RESPONSE_GENERATION_BLOCKED,
+        details: { blockerReason: 'OUTCOME_REQUEST_PLAN_NOT_CURRENT', requestId, planId },
+      })
+    }
+    ;(deps.assertPlan || assertOutcomeKnowledgeCompositionPlanIntegrity)(plan)
+  })
   const requestBinding = {
     requestId,
     draftId: `outcome_draft_${buildDeterministicOutcomeUuid(`SS-033:DRAFT:${requestId}:${planId}`)}`,
@@ -7898,10 +8315,10 @@ export const executeRequestScopedQualityCheckpoint = async ({
     runtimeInstanceId,
     scopes,
   }
-  const frameworkGuidance = await (deps.executeFrameworkGuidance || executeOutcomeFrameworkGuidance)({
+  const frameworkGuidance = await observeOutcomeDevelopmentCheckpoint('FRAMEWORK_GUIDANCE', () => (deps.executeFrameworkGuidance || executeOutcomeFrameworkGuidance)({
     ...stageIdentity,
     providerAdapterFactory: frameworkGuidanceProviderAdapterFactory,
-  })
+  }))
   if (frameworkGuidance.stage?.status !== 'SUCCEEDED') {
     throw createOutcomeStudioError({
       status: 409,
@@ -7916,10 +8333,10 @@ export const executeRequestScopedQualityCheckpoint = async ({
       },
     })
   }
-  const workingDraft = await (deps.executeWorkingDraft || executeOutcomeWorkingDraft)({
+  const workingDraft = await observeOutcomeDevelopmentCheckpoint('WORKING_DRAFT', () => (deps.executeWorkingDraft || executeOutcomeWorkingDraft)({
     ...stageIdentity,
     providerAdapter: workingDraftProviderAdapterFactory(),
-  })
+  }))
   if (workingDraft.stage?.status !== 'SUCCEEDED') {
     throw createOutcomeStudioError({
       status: 409,
@@ -7934,10 +8351,10 @@ export const executeRequestScopedQualityCheckpoint = async ({
       },
     })
   }
-  const arlReview = await (deps.approveWorkingDraftMeaning || approveOutcomeWorkingDraftMeaning)({
+  const arlReview = await observeOutcomeDevelopmentCheckpoint('ARL_MEANING_REVIEW', () => (deps.approveWorkingDraftMeaning || approveOutcomeWorkingDraftMeaning)({
     ...stageIdentity,
     providerAdapter: arlMeaningReviewProviderAdapterFactory(),
-  })
+  }))
   if (arlReview.stage?.status !== 'SUCCEEDED') {
     throw createOutcomeStudioError({
       status: 409,
@@ -7952,7 +8369,7 @@ export const executeRequestScopedQualityCheckpoint = async ({
       },
     })
   }
-  const narrativePlan = await (deps.createNarrativePlan || createOutcomeNarrativePlan)(stageIdentity)
+  const narrativePlan = await observeOutcomeDevelopmentCheckpoint('NARRATIVE_PLAN', () => (deps.createNarrativePlan || createOutcomeNarrativePlan)(stageIdentity))
   if (narrativePlan.stage?.status !== 'SUCCEEDED') {
     throw createOutcomeStudioError({
       status: 409,
@@ -7967,10 +8384,17 @@ export const executeRequestScopedQualityCheckpoint = async ({
       },
     })
   }
-  const shapedCandidate = await (deps.createShapedCandidate || createOutcomeShapedCandidate)({
+  let shapedCandidate = await observeOutcomeDevelopmentCheckpoint('OUTPUT_SHAPING', () => (deps.createShapedCandidate || createOutcomeShapedCandidate)({
     ...stageIdentity,
     title: workingDraft.stage?.outputSnapshot?.title,
-  })
+  }))
+  if (nativeExpressionRevisionFingerprint || nativeExpressionRefinementFingerprint || nativePresentationRevisionFingerprint || nativeSurfaceRevisionFingerprint || nativeScopedSurfaceRevisionFingerprint || nativeNavigationRevisionFingerprint || nativeAccessibilityRevisionFingerprint || nativeDocumentRevisionFingerprint || nativeSectionAlignmentRevisionFingerprint || nativePortableQuotationRevisionFingerprint || nativeVisibleQuotationRevisionFingerprint || nativeQuoteSpacingRevisionFingerprint || nativeAnswerSummaryRevisionFingerprint || nativeLabelledQuoteRevisionFingerprint || nativeQuoteLeadInRevisionFingerprint || nativeContextualCitationRevisionFingerprint || nativeEvidenceLocationRevisionFingerprint) {
+    shapedCandidate = await observeOutcomeDevelopmentCheckpoint('EXPRESSION_REVISION', () =>
+      (deps.createShapedCandidateRevision || createOutcomeShapedCandidateRevision)({ ...stageIdentity,
+        expressionProfileVersion: nativeEvidenceLocationRevisionFingerprint ? 'native-readable-expression.v17' : nativeContextualCitationRevisionFingerprint ? 'native-readable-expression.v16' : nativeQuoteLeadInRevisionFingerprint ? 'native-readable-expression.v15' : nativeLabelledQuoteRevisionFingerprint ? 'native-readable-expression.v14' : nativeAnswerSummaryRevisionFingerprint ? 'native-readable-expression.v13' : nativeQuoteSpacingRevisionFingerprint ? 'native-readable-expression.v12' : nativeVisibleQuotationRevisionFingerprint ? 'native-readable-expression.v11' : nativePortableQuotationRevisionFingerprint ? 'native-readable-expression.v10' : nativeSectionAlignmentRevisionFingerprint ? 'native-readable-expression.v9' : nativeDocumentRevisionFingerprint ? 'native-readable-expression.v8' : nativeAccessibilityRevisionFingerprint ? 'native-readable-expression.v7' : nativeNavigationRevisionFingerprint ? 'native-readable-expression.v6' : nativeScopedSurfaceRevisionFingerprint ? 'native-readable-expression.v5' : nativeSurfaceRevisionFingerprint ? 'native-readable-expression.v4' : nativePresentationRevisionFingerprint ? 'native-readable-expression.v3'
+          : nativeExpressionRefinementFingerprint ? 'native-readable-expression.v2' : 'native-readable-expression.v1',
+        expectedFailedRlFingerprint: nativeEvidenceLocationRevisionFingerprint || nativeContextualCitationRevisionFingerprint || nativeQuoteLeadInRevisionFingerprint || nativeLabelledQuoteRevisionFingerprint || nativeAnswerSummaryRevisionFingerprint || nativeQuoteSpacingRevisionFingerprint || nativeVisibleQuotationRevisionFingerprint || nativePortableQuotationRevisionFingerprint || nativeSectionAlignmentRevisionFingerprint || nativeDocumentRevisionFingerprint || nativeAccessibilityRevisionFingerprint || nativeNavigationRevisionFingerprint || nativeScopedSurfaceRevisionFingerprint || nativeSurfaceRevisionFingerprint || nativePresentationRevisionFingerprint || nativeExpressionRefinementFingerprint || nativeExpressionRevisionFingerprint }))
+  }
   if (shapedCandidate.stage?.status !== 'SUCCEEDED') {
     throw createOutcomeStudioError({
       status: 409,
@@ -7985,10 +8409,21 @@ export const executeRequestScopedQualityCheckpoint = async ({
       },
     })
   }
-  const renderedExpressionRl = await (deps.executeRenderedExpressionRl || executeOutcomeRenderedExpressionRl)({
+  const renderedExpressionRl = await observeOutcomeDevelopmentCheckpoint('RENDERED_EXPRESSION_RL', () => (deps.executeRenderedExpressionRl || executeOutcomeRenderedExpressionRl)({
     ...stageIdentity,
     providerAdapter: renderedExpressionRlProviderAdapterFactory(),
-  })
+    ...(rlTransportReviewFingerprint ? { transportReviewFingerprint: rlTransportReviewFingerprint } : {}),
+    ...(rlOutputContractReviewFingerprint ? { selectedOutputReviewFingerprint: rlOutputContractReviewFingerprint } : {}),
+    ...(rlAuditViewReviewFingerprint ? { auditViewReviewFingerprint: rlAuditViewReviewFingerprint } : {}),
+    ...(rlPlainSurfaceReviewFingerprint ? { plainSurfaceReviewFingerprint: rlPlainSurfaceReviewFingerprint } : {}),
+    ...(rlOutlineReviewFingerprint ? { outlineReviewFingerprint: rlOutlineReviewFingerprint } : {}),
+    ...(rlApprovedMeaningReviewFingerprint ? { approvedMeaningReviewFingerprint: rlApprovedMeaningReviewFingerprint } : {}),
+    ...(rlApplicabilityReviewFingerprint ? { applicabilityReviewFingerprint: rlApplicabilityReviewFingerprint } : {}),
+    ...(rlTitleScopeReviewFingerprint ? { schemaTitleReviewFingerprint: rlTitleScopeReviewFingerprint } : {}),
+    ...(rlRenderingCueReviewFingerprint ? { renderingCueReviewFingerprint: rlRenderingCueReviewFingerprint } : {}),
+    ...(rlReasoningReviewFingerprint ? { reasoningReviewFingerprint: rlReasoningReviewFingerprint } : {}),
+    ...(captureRlReasoningResponse ? { captureRlReasoningResponse } : {}),
+  }))
   if (renderedExpressionRl.stage?.status !== 'SUCCEEDED') {
     throw createOutcomeStudioError({
       status: 409,
@@ -8003,7 +8438,7 @@ export const executeRequestScopedQualityCheckpoint = async ({
       },
     })
   }
-  return (deps.persistGovernedQualityDraft || persistGovernedQualityDraft)({
+  return observeOutcomeDevelopmentCheckpoint('STUDIO_DRAFT_PERSIST', () => (deps.persistGovernedQualityDraft || persistGovernedQualityDraft)({
     actorUserId,
     auditRequest,
     knowledgePackBinding,
@@ -8020,7 +8455,7 @@ export const executeRequestScopedQualityCheckpoint = async ({
       shapedCandidate.stage,
       renderedExpressionRl.stage,
     ],
-  })
+  }))
 }
 
 export const generateRuntimeOutcomeResponse = async ({
@@ -8028,6 +8463,39 @@ export const generateRuntimeOutcomeResponse = async ({
   auditRequest,
   arlMeaningReviewProviderAdapterFactory,
   allowReadyWithGaps = false,
+  developmentComparison,
+  developmentDraftPreview,
+  developmentPreviewReview,
+  developmentPreviewPairReview,
+  developmentPreviewSuccessor,
+  developmentPreviewAdopt,
+  developmentRlTransportReview,
+  developmentNativeExpressionRevision,
+  developmentNativeExpressionRefinement,
+  developmentRlOutputContractReview,
+  developmentRlAuditViewReview,
+  developmentNativePresentationRevision,
+  developmentNativeSurfaceRevision,
+  developmentNativeScopedSurfaceRevision,
+  developmentNativeNavigationRevision,
+  developmentNativeAccessibilityRevision,
+  developmentNativeDocumentRevision,
+  developmentRlApplicabilityReview,
+  developmentNativeSectionAlignmentRevision,
+  developmentNativePortableQuotationRevision,
+  developmentNativeVisibleQuotationRevision,
+  developmentNativeQuoteSpacingRevision,
+  developmentNativeAnswerSummaryRevision,
+  developmentNativeLabelledQuoteRevision,
+  developmentNativeQuoteLeadInRevision,
+  developmentNativeContextualCitationRevision,
+  developmentRlTitleScopeReview,
+  developmentRlRenderingCueReview,
+  developmentRlReasoningReview,
+  developmentNativeEvidenceLocationRevision,
+  developmentRlPlainSurfaceReview,
+  developmentRlOutlineReview,
+  developmentRlApprovedMeaningReview,
   executionMode,
   frameworkGuidanceProviderAdapterFactory,
   providerAdapter,
@@ -8055,6 +8523,692 @@ export const generateRuntimeOutcomeResponse = async ({
   })
   const currentEvidence = buildRuntimeTruthEvidence(runtimeInstance)
   const serializedSession = serializeOutcomeSession(session, { currentEvidence })
+  if (session.contextBindings?.developmentPreviewAdoption && (developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The passed preview has already continued to the governed draft.',
+      reason: 'DEVELOPMENT_PREVIEW_ALREADY_ADOPTED' })
+  }
+  let adoptionRecord
+  if (developmentNativeEvidenceLocationRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentRlReasoningReview || developmentRlRenderingCueReview || developmentNativeContextualCitationRevision || developmentNativeQuoteLeadInRevision || developmentRlTitleScopeReview || developmentNativeLabelledQuoteRevision || developmentNativeAnswerSummaryRevision || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The quotation-location revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentRlReasoningReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentRlRenderingCueReview || developmentNativeContextualCitationRevision || developmentNativeQuoteLeadInRevision || developmentRlTitleScopeReview || developmentNativeLabelledQuoteRevision || developmentNativeAnswerSummaryRevision || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The explicit-reasoning review requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentRlRenderingCueReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeContextualCitationRevision || developmentNativeQuoteLeadInRevision || developmentRlTitleScopeReview || developmentNativeLabelledQuoteRevision || developmentNativeAnswerSummaryRevision || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The rendering-cue review requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentRlTitleScopeReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeLabelledQuoteRevision || developmentNativeAnswerSummaryRevision || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The title-scope review requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeContextualCitationRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeQuoteLeadInRevision || developmentRlTitleScopeReview || developmentNativeLabelledQuoteRevision || developmentNativeAnswerSummaryRevision || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The contextual-citation revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeQuoteLeadInRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentRlTitleScopeReview || developmentNativeLabelledQuoteRevision || developmentNativeAnswerSummaryRevision || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The quotation lead-in revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeLabelledQuoteRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeAnswerSummaryRevision || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The labelled-quotation revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeAnswerSummaryRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeQuoteSpacingRevision || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The answer-summary revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeQuoteSpacingRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeVisibleQuotationRevision || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The quote-spacing revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeVisibleQuotationRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativePortableQuotationRevision || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The visible-quotation review revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativePortableQuotationRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeSectionAlignmentRevision || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The portable-quotation revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeSectionAlignmentRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentRlApplicabilityReview || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The section-alignment revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentRlApplicabilityReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeDocumentRevision || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The separate applicability review requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeDocumentRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentNativeAccessibilityRevision || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The document-heading revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentNativeAccessibilityRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentRlApprovedMeaningReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The accessibility revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentRlApprovedMeaningReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentNativeNavigationRevision
+    || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentRlPlainSurfaceReview || developmentRlOutlineReview
+    || developmentComparison || developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview
+    || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The approved-meaning comparison requires its exact saved reviewed draft.',
+      reason: 'RL_TRANSPORT_REVIEW_INVALID' })
+  }
+  if (developmentNativeNavigationRevision && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentRlOutputContractReview || developmentRlAuditViewReview
+    || developmentRlPlainSurfaceReview || developmentRlOutlineReview || developmentComparison || developmentDraftPreview || developmentPreviewReview
+    || developmentPreviewPairReview || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The navigation revision requires its exact saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentRlOutlineReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentRlOutputContractReview || developmentRlAuditViewReview
+    || developmentRlPlainSurfaceReview || developmentComparison || developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview
+    || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The separate renderer-outline review requires its exact saved reviewed draft.',
+      reason: 'RL_TRANSPORT_REVIEW_INVALID' })
+  }
+  if (developmentRlPlainSurfaceReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision
+    || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentRlOutputContractReview || developmentRlAuditViewReview
+    || developmentComparison || developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview
+    || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The separate plain-surface review requires its saved reviewed draft.',
+      reason: 'RL_TRANSPORT_REVIEW_INVALID' })
+  }
+  if (developmentRlTransportReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentPreviewAdopt || developmentDraftPreview
+    || developmentPreviewReview || developmentPreviewPairReview || developmentPreviewSuccessor || developmentComparison || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'A separate expression review requires its saved adopted draft.',
+      reason: 'RL_TRANSPORT_REVIEW_INVALID' })
+  }
+  if ((developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision) && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || [developmentNativeExpressionRevision, developmentNativeExpressionRefinement, developmentNativePresentationRevision, developmentNativeSurfaceRevision, developmentNativeScopedSurfaceRevision].filter(Boolean).length > 1
+    || developmentRlOutputContractReview || developmentRlAuditViewReview
+    || developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview
+    || developmentPreviewSuccessor || developmentComparison || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The expression revision requires its saved reviewed draft.',
+      reason: 'NATIVE_EXPRESSION_REVISION_INVALID' })
+  }
+  if (developmentRlOutputContractReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentRlAuditViewReview
+    || developmentComparison || developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview
+    || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The selected-output review is unavailable for this request.',
+      reason: 'RL_OUTPUT_CONTRACT_REVIEW_INVALID' })
+  }
+  if (developmentRlAuditViewReview && (!developmentParagraphComparisonEnabled()
+    || !session.contextBindings?.developmentPreviewAdoption || developmentRlTransportReview || developmentPreviewAdopt
+    || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentNativePresentationRevision || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentRlOutputContractReview
+    || developmentComparison || developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview
+    || developmentPreviewSuccessor || allowReadyWithGaps)) {
+    throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The rendering-context review is unavailable for this request.',
+      reason: 'RL_AUDIT_VIEW_REVIEW_INVALID' })
+  }
+  if (developmentPreviewAdopt) {
+    if (developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview || developmentPreviewSuccessor
+      || developmentComparison || allowReadyWithGaps) throw createOutcomeStudioError({ status: 409, code: 'CONFLICT',
+      message: 'Continue a saved passed review separately.', reason: 'DEVELOPMENT_PREVIEW_INVALID' })
+    const records = readPreviewRevisionHistory(session.contextBindings?.[headingVariantsKey],
+      session.contextBindings?.[revisionSuccessorsKey], session.contextBindings?.[revisionPagesKey])
+    adoptionRecord = records?.records[developmentPreviewAdopt]
+    if (adoptionRecord?.status !== 'COMPLETE' || adoptionRecord.result?.review?.overallStatus !== 'PASS') {
+      throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'A completed passed review is required.',
+        reason: 'DEVELOPMENT_PREVIEW_INVALID' })
+    }
+    developmentPreviewSuccessor = adoptionRecord.input
+  }
+  if (developmentDraftPreview || developmentPreviewReview || developmentPreviewPairReview || developmentPreviewSuccessor) {
+    if (!developmentParagraphComparisonEnabled()) throw createOutcomeStudioError({ status: 403, code: 'FORBIDDEN',
+      message: 'Draft preview is available only in Development/Test.', reason: 'DEVELOPMENT_PREVIEW_DISABLED' })
+    const conflict = () => createOutcomeStudioError({ status: 409, code: 'CONFLICT',
+      message: 'The source draft or review changed, the edits do not match, or a preview already exists.',
+      reason: 'DEVELOPMENT_PREVIEW_INVALID' })
+    const binding = developmentComparisonBinding(runtimeInstance, session)
+    if (developmentComparison || allowReadyWithGaps
+      || [developmentDraftPreview, developmentPreviewReview, developmentPreviewPairReview, developmentPreviewSuccessor].filter(Boolean).length !== 1
+      || !binding.requestPlan || binding.messageId !== messageId
+      || serializedSession.status !== OUTCOME_STUDIO_SESSION_STATUSES.ACTIVE
+      || toIdString(session.tenantId) !== toIdString(runtimeInstance.tenantId)
+      || toIdString(session.customerId) !== toIdString(runtimeInstance.customerId)) throw conflict()
+    assertOutcomeSessionTruthCurrent({ actionLabel: 'use the Dev/Test draft preview',
+      availabilityKey: 'responseGenerationAvailable', session: serializedSession })
+    const draftPreview = developmentDraftPreview || session.contextBindings?.developmentDraftPreview
+    const comparison = await (deps.readDevelopmentParagraphComparison || readDevelopmentParagraphComparison)({
+      ...binding, draftPreview,
+    })
+    if (!comparison.draftPreview) throw conflict()
+    const previewSlot = 'contextBindings.developmentDraftPreview'
+    const predicate = {
+      _id: session._id, sessionId, runtimeInstanceId: runtimeObjectId,
+      tenantId: runtimeInstance.tenantId, customerId: runtimeInstance.customerId, updatedAt: session.updatedAt,
+      'contextBindings.requestPlan.requestId': binding.requestPlan.requestId,
+      'contextBindings.requestPlan.planId': binding.requestPlan.planId,
+      'contextBindings.requestPlan.planFingerprint': binding.requestPlan.planFingerprint,
+    }
+    const citationOmission = developmentPreviewSuccessor?.citationOmission
+    const headingEdit = citationOmission?.headingEdit
+    const departmentEdit = citationOmission?.departmentEdit
+    const revisionEdit = citationOmission?.revisionEdit
+    const independentSourceKey = citationOmission?.successorOf
+    if ((departmentEdit && !headingEdit) || (revisionEdit && !departmentEdit)) throw conflict()
+    const aboutRemit = citationOmission?.rolePresentation === 'ABOUT_REMIT_ONLY'
+    const separateRemitSources = aboutRemit || citationOmission?.rolePresentation === 'SEPARATE_REMIT_SOURCES'
+    const remitDuplicate = separateRemitSources || citationOmission?.rolePresentation === 'REMIT_DUPLICATE_REMOVAL'
+    const departmentWording = remitDuplicate || citationOmission?.rolePresentation === 'DEPARTMENT_WORDING'
+    const briefingCitationHeading = departmentWording || citationOmission?.rolePresentation === 'BRIEFING_CITATION_HEADING'
+    const passageNineSecondCurrentness = briefingCitationHeading || citationOmission?.rolePresentation === 'PASSAGE_9_SECOND_CURRENTNESS'
+    const passageNineLocator = passageNineSecondCurrentness || citationOmission?.rolePresentation === 'PASSAGE_9_SECOND_LOCATOR'
+    const passageNine = passageNineLocator || citationOmission?.rolePresentation === 'PASSAGE_9_CURRENTNESS'
+    const retainedClaim = passageNine || citationOmission?.rolePresentation === 'RETAINED_EVIDENCE_ONLY'
+    const citationRoles = retainedClaim || citationOmission?.rolePresentation === 'RETAINED_ONLY'
+    if (headingEdit && !aboutRemit) throw conflict()
+    if (citationOmission && (developmentPreviewSuccessor.edits.length !== 0
+      || citationOmission.sectionKey !== 'direct-answer-or-current-conclusion' || citationOmission.passageOrdinal !== 6
+      || (citationOmission.rolePresentation !== undefined && !citationRoles))) throw conflict()
+    const overlapOnly = !citationOmission && developmentPreviewSuccessor?.edits.length === 0
+    const coherenceOnly = citationOmission || overlapOnly || developmentPreviewSuccessor?.edits.length === 1
+    const priorSuccessor = coherenceOnly ? session.contextBindings?.developmentPreviewSuccessor?.input : undefined
+    let successorParent = coherenceOnly ? buildDevelopmentDraftSuccessor(priorSuccessor, comparison.draftPreview) : comparison.draftPreview
+    const coherenceRecord = coherenceOnly && session.contextBindings?.developmentPreviewCoherence
+    const history = session.contextBindings?.developmentPreviewContinuations
+    let priorLayers, continuationHead
+    if (coherenceRecord) {
+      const root = buildDevelopmentDraftSuccessor(coherenceRecord.input, successorParent)
+      if (readSavedPreviewReview(coherenceRecord, root)?.status !== 'COMPLETE') throw conflict()
+      const chain = readDevelopmentPreviewContinuations(root, history)
+      if (citationOmission ? chain?.entries.length !== continuationMaxRecords
+        || chain.entries.at(-1)?.review.status !== 'COMPLETE' : !chain?.canContinue) throw conflict()
+      continuationHead = chain.entries.at(-1)
+      successorParent = continuationHead?.preview || root
+      priorLayers = [priorSuccessor, coherenceRecord.input, ...chain.entries.map(entry => entry.record.input)]
+    }
+    if ((overlapOnly || citationOmission) && !continuationHead) throw conflict()
+    const successorPreview = developmentPreviewSuccessor && buildDevelopmentDraftSuccessor(developmentPreviewSuccessor, successorParent)
+    if (developmentPreviewSuccessor && !successorPreview) throw conflict()
+    const targetPreview = successorPreview || comparison.draftPreview
+    const reviewFingerprint = successorPreview?.fingerprint || developmentPreviewPairReview || developmentPreviewReview
+    if (reviewFingerprint) {
+      const headingKey = headingEdit ? previewVariantKey(citationOmission) : null
+      const headingVariants = session.contextBindings?.[headingVariantsKey] ?? {}
+      const revisionSuccessors = session.contextBindings?.[revisionSuccessorsKey] ?? {}
+      const revisionPages = session.contextBindings?.[revisionPagesKey] ?? {}
+      const revisionHistory = headingEdit ? readPreviewRevisionHistory(headingVariants, revisionSuccessors, revisionPages) : null
+      if (independentSourceKey) {
+        const expected = revisionHistory && independentRevisionInput(revisionHistory.records, independentSourceKey,
+          citationOmission.requestCorrection === 'BASELINE_SCOPE_V1' ? developmentPreviewSuccessor.payloadSha256 : undefined)
+        if (!expected || hashOutcomeQualityStageValue(expected) !== hashOutcomeQualityStageValue(developmentPreviewSuccessor)) throw conflict()
+      }
+      if (headingEdit && ((!developmentPreviewAdopt && (!revisionHistory?.hasCapacity || Object.hasOwn(revisionHistory.records, headingKey)))
+        || (revisionHistory.target > 0 && !revisionEdit)
+        || (!departmentEdit && Object.values(headingVariants).some(record => record?.status !== 'COMPLETE')))) throw conflict()
+      const pageIndex = revisionHistory?.target ?? 0
+      const additionalKey = String(pageIndex - 2)
+      const reviewMap = pageIndex === 0 ? headingVariants : pageIndex === 1 ? revisionSuccessors : revisionPages[additionalKey] ?? {}
+      const reviewMapKey = pageIndex === 0 ? headingVariantsKey : pageIndex === 1
+        ? revisionSuccessorsKey : `${revisionPagesKey}.${additionalKey}`
+      const slotKey = headingEdit ? `${reviewMapKey}.${headingKey}` : aboutRemit ? aboutRemitReviewKey : separateRemitSources ? separateRemitSourcesReviewKey : remitDuplicate ? remitDuplicateReviewKey : departmentWording ? departmentWordingReviewKey
+        : briefingCitationHeading ? briefingCitationHeadingReviewKey : passageNineSecondCurrentness ? passageNineSecondCurrentnessReviewKey
+        : passageNineLocator ? passageNineLocatorReviewKey : passageNine ? passageNineReviewKey : retainedClaim ? retainedClaimReviewKey
+        : citationRoles ? citationRoleReviewKey : citationOmission ? citationReviewKey : overlapOnly ? 'developmentPreviewOverlapReview'
+        : priorLayers ? `developmentPreviewContinuations.${successorParent.fingerprint}`
+        : coherenceOnly ? 'developmentPreviewCoherence' : successorPreview ? 'developmentPreviewSuccessor'
+        : developmentPreviewPairReview ? 'developmentPreviewPairReview' : 'developmentPreviewReview'
+      const slot = `contextBindings.${slotKey}`
+      if (targetPreview.fingerprint !== reviewFingerprint
+        || (successorPreview && !overlapOnly && !citationOmission && targetPreview.fingerprint === successorParent?.fingerprint)
+        || session.contextBindings?.[slotKey]
+        || typeof arlMeaningReviewProviderAdapterFactory !== 'function') throw conflict()
+      const priorCitationKey = headingEdit ? aboutRemitReviewKey : aboutRemit ? separateRemitSourcesReviewKey : separateRemitSources ? remitDuplicateReviewKey : remitDuplicate ? departmentWordingReviewKey
+        : departmentWording ? briefingCitationHeadingReviewKey : briefingCitationHeading ? passageNineSecondCurrentnessReviewKey
+        : passageNineSecondCurrentness ? passageNineLocatorReviewKey : passageNineLocator ? passageNineReviewKey
+        : passageNine ? retainedClaimReviewKey : retainedClaim ? citationRoleReviewKey : citationReviewKey
+      const priorCitationRecord = citationRoles ? session.contextBindings?.[priorCitationKey] : null
+      if (citationRoles) {
+        if (!readCompletedCitationReview(priorCitationRecord, targetPreview)) throw conflict()
+        if (headingEdit) {
+          const baseline = priorCitationRecord.result.citationPresentation.aboutRemitPresentation
+          const heading = replaceExactBriefingHeading(baseline?.content, headingEdit)
+          if (headingEdit.parentResultHash !== priorCitationRecord.resultHash
+            || headingEdit.parentCandidateSha256 !== baseline?.reviewedCandidateSha256 || !heading
+            || (departmentEdit && !replaceExactDepartmentInterpretation(heading.content))) throw conflict()
+        }
+        predicate[`contextBindings.${priorCitationKey}.resultHash`] = priorCitationRecord.resultHash
+        predicate[`contextBindings.${priorCitationKey}.status`] = 'COMPLETE'
+      }
+      let pairBasis
+      if (developmentPreviewPairReview || successorPreview) {
+        const priorKey = priorLayers ? continuationHead ? `developmentPreviewContinuations.${continuationHead.parentFingerprint}`
+          : 'developmentPreviewCoherence' : coherenceOnly ? 'developmentPreviewSuccessor'
+          : successorPreview ? 'developmentPreviewPairReview' : 'developmentPreviewReview'
+        const prior = continuationHead?.record || session.contextBindings?.[priorKey]
+        if (readSavedPreviewReview(prior, successorParent)?.status !== 'COMPLETE'
+          || prior.result?.transportReceipt?.transportVersion !== (successorPreview ? 'arl-native-source-review.v4' : 'arl-native-source-review.v3')
+          || !/^[a-f0-9]{64}$/.test(prior.result.transportReceipt.contextHash || '')) throw conflict()
+        normalizeOutcomeArlProviderReview(prior.result.review)
+        pairBasis = { resultHash: prior.resultHash, contextHash: prior.result.transportReceipt.contextHash }
+        predicate[`contextBindings.${priorKey}.resultHash`] = pairBasis.resultHash
+        predicate[`contextBindings.${priorKey}.status`] = 'COMPLETE'
+        if (coherenceOnly) predicate[`contextBindings.${priorKey}.input`] = prior.input
+      }
+      let revisedSections
+      if (departmentEdit) {
+        const sourceKey = headingVariantKey(headingEdit)
+        const source = headingVariants[sourceKey]
+        if ((!revisionEdit && Object.keys(headingVariants).length !== 1)
+          || Object.entries(revisionHistory.records).some(([key, record]) => key !== sourceKey && key !== independentSourceKey
+            && !hasCompletedUnknownSuccessor(revisionHistory.records, key)
+            && readSavedPreviewReview(record, targetPreview)?.status !== 'COMPLETE')
+          || source?.status !== 'SUBMISSION_UNCERTAIN'
+          || source.input?.payloadSha256 !== departmentEdit.parentPayloadSha256
+          || source.previewFingerprint !== reviewFingerprint
+          || hashOutcomeQualityStageValue(source.input?.citationOmission?.headingEdit) !== hashOutcomeQualityStageValue(headingEdit)) throw conflict()
+        const recovered = await readUnlinkedHeadingReview({
+          scope: { tenantId: runtimeInstance.tenantId, customerId: runtimeInstance.customerId, runtimeInstanceId: runtimeObjectId },
+          requestPlan: binding.requestPlan, draftPreview, head: continuationHead, about: priorCitationRecord, priorLayers, record: source,
+        })
+        if (recovered?.executionId !== departmentEdit.parentExecutionId || recovered?.artifactId !== departmentEdit.parentArtifactId) throw conflict()
+        if (revisionEdit) {
+          for (const [key, record] of Object.entries(revisionHistory.records)) {
+            const detail = readPreviewRevisionRecord({ key, record, preview: targetPreview, about: priorCitationRecord, headingVariants })
+            const expectedStatus = key === sourceKey || key === independentSourceKey
+              || hasCompletedUnknownSuccessor(revisionHistory.records, key) ? 'SUBMISSION_UNCERTAIN' : 'COMPLETE'
+            if (!detail || detail.review.status !== expectedStatus) throw conflict()
+          }
+          const parent = headingVariants[previewVariantKey({ headingEdit, departmentEdit })]
+          const parentPresentation = parent?.result?.citationPresentation?.exactDepartmentPresentation
+          if (readSavedPreviewReview(parent, targetPreview)?.status !== 'COMPLETE' || parent.resultHash !== revisionEdit.parentResultHash
+            || parentPresentation?.reviewedCandidateSha256 !== revisionEdit.parentCandidateSha256) throw conflict()
+          revisedSections = revisionSectionsFrom(targetPreview, parentPresentation, revisionEdit)
+          if (!revisedSections?.length) throw conflict()
+        }
+      }
+      const plan = await OutcomeKnowledgeCompositionPlan.findOne({
+        tenantId: runtimeInstance.tenantId, customerId: runtimeInstance.customerId, runtimeInstanceId: runtimeObjectId,
+        requestId: binding.requestPlan.requestId, planId: binding.requestPlan.planId, planFingerprint: binding.requestPlan.planFingerprint,
+      }).lean()
+      if (!plan) throw conflict()
+      if (developmentPreviewAdopt) {
+        const detail = readPreviewRevisionRecord({ key: developmentPreviewAdopt, record: adoptionRecord,
+          preview: targetPreview, about: priorCitationRecord, headingVariants })
+        if (!detail?.revision || detail.review.status !== 'COMPLETE' || !detail.presentation
+          || detail.review.review?.overallStatus !== 'PASS') throw conflict()
+        const scope = { tenantId: runtimeInstance.tenantId, customerId: runtimeInstance.customerId, runtimeInstanceId: runtimeObjectId }
+        const canonicalScope = { ...scope, planId: plan.planId, requestId: binding.requestBinding.requestId,
+          draftId: binding.requestBinding.draftId, draftIterationId: binding.requestBinding.draftIterationId }
+        const [originalDraft, failedArl] = await Promise.all([
+          OutcomeQualityStageExecution.findOne({ ...canonicalScope, stageKey: 'WORKING_DRAFT',
+            outputFingerprint: draftPreview.expectedWorkingDraftOutputFingerprint }).lean(),
+          OutcomeQualityStageExecution.findOne({ ...canonicalScope, stageKey: 'ARL_MEANING_REVIEW',
+            attemptFingerprint: draftPreview.expectedArlAttemptFingerprint }).lean(),
+        ])
+        if (!originalDraft || !failedArl || failedArl.status !== 'FAILED') throw conflict()
+        const output = structuredClone(originalDraft.outputSnapshot)
+        const contents = new Map([...targetPreview.sections, ...detail.presentation.sections].map(row => [row.sectionKey, row.content]))
+        output.sections = output.sections.map(row => ({ ...row, content: contents.get(row.sectionKey) ?? row.content }))
+        const omission = priorCitationRecord.result.citationPresentation.structuredOmission
+        if (!omission?.claimKey || !omission.decisionKey) throw conflict()
+        output.sections.forEach(row => { row.claims = row.claims.filter(claim => claim.claimKey !== omission.claimKey) })
+        output.decisionLogic = output.decisionLogic.filter(row => row.decisionKey !== omission.decisionKey)
+        const reviewedCandidateSha256 = createHash('sha256').update(JSON.stringify(projectOutcomeArlWorkingDraftCandidate(output))).digest('hex')
+        if (reviewedCandidateSha256 !== detail.presentation.revisedCandidateSha256) throw conflict()
+        output.draftVersion = originalDraft.outputSnapshot.draftVersion + 1
+        output.revisionHistory.push({ version: output.draftVersion,
+          summary: 'Adopt the exact saved revision with its completed ARL review.',
+          sourceStageExecutionId: originalDraft.inputSnapshot.sourceStage.stageExecutionId,
+          sourceOutputFingerprint: originalDraft.inputSnapshot.sourceStage.outputFingerprint })
+        output.compositionRevision = { draftStageExecutionId: originalDraft.stageExecutionId,
+          draftOutputFingerprint: originalDraft.outputFingerprint, arlStageExecutionId: failedArl.stageExecutionId,
+          arlAttemptFingerprint: failedArl.attemptFingerprint }
+        const result = adoptionRecord.result
+        const arlPacks = plan.payload.resolution.selectedPacks.filter(pack => pack.packType === 'ARL'
+          && pack.stageAssignments?.includes('ARL_MEANING_REVIEW'))
+        if (arlPacks.length !== 1 || arlPacks[0].packId !== result.method.packId
+          || arlPacks[0].versionId !== result.method.versionId || arlPacks[0].contentHash !== result.method.contentHash) throw conflict()
+        const adoption = { contractVersion: 'reviewed-preview-adoption.v1',
+          projectionHash: originalDraft.inputSnapshot.evidenceToMeaning.projectionHash,
+          reviewedCandidateSha256, reviewExecutionId: result.executionId, reviewArtifactId: result.artifactId,
+          payloadSha256: result.transportReceipt.payloadSha256, omittedClaimKey: omission.claimKey, omittedDecisionKey: omission.decisionKey,
+          sourceStageExecutionId: originalDraft.stageExecutionId, sourceOutputFingerprint: originalDraft.outputFingerprint,
+          methodContentHash: result.method.contentHash.replace(/^sha256:/, ''), reviewHash: hashOutcomeQualityStageValue(result.review),
+          canonicalContextHash: result.transportReceipt.contextHash, requestPlanFingerprint: plan.planFingerprint }
+        const verifyAdoption = async transactionSession => {
+          const read = query => transactionSession ? query.session(transactionSession).lean() : query.lean()
+          const [savedSession, execution, artifact] = await Promise.all([
+            read(OutcomeSession.findOne({ _id: session._id, ...scope, sessionId })),
+            read(GovernedReasoningExecution.findOne({ ...scope, executionId: result.executionId, status: 'COMPLETED',
+              providerMode: 'LIVE_TEST', idempotencyKey: 'DEV_ARL_PREVIEW:' + result.previewBinding,
+              'knowledgeManifest.manifestId': plan.planId })),
+            read(GovernedRuntimeArtifact.findOne({ ...scope, runtimeArtifactId: result.artifactId,
+              executionId: result.executionId, status: 'GENERATED' })),
+          ])
+          const records = savedSession && readPreviewRevisionHistory(savedSession.contextBindings?.[headingVariantsKey],
+            savedSession.contextBindings?.[revisionSuccessorsKey], savedSession.contextBindings?.[revisionPagesKey])
+          if (!execution || !artifact || hashOutcomeQualityStageValue(records?.records[developmentPreviewAdopt])
+            !== hashOutcomeQualityStageValue(adoptionRecord)
+            || hashOutcomeQualityStageValue(artifact.generatedOutput) !== adoption.reviewHash
+            || hashOutcomeQualityStageValue(artifact.safeJson?.output) !== adoption.reviewHash
+            || artifact.safeJson?.metadata?.requestIdentity !== adoption.payloadSha256
+            || hashOutcomeQualityStageValue(artifact.safeJson?.metadata?.transportReceipt)
+              !== hashOutcomeQualityStageValue(result.transportReceipt)) throw conflict()
+          const review = normalizeOutcomeArlProviderReview(artifact.generatedOutput)
+          if (review.overallStatus !== 'PASS' || review.findings.some(row => row.status !== 'PASS' || row.requiredChange)) throw conflict()
+        }
+        const { createOutcomeReviewedPreviewAdoption, buildOutcomeQualityStageExecutionCandidate } = await import('./outcomeQualityStageExecutionService.js')
+        const guidance = await OutcomeQualityStageExecution.findOne({ ...canonicalScope, stageKey: 'FRAMEWORK_GUIDANCE',
+          stageExecutionId: originalDraft.inputSnapshot.sourceStage.stageExecutionId }).lean()
+        if (!guidance) throw conflict()
+        const withExpectedFingerprint = (args, sourceStageExecution) => ({
+          ...args, expectedAttemptFingerprint: buildOutcomeQualityStageExecutionCandidate({ ...args, plan,
+            runtimeInstanceId: runtimeObjectId, expectedPlanFingerprint: plan.planFingerprint,
+            sourceStageExecution, requestBinding: binding.requestBinding }).attemptFingerprint,
+        })
+        const now = new Date().toISOString()
+        await createOutcomeReviewedPreviewAdoption({
+          actorUserId, scopes, planRecordId: toIdString(plan._id), runtimeInstanceId: runtimeObjectId,
+          expectedPlanFingerprint: plan.planFingerprint, requestBinding: binding.requestBinding, adoption, verifyAdoption,
+          workingDraft: withExpectedFingerprint({ stageKey: 'WORKING_DRAFT', status: 'SUCCEEDED', output, expectedLatestAttemptNumber: originalDraft.attemptNumber,
+            predecessorStageExecutionId: originalDraft.stageExecutionId, predecessorAttemptFingerprint: originalDraft.attemptFingerprint,
+            remediationSourceStageExecutionId: failedArl.stageExecutionId, startedAt: now, completedAt: now,
+            executionIdentity: { ...originalDraft.executionIdentity, executionMode: 'REVIEWED_PREVIEW_ADOPTION',
+              reviewedPreviewAdoption: adoption } }, guidance),
+          buildArlArgs: savedDraft => withExpectedFingerprint({
+            stageKey: 'ARL_MEANING_REVIEW', status: 'SUCCEEDED',
+            output: buildOutcomeArlMeaningReviewOutput({ plan, sourceStageExecution: savedDraft, providerReview: result.review }),
+            expectedLatestAttemptNumber: failedArl.attemptNumber, predecessorStageExecutionId: failedArl.stageExecutionId,
+            predecessorAttemptFingerprint: failedArl.attemptFingerprint, startedAt: now, completedAt: now,
+            executionIdentity: { ...failedArl.executionIdentity, executionMode: 'REVIEWED_PREVIEW_ADOPTION',
+              grrExecutionId: result.executionId, grrRuntimeArtifactId: result.artifactId,
+              transportReceipt: result.transportReceipt, reviewedPreviewAdoption: adoption },
+          }, savedDraft),
+          finalizeAdoption: async (transactionSession, pair) => {
+            const marker = { reviewKey: developmentPreviewAdopt, reviewedCandidateSha256,
+              workingDraftStageExecutionId: pair.workingDraft.stageExecutionId, arlStageExecutionId: pair.arlReview.stageExecutionId }
+            const updated = await OutcomeSession.updateOne({ _id: session._id, ...scope, sessionId,
+              $or: [{ 'contextBindings.developmentPreviewAdoption': { $exists: false } },
+                { 'contextBindings.developmentPreviewAdoption': marker }] },
+            { $set: { 'contextBindings.developmentPreviewAdoption': marker } }, { session: transactionSession, timestamps: false })
+            if (updated.matchedCount !== 1) throw conflict()
+          },
+        })
+        return generateRuntimeOutcomeResponse({ actorUserId, auditRequest, runtimeInstanceId, scopes, sessionId, messageId,
+          executionMode, providerAdapter, providerDescriptor, arlMeaningReviewProviderAdapterFactory,
+          frameworkGuidanceProviderAdapterFactory, workingDraftProviderAdapterFactory, renderedExpressionRlProviderAdapterFactory,
+          successorOperation, deps })
+      }
+      await (deps.authorizeOutcomeStudioLiveTestExecution || authorizeOutcomeStudioLiveTestExecution)({ providerDescriptor, stage: 'PRE_IDEMPOTENCY' })
+      const provider = arlMeaningReviewProviderAdapterFactory()
+      const claim = { token: randomUUID(), status: 'CLAIMED', previewFingerprint: reviewFingerprint,
+        ...(successorPreview ? { input: developmentPreviewSuccessor } : {}) }
+      if (priorLayers && !overlapOnly && !citationOmission && Buffer.byteLength(JSON.stringify({ ...history, [successorParent.fingerprint]: claim }), 'utf8')
+        > continuationMaxBytes) throw conflict()
+      const headingClaimed = headingEdit ? { ...reviewMap, [headingKey]: claim } : null
+      const fitsReviewPage = page => headingVariantsFit(page) && revisionHistoryBytesFit(
+        pageIndex === 0 ? page : headingVariants,
+        pageIndex === 1 ? page : revisionSuccessors,
+        pageIndex >= 2 ? { ...revisionPages, [additionalKey]: page } : revisionPages,
+      )
+      if (headingEdit && !fitsReviewPage(headingClaimed)) throw conflict()
+      if (revisionEdit && !fitsReviewPage({ ...headingClaimed, [headingKey]: { ...claim,
+        revisionPresentation: compactRevisionPresentation({ parentResultHash: revisionEdit.parentResultHash,
+          parentCandidateSha256: revisionEdit.parentCandidateSha256, revisedCandidateSha256: '0'.repeat(64), sections: revisedSections }),
+        receiptReserve: ' '.repeat(12 * 1024),
+      } })) throw conflict()
+      const beforeClaim = headingEdit ? {
+        [headingVariantsSlot]: session.contextBindings?.[headingVariantsKey] ?? { $exists: false },
+        [revisionSuccessorsSlot]: session.contextBindings?.[revisionSuccessorsKey] ?? { $exists: false },
+        [revisionPagesSlot]: session.contextBindings?.[revisionPagesKey] ?? { $exists: false },
+      } : {}
+      const afterClaim = headingEdit ? { ...beforeClaim, [`contextBindings.${pageIndex >= 2 ? revisionPagesKey : reviewMapKey}`]:
+        pageIndex >= 2 ? { ...revisionPages, [additionalKey]: headingClaimed } : headingClaimed } : {}
+      const saved = await OutcomeSession.updateOne({ ...predicate, [previewSlot]: draftPreview, [slot]: { $exists: false },
+        ...beforeClaim,
+        ...(priorLayers ? { [continuationSlot]: history ?? { $exists: false } } : {}) },
+        { $set: { [slot]: claim } }, { timestamps: false })
+      if (saved.matchedCount !== 1) throw conflict()
+      const claimedPredicate = { ...predicate, [previewSlot]: draftPreview, [`${slot}.token`]: claim.token, [`${slot}.status`]: 'CLAIMED',
+        ...afterClaim }
+      try {
+        const result = await (deps.approveOutcomeWorkingDraftMeaning || approveOutcomeWorkingDraftMeaning)({
+          actorUserId, auditRequest, scopes, runtimeInstanceId: runtimeObjectId,
+          expectedPlanFingerprint: binding.requestPlan.planFingerprint, planRecordId: toIdString(plan._id || plan.id),
+          requestBinding: binding.requestBinding, providerDescriptor, providerAdapter: provider,
+          previewReview: { input: draftPreview, fingerprint: reviewFingerprint, ...(pairBasis ? { pairBasis } : {}),
+            onResponseAcknowledged: async providerResponseId => {
+              if (!/^resp_[A-Za-z0-9_-]{1,195}$/.test(providerResponseId)) throw conflict()
+              const responseSlot = `${slot}.providerResponseId`
+              const acknowledged = await OutcomeSession.updateOne({ ...claimedPredicate, [responseSlot]: { $exists: false } },
+                { $set: { [responseSlot]: providerResponseId } }, { timestamps: false })
+              if (acknowledged.matchedCount !== 1) throw conflict()
+              claim.providerResponseId = providerResponseId
+            },
+            ...(successorPreview ? { successor: developmentPreviewSuccessor } : {}),
+            ...(priorLayers ? { priorLayers } : coherenceOnly ? { priorSuccessor } : {}) },
+        })
+        if (result?.previewFingerprint !== reviewFingerprint
+          || (pairBasis && ((successorPreview ? result.transportReceipt?.payloadSha256 !== developmentPreviewSuccessor.payloadSha256
+            : result.transportReceipt?.contextHash !== pairBasis.contextHash)
+            || result.transportReceipt.transportVersion !== 'arl-native-source-review.v4'))) throw conflict()
+        if (citationOmission && (result.citationPresentation?.sectionKey !== citationOmission.sectionKey
+          || result.citationPresentation?.manifest?.passageOrdinal !== citationOmission.passageOrdinal)) throw conflict()
+        if (citationRoles) {
+          const { currentnessPresentation, secondLocatorPresentation, secondCurrentnessPresentation, headingPresentation, departmentPresentation, remitPresentation, remitSourcesPresentation, aboutRemitPresentation, exactHeadingPresentation, exactDepartmentPresentation, exactRevisionPresentation,
+            structuredOmission, ...textPresentation } = result.citationPresentation
+          const priorPresentation = priorCitationRecord.result.citationPresentation
+          const expectedPresentation = headingEdit
+            ? { ...textPresentation, structuredOmission, currentnessPresentation, secondLocatorPresentation, secondCurrentnessPresentation, headingPresentation,
+              departmentPresentation, remitPresentation, remitSourcesPresentation, aboutRemitPresentation }
+            : aboutRemit
+            ? { ...textPresentation, structuredOmission, currentnessPresentation, secondLocatorPresentation, secondCurrentnessPresentation, headingPresentation, departmentPresentation, remitPresentation, remitSourcesPresentation }
+            : separateRemitSources
+            ? { ...textPresentation, structuredOmission, currentnessPresentation, secondLocatorPresentation, secondCurrentnessPresentation, headingPresentation, departmentPresentation, remitPresentation }
+            : remitDuplicate
+            ? { ...textPresentation, structuredOmission, currentnessPresentation, secondLocatorPresentation, secondCurrentnessPresentation, headingPresentation, departmentPresentation }
+            : departmentWording
+            ? { ...textPresentation, structuredOmission, currentnessPresentation, secondLocatorPresentation, secondCurrentnessPresentation, headingPresentation }
+            : briefingCitationHeading
+            ? { ...textPresentation, structuredOmission, currentnessPresentation, secondLocatorPresentation, secondCurrentnessPresentation }
+            : passageNineSecondCurrentness ? { ...textPresentation, structuredOmission, currentnessPresentation, secondLocatorPresentation }
+            : passageNineLocator ? { ...textPresentation, structuredOmission, currentnessPresentation }
+            : passageNine ? { ...textPresentation, structuredOmission } : textPresentation
+          const insertionMatches = headingEdit ? matchesExactHeading(exactHeadingPresentation, priorPresentation.aboutRemitPresentation, headingEdit)
+            : aboutRemit ? matchesSeparateRemitSources(aboutRemitPresentation, priorPresentation.remitSourcesPresentation, true)
+            : separateRemitSources ? matchesSeparateRemitSources(remitSourcesPresentation, priorPresentation.remitPresentation)
+            : remitSourcesPresentation === undefined && (remitDuplicate ? matchesRemitDuplicateRemoval(remitPresentation,
+            priorPresentation.departmentPresentation, priorPresentation.currentnessPresentation?.evidenceReference)
+            : remitPresentation === undefined && (departmentWording ? matchesDepartmentWording(departmentPresentation, priorPresentation.headingPresentation)
+            : departmentPresentation === undefined && (briefingCitationHeading
+            ? matchesBriefingCitationHeading(headingPresentation, priorPresentation.secondCurrentnessPresentation)
+            : headingPresentation === undefined && (passageNineSecondCurrentness ? Boolean(priorPresentation.secondLocatorPresentation)
+            && secondCurrentnessPresentation?.evidenceReference === priorPresentation.secondLocatorPresentation.evidenceReference
+            && matchesPassageNineInsertion(secondCurrentnessPresentation, priorPresentation.secondLocatorPresentation,
+              ' This is the captured page’s wording. Current sponsorship is unverified.',
+              priorPresentation.secondLocatorPresentation.reviewedCandidateSha256)
+            : secondCurrentnessPresentation === undefined && (passageNineLocator ? Boolean(priorPresentation.currentnessPresentation)
+            && secondLocatorPresentation?.evidenceReference === priorPresentation.currentnessPresentation.evidenceReference
+            && matchesPassageNineInsertion(secondLocatorPresentation, priorPresentation.currentnessPresentation,
+              ' (Source passage 9, UTF16_CODE_UNIT: 6473–6714)', priorPresentation.currentnessPresentation.reviewedCandidateSha256)
+            : secondLocatorPresentation === undefined && (passageNine ? matchesPassageNineInsertion(currentnessPresentation,
+              priorPresentation, ' This is the captured page’s wording. Current sponsorship is unverified.',
+              priorPresentation.structuredOmission?.reviewedCandidateSha256) : currentnessPresentation === undefined))))))
+          if (hashOutcomeQualityStageValue(expectedPresentation) !== hashOutcomeQualityStageValue(priorPresentation)
+            || (!aboutRemit && aboutRemitPresentation !== undefined)
+            || (!headingEdit && exactHeadingPresentation !== undefined)
+            || (departmentEdit ? (!matchesExactDepartment(exactDepartmentPresentation, exactHeadingPresentation?.content, departmentEdit)
+              || departmentEdit.parentCandidateSha256 !== exactHeadingPresentation?.reviewedCandidateSha256) : exactDepartmentPresentation !== undefined)
+            || (revisionEdit ? (!matchesExactRevision(exactRevisionPresentation, revisedSections, revisionEdit)
+              || exactDepartmentPresentation?.reviewedCandidateSha256 !== revisionEdit.parentCandidateSha256) : exactRevisionPresentation !== undefined)
+            || !insertionMatches
+            || (retainedClaim ? structuredOmission?.retainedEvidenceReference !== textPresentation.manifest.retainedEvidenceReference
+              || !/^[a-f0-9]{64}$/.test(structuredOmission?.reviewedCandidateSha256 || '')
+              || !structuredOmission?.claimKey || structuredOmission.decisionKey !== `decision_${structuredOmission.claimKey}`
+              : structuredOmission !== undefined)) throw conflict()
+        }
+        normalizeOutcomeArlProviderReview(result.review)
+        // The immutable parent owns the preceding presentations. Store only the heading delta and its receipt here.
+        const savedResult = headingEdit ? {
+          previewFingerprint: result.previewFingerprint, previewBinding: result.previewBinding, method: result.method,
+          review: result.review, transportReceipt: result.transportReceipt, executionId: result.executionId, artifactId: result.artifactId,
+          citationPresentation: revisionEdit
+            ? { exactRevisionPresentation: compactRevisionPresentation(result.citationPresentation.exactRevisionPresentation) }
+            : departmentEdit
+            ? { exactDepartmentPresentation: result.citationPresentation.exactDepartmentPresentation }
+            : { exactHeadingPresentation: result.citationPresentation.exactHeadingPresentation },
+        } : result
+        const complete = { ...claim, status: 'COMPLETE', result: savedResult, resultHash: hashOutcomeQualityStageValue(savedResult) }
+        if (priorLayers && !overlapOnly && !citationOmission && Buffer.byteLength(JSON.stringify({ ...history, [successorParent.fingerprint]: complete }), 'utf8')
+          > continuationMaxBytes) throw conflict()
+        if (headingEdit && !fitsReviewPage({ ...headingClaimed, [headingKey]: complete })) throw conflict()
+        const finalized = await OutcomeSession.updateOne(claimedPredicate, { $set: { [slot]: complete } }, { timestamps: false })
+        if (finalized.matchedCount !== 1) throw conflict()
+        const resultKey = headingEdit ? 'headingReview' : aboutRemit ? 'aboutRemitReview' : separateRemitSources ? 'separateRemitSourcesReview' : remitDuplicate ? 'remitDuplicateReview' : departmentWording ? 'departmentWordingReview'
+          : briefingCitationHeading ? 'briefingCitationHeadingReview' : passageNineSecondCurrentness ? 'passageNineSecondCurrentnessReview'
+          : passageNineLocator ? 'passageNineLocatorReview' : passageNine ? 'passageNineReview' : retainedClaim ? 'retainedClaimReview'
+          : citationRoles ? 'citationRoleReview' : citationOmission ? 'citationReview' : overlapOnly ? 'overlapReview' : priorLayers ? 'continuationReview' : coherenceOnly ? 'coherenceReview' : successorPreview ? 'successorReview'
+          : pairBasis ? 'draftPreviewPairReview' : 'draftPreviewReview'
+        return { [resultKey]: readSavedPreviewReview(complete, targetPreview) }
+      } catch (cause) {
+        // A claimed submission is never released, even when its final receipt cannot be saved.
+        try {
+          await OutcomeSession.updateOne({ ...predicate, [`${slot}.token`]: claim.token, [`${slot}.status`]: 'CLAIMED' },
+            { $set: { [`${slot}.status`]: 'SUBMISSION_UNCERTAIN' } }, { timestamps: false })
+        } catch { /* The durable claim remains locked. */ }
+        throw cause
+      }
+    }
+    const result = await OutcomeSession.updateOne({ ...predicate, [previewSlot]: { $exists: false } },
+      { $set: { [previewSlot]: developmentDraftPreview } }, { timestamps: false })
+    if (result.matchedCount !== 1) throw conflict()
+    return { draftPreview: comparison.draftPreview }
+  }
+  if (developmentComparison) {
+    if (!developmentParagraphComparisonEnabled()) throw createOutcomeStudioError({ status: 403, code: 'FORBIDDEN',
+      message: 'Paragraph comparison is available only in Development/Test.', reason: 'DEVELOPMENT_COMPARISON_DISABLED' })
+    const binding = developmentComparisonBinding(runtimeInstance, session)
+    if (serializedSession.status !== OUTCOME_STUDIO_SESSION_STATUSES.ACTIVE || !binding.requestPlan
+      || binding.messageId !== messageId
+      || toIdString(session.tenantId) !== toIdString(runtimeInstance.tenantId)
+      || toIdString(session.customerId) !== toIdString(runtimeInstance.customerId)) throw createOutcomeStudioError({ status: 409, code: 'CONFLICT',
+      message: 'The comparison session or request is unavailable.', reason: 'DEVELOPMENT_COMPARISON_INVALID' })
+    assertOutcomeSessionTruthCurrent({ actionLabel: 'paragraph comparison', availabilityKey: 'responseGenerationAvailable', session: serializedSession })
+    const requestMessage = await findOutcomeMessageForRuntime({ detailsRuntimeInstanceId: runtimeInstanceId,
+      runtimeInstanceId: runtimeObjectId, sessionId, messageId })
+    if (requestMessage.role !== OUTCOME_STUDIO_MESSAGE_ROLES.USER || typeof arlMeaningReviewProviderAdapterFactory !== 'function') {
+      throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The comparison request or provider is unavailable.', reason: 'DEVELOPMENT_COMPARISON_INVALID' })
+    }
+    const plan = await OutcomeKnowledgeCompositionPlan.findOne({ tenantId: runtimeInstance.tenantId,
+      customerId: runtimeInstance.customerId, runtimeInstanceId: runtimeObjectId, requestId: binding.requestPlan.requestId,
+      planId: binding.requestPlan.planId, planFingerprint: binding.requestPlan.planFingerprint }).lean()
+    if (!plan) throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The exact comparison plan is unavailable.', reason: 'DEVELOPMENT_COMPARISON_INVALID' })
+    await authorizeOutcomeStudioLiveTestExecution({ providerDescriptor, stage: 'PRE_IDEMPOTENCY' })
+    await approveOutcomeWorkingDraftMeaning({ actorUserId, auditRequest, scopes, runtimeInstanceId: runtimeObjectId,
+      expectedPlanFingerprint: binding.requestPlan.planFingerprint, planRecordId: toIdString(plan._id || plan.id),
+      requestBinding: binding.requestBinding, providerDescriptor, providerAdapter: arlMeaningReviewProviderAdapterFactory(),
+      developmentComparison: { sessionId, messageId, edit: developmentComparison } })
+    return { developmentComparison: await readDevelopmentParagraphComparison(binding) }
+  }
   if (!session.contextBindings?.successor && serializedSession.requestPlan) {
     const expectedSuccessor = await requireOutcomeSuccessorSessionClaim({ runtime: runtimeInstance,
       requestId: serializedSession.requestPlan.requestId, planId: serializedSession.requestPlan.planId,
@@ -8233,7 +9387,135 @@ export const generateRuntimeOutcomeResponse = async ({
       knowledgeContextResult.reasoningBinding,
       generatedAt,
     )
-    return executeRequestScopedQualityCheckpoint({
+    let transportClaim
+    const expectedReviewFingerprint = developmentNativeEvidenceLocationRevision || developmentRlReasoningReview || developmentRlRenderingCueReview || developmentNativeContextualCitationRevision || developmentNativeQuoteLeadInRevision || developmentRlTitleScopeReview || developmentNativeLabelledQuoteRevision || developmentNativeAnswerSummaryRevision || developmentRlTransportReview || developmentNativeExpressionRevision || developmentNativeExpressionRefinement || developmentRlOutputContractReview || developmentRlAuditViewReview || developmentNativePresentationRevision || developmentNativeSurfaceRevision || developmentNativeScopedSurfaceRevision || developmentRlPlainSurfaceReview || developmentRlOutlineReview || developmentNativeNavigationRevision || developmentRlApprovedMeaningReview || developmentNativeAccessibilityRevision || developmentNativeDocumentRevision || developmentRlApplicabilityReview || developmentNativeSectionAlignmentRevision || developmentNativePortableQuotationRevision || developmentNativeVisibleQuotationRevision || developmentNativeQuoteSpacingRevision
+    const claimPath = developmentNativeEvidenceLocationRevision ? RL_EVIDENCE_LOCATION_CLAIM_PATH : developmentRlReasoningReview ? 'contextBindings.developmentRlReasoningReview' : developmentRlRenderingCueReview ? 'contextBindings.developmentRlRenderingCueReview' : developmentNativeContextualCitationRevision ? 'contextBindings.developmentNativeContextualCitationRevision' : developmentNativeQuoteLeadInRevision ? 'contextBindings.developmentNativeQuoteLeadInRevision' : developmentRlTitleScopeReview ? 'contextBindings.developmentRlTitleScopeReview' : developmentNativeLabelledQuoteRevision ? 'contextBindings.developmentNativeLabelledQuoteRevision' : developmentNativeAnswerSummaryRevision ? 'contextBindings.developmentNativeAnswerSummaryRevision' : developmentNativeQuoteSpacingRevision ? 'contextBindings.developmentNativeQuoteSpacingRevision' : developmentNativeVisibleQuotationRevision ? 'contextBindings.developmentNativeVisibleQuotationRevision' : developmentNativePortableQuotationRevision ? 'contextBindings.developmentNativePortableQuotationRevision' : developmentNativeSectionAlignmentRevision ? 'contextBindings.developmentNativeSectionAlignmentRevision' : developmentRlApplicabilityReview ? 'contextBindings.developmentRlApplicabilityReview' : developmentNativeDocumentRevision ? 'contextBindings.developmentNativeDocumentRevision' : developmentNativeAccessibilityRevision ? 'contextBindings.developmentNativeAccessibilityRevision' : developmentRlApprovedMeaningReview ? 'contextBindings.developmentRlApprovedMeaningReview' : developmentNativeNavigationRevision ? 'contextBindings.developmentNativeNavigationRevision' : developmentRlOutlineReview ? 'contextBindings.developmentRlOutlineReview' : developmentRlPlainSurfaceReview ? 'contextBindings.developmentRlPlainSurfaceReview' : developmentNativeScopedSurfaceRevision ? 'contextBindings.developmentNativeScopedSurfaceRevision' : developmentNativeSurfaceRevision ? 'contextBindings.developmentNativeSurfaceRevision' : developmentNativePresentationRevision ? 'contextBindings.developmentNativePresentationRevision' : developmentRlAuditViewReview ? 'contextBindings.developmentRlAuditViewReview' : developmentRlOutputContractReview ? 'contextBindings.developmentRlOutputContractReview' : developmentNativeExpressionRefinement ? 'contextBindings.developmentNativeExpressionRefinement' : developmentNativeExpressionRevision
+      ? 'contextBindings.developmentNativeExpressionRevision' : 'contextBindings.developmentRlTransportReview'
+    if (expectedReviewFingerprint) {
+      const binding = developmentComparisonBinding(runtimeInstance, session)
+      const failed = await OutcomeQualityStageExecution.findOne({ tenantId: runtimeInstance.tenantId,
+        customerId: runtimeInstance.customerId, runtimeInstanceId: runtimeObjectId, planId: serializedSession.requestPlan.planId,
+        ...binding.requestBinding, stageKey: 'RENDERED_EXPRESSION_RL' }).sort({ attemptNumber: -1 }).lean()
+      if (failed?.status !== 'FAILED' || failed.attemptNumber !== (developmentNativeEvidenceLocationRevision ? 27 : developmentRlReasoningReview ? 26 : developmentRlRenderingCueReview ? 25 : developmentNativeContextualCitationRevision ? 24 : developmentNativeQuoteLeadInRevision ? 23 : developmentRlTitleScopeReview ? 22 : developmentNativeLabelledQuoteRevision ? 21 : developmentNativeAnswerSummaryRevision ? 20 : developmentNativeQuoteSpacingRevision ? 19 : developmentNativeVisibleQuotationRevision ? 18 : developmentNativePortableQuotationRevision ? 17 : developmentNativeSectionAlignmentRevision ? 16 : developmentRlApplicabilityReview ? 15 : developmentNativeDocumentRevision ? 14 : developmentNativeAccessibilityRevision ? 13 : developmentRlApprovedMeaningReview ? 12 : developmentNativeNavigationRevision ? 11 : developmentRlOutlineReview ? 10 : developmentRlPlainSurfaceReview ? 9 : developmentNativeScopedSurfaceRevision ? 8 : developmentNativeSurfaceRevision ? 7 : developmentNativePresentationRevision ? 6 : developmentRlAuditViewReview ? 5 : developmentRlOutputContractReview ? 4 : developmentNativeExpressionRefinement ? 3 : developmentNativeExpressionRevision ? 2 : 1)
+        || failed.failure?.failureCode !== 'RENDERED_EXPRESSION_RL_REQUIRED_CHANGE'
+        || failed.attemptFingerprint !== expectedReviewFingerprint
+        || (developmentNativeEvidenceLocationRevision
+          ? (session.contextBindings?.developmentRlReasoningReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlReasoningReview.status !== 'REVIEW_SAVED')
+          : developmentRlReasoningReview
+          ? (session.contextBindings?.developmentRlRenderingCueReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlRenderingCueReview.status !== 'REVIEW_SAVED')
+          : developmentRlRenderingCueReview
+          ? (session.contextBindings?.developmentNativeContextualCitationRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeContextualCitationRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeContextualCitationRevision
+          ? (session.contextBindings?.developmentNativeQuoteLeadInRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeQuoteLeadInRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeQuoteLeadInRevision
+          ? (session.contextBindings?.developmentRlTitleScopeReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlTitleScopeReview.status !== 'REVIEW_SAVED')
+          : developmentRlTitleScopeReview
+          ? (session.contextBindings?.developmentNativeLabelledQuoteRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeLabelledQuoteRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeLabelledQuoteRevision
+          ? (session.contextBindings?.developmentNativeAnswerSummaryRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeAnswerSummaryRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeAnswerSummaryRevision
+          ? (session.contextBindings?.developmentNativeQuoteSpacingRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeQuoteSpacingRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeQuoteSpacingRevision
+          ? (session.contextBindings?.developmentNativeVisibleQuotationRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeVisibleQuotationRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeVisibleQuotationRevision
+          ? (session.contextBindings?.developmentNativePortableQuotationRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativePortableQuotationRevision.status !== 'REVIEW_SAVED')
+          : developmentNativePortableQuotationRevision
+          ? (session.contextBindings?.developmentNativeSectionAlignmentRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeSectionAlignmentRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeSectionAlignmentRevision
+          ? (session.contextBindings?.developmentRlApplicabilityReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlApplicabilityReview.status !== 'REVIEW_SAVED')
+          : developmentRlApplicabilityReview
+          ? (session.contextBindings?.developmentNativeDocumentRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeDocumentRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeDocumentRevision
+          ? (session.contextBindings?.developmentNativeAccessibilityRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeAccessibilityRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeAccessibilityRevision
+          ? (session.contextBindings?.developmentRlApprovedMeaningReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlApprovedMeaningReview.status !== 'REVIEW_SAVED')
+          : developmentRlApprovedMeaningReview
+          ? (session.contextBindings?.developmentNativeNavigationRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeNavigationRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeNavigationRevision
+          ? (session.contextBindings?.developmentRlOutlineReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlOutlineReview.status !== 'REVIEW_SAVED')
+          : developmentRlOutlineReview
+          ? (session.contextBindings?.developmentRlPlainSurfaceReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlPlainSurfaceReview.status !== 'REVIEW_SAVED')
+          : developmentRlPlainSurfaceReview
+          ? (session.contextBindings?.developmentNativeScopedSurfaceRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeScopedSurfaceRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeScopedSurfaceRevision
+          ? (session.contextBindings?.developmentNativeSurfaceRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeSurfaceRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeSurfaceRevision
+          ? (session.contextBindings?.developmentNativePresentationRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativePresentationRevision.status !== 'REVIEW_SAVED')
+          : developmentNativePresentationRevision
+          ? (session.contextBindings?.developmentRlAuditViewReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlAuditViewReview.status !== 'REVIEW_SAVED')
+          : developmentRlAuditViewReview
+          ? (session.contextBindings?.developmentRlOutputContractReview?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentRlOutputContractReview.status !== 'REVIEW_SAVED')
+          : developmentRlOutputContractReview
+          ? (session.contextBindings?.developmentNativeExpressionRefinement?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeExpressionRefinement.status !== 'REVIEW_SAVED')
+          : developmentNativeExpressionRefinement
+          ? (session.contextBindings?.developmentNativeExpressionRevision?.stageExecutionId !== failed.stageExecutionId
+            || session.contextBindings.developmentNativeExpressionRevision.status !== 'REVIEW_SAVED')
+          : developmentNativeExpressionRevision
+          ? failed.executionIdentity?.rlTransportReview?.contractVersion !== 'rl-readable-candidate.v1'
+          : Boolean(failed.executionIdentity?.rlTransportReview))
+        || failed.inputSnapshot?.evidenceToMeaning?.nativeWorkingDraftBasis?.witness?.contractVersion !== 'native-working-draft-output.v3') {
+        throw createOutcomeStudioError({ status: 409, code: 'CONFLICT', message: 'The selected failed expression review is no longer eligible.',
+          reason: 'RL_TRANSPORT_REVIEW_INVALID' })
+      }
+      transportClaim = { token: randomUUID(), status: 'CLAIMED', expectedFailedFingerprint: expectedReviewFingerprint,
+        ...((developmentRlReasoningReview || developmentNativeEvidenceLocationRevision) ? { invocationProfile: projectOutcomeRlReasoningInvocationProfile(),
+          invocationProfileHash: hashOutcomeRlReasoningInvocationProfile(projectOutcomeRlReasoningInvocationProfile()) } : {}) }
+      const claimed = await OutcomeSession.updateOne({ _id: session._id, tenantId: runtimeInstance.tenantId,
+        customerId: runtimeInstance.customerId, runtimeInstanceId: runtimeObjectId,
+        'contextBindings.requestPlan.planFingerprint': serializedSession.requestPlan.planFingerprint,
+        [claimPath]: { $exists: false } },
+      { $set: { [claimPath]: transportClaim } }, { timestamps: false })
+      if (claimed.matchedCount !== 1) throw createOutcomeStudioError({ status: 409, code: 'CONFLICT',
+        message: 'The separate expression review has already been claimed. Reload its saved status.',
+        reason: 'RL_TRANSPORT_REVIEW_ALREADY_CLAIMED' })
+    }
+    const finishTransportClaim = async completed => {
+      if (!transportClaim) return
+      try {
+        const saved = await OutcomeQualityStageExecution.findOne({ tenantId: runtimeInstance.tenantId,
+          customerId: runtimeInstance.customerId, runtimeInstanceId: runtimeObjectId,
+          planId: serializedSession.requestPlan.planId, requestId: serializedSession.requestPlan.requestId,
+          stageKey: 'RENDERED_EXPRESSION_RL',
+          predecessorAttemptFingerprint: expectedReviewFingerprint }).lean()
+        await OutcomeSession.updateOne({ _id: session._id,
+          ...((developmentRlReasoningReview || developmentNativeEvidenceLocationRevision) ? { tenantId: runtimeInstance.tenantId, customerId: runtimeInstance.customerId,
+            runtimeInstanceId: runtimeObjectId, 'contextBindings.requestPlan.planFingerprint': serializedSession.requestPlan.planFingerprint,
+            [`${claimPath}.status`]: 'CLAIMED' } : {}),
+          [`${claimPath}.token`]: transportClaim.token },
+        { $set: (developmentRlReasoningReview || developmentNativeEvidenceLocationRevision)
+          ? outcomeRlReasoningClaimTerminalFields({ completed, stageExecutionId: saved?.stageExecutionId, claimPath })
+          : { [claimPath]: { ...transportClaim,
+            status: completed ? 'COMPLETE' : saved ? 'REVIEW_SAVED' : 'SUBMISSION_UNCERTAIN',
+            ...(saved ? { stageExecutionId: saved.stageExecutionId } : {}) } } }, { timestamps: false })
+      } catch { /* The original claim stays locked if terminal readback is unavailable. */ }
+    }
+    try {
+      const continued = await runOutcomeDevelopmentTrace(outcomeDevelopmentTraceScope({ runtimeInstance, session }), auditRequest?.requestId,
+      () => executeRequestScopedQualityCheckpoint({
       actorUserId,
       auditRequest,
       arlMeaningReviewProviderAdapterFactory,
@@ -8241,6 +9523,38 @@ export const generateRuntimeOutcomeResponse = async ({
       knowledgePackBinding: requestKnowledgePackBinding,
       providerDescriptor: liveTestConfiguration.providerDescriptor,
       renderedExpressionRlProviderAdapterFactory,
+      rlTransportReviewFingerprint: developmentRlTransportReview,
+      nativeExpressionRevisionFingerprint: developmentNativeExpressionRevision,
+      nativeExpressionRefinementFingerprint: developmentNativeExpressionRefinement,
+      rlOutputContractReviewFingerprint: developmentRlOutputContractReview,
+      rlAuditViewReviewFingerprint: developmentRlAuditViewReview,
+      nativePresentationRevisionFingerprint: developmentNativePresentationRevision,
+      nativeSurfaceRevisionFingerprint: developmentNativeSurfaceRevision,
+      nativeScopedSurfaceRevisionFingerprint: developmentNativeScopedSurfaceRevision,
+      nativeNavigationRevisionFingerprint: developmentNativeNavigationRevision,
+      nativeAccessibilityRevisionFingerprint: developmentNativeAccessibilityRevision,
+      nativeDocumentRevisionFingerprint: developmentNativeDocumentRevision,
+      nativeSectionAlignmentRevisionFingerprint: developmentNativeSectionAlignmentRevision,
+      nativePortableQuotationRevisionFingerprint: developmentNativePortableQuotationRevision,
+      nativeVisibleQuotationRevisionFingerprint: developmentNativeVisibleQuotationRevision,
+      nativeQuoteSpacingRevisionFingerprint: developmentNativeQuoteSpacingRevision,
+      nativeAnswerSummaryRevisionFingerprint: developmentNativeAnswerSummaryRevision,
+      nativeLabelledQuoteRevisionFingerprint: developmentNativeLabelledQuoteRevision,
+      nativeQuoteLeadInRevisionFingerprint: developmentNativeQuoteLeadInRevision,
+      nativeContextualCitationRevisionFingerprint: developmentNativeContextualCitationRevision,
+      nativeEvidenceLocationRevisionFingerprint: developmentNativeEvidenceLocationRevision,
+      rlTitleScopeReviewFingerprint: developmentRlTitleScopeReview,
+      rlRenderingCueReviewFingerprint: developmentRlRenderingCueReview,
+      rlReasoningReviewFingerprint: developmentRlReasoningReview,
+      ...((developmentRlReasoningReview || developmentNativeEvidenceLocationRevision) ? { captureRlReasoningResponse: receipt => recordOutcomeRlReasoningClaimReceipt({
+        sessionRecordId: session._id, tenantId: runtimeInstance.tenantId, customerId: runtimeInstance.customerId,
+        runtimeInstanceId: runtimeObjectId, planFingerprint: serializedSession.requestPlan.planFingerprint,
+        claim: transportClaim, receipt, claimPath,
+      }) } : {}),
+      rlPlainSurfaceReviewFingerprint: developmentRlPlainSurfaceReview,
+      rlOutlineReviewFingerprint: developmentRlOutlineReview,
+      rlApprovedMeaningReviewFingerprint: developmentRlApprovedMeaningReview,
+      rlApplicabilityReviewFingerprint: developmentRlApplicabilityReview,
       requestPlan: serializedSession.requestPlan,
       runtimeInstance,
       runtimeInstanceId: runtimeObjectId,
@@ -8251,7 +9565,13 @@ export const generateRuntimeOutcomeResponse = async ({
       },
       serializedSession,
       workingDraftProviderAdapterFactory,
-    })
+      }))
+      await finishTransportClaim(true)
+      return continued
+    } catch (error) {
+      await finishTransportClaim(false)
+      throw error
+    }
   }
   const isDraftRefinement = requestResolution?.intent?.refinement === true
   const currentDraftIteration = isDraftRefinement

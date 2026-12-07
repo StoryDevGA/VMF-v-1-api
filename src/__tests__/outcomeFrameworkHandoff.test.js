@@ -14,6 +14,7 @@ import {
   FRAMEWORK_OUTCOME_HANDOFF_V2_PARITY_CONTRACT_VERSION,
   buildFrameworkOutcomeHandoffV2ParityDigest,
   buildFrameworkOutcomeStudioHandoff,
+  buildOutcomePlanningRuntimeEvidence,
   checkFrameworkOutcomeStudioHandoffCurrentness,
   evaluateFrameworkOutcomeClaimBoundary,
   resolveFrameworkOutcomeStudioHandoff,
@@ -244,6 +245,39 @@ describe('Framework-to-Outcome Studio Evidence-to-Knowledge handoff', () => {
     const handoff = buildFrameworkOutcomeStudioHandoff(fixture)
 
     expect(handoff.evidenceReadiness.unresolvedContradictionCount).toBe(0)
+  })
+
+  test('planning uses the current reviewed contradiction count without rewriting persisted readiness', () => {
+    const fixture = makeFixture()
+    fixture.runtimeInstance.framework_state.evidence_pack.discoveryHealth = { contradictionCandidates: [],
+      readiness: { state: 'PARTIALLY_READY', contradictionCount: 1 }, missingAreas: ['Economics'] }
+    const before = structuredClone(fixture.runtimeInstance)
+    const handoff = buildFrameworkOutcomeStudioHandoff(fixture)
+    const result = buildOutcomePlanningRuntimeEvidence({ ...fixture, handoff })
+    expect(result.planningEvidence.evidenceReadiness).toMatchObject({ contradictionCount: 0, missingDomains: ['Economics'] })
+    expect(result.framework_state.sections).toEqual(before.framework_state.sections)
+    expect(fixture.runtimeInstance).toEqual(before)
+  })
+
+  test.each(['absent', 'stale', 'package', 'missing candidates'])('planning does not borrow zero from %s handoff basis', variant => {
+    const fixture = makeFixture()
+    fixture.runtimeInstance.framework_state.evidence_pack.discoveryHealth = { contradictionCandidates: [],
+      readiness: { state: 'PARTIALLY_READY', contradictionCount: 1 } }
+    let handoff = buildFrameworkOutcomeStudioHandoff(fixture)
+    if (variant === 'absent') handoff = null
+    if (variant === 'stale') fixture.runtimeInstance.updatedAt = '2026-11-27T12:00:00.000Z'
+    if (variant === 'package') handoff.package.packageKey = 'another-package'
+    if (variant === 'missing candidates') delete fixture.runtimeInstance.framework_state.evidence_pack.discoveryHealth.contradictionCandidates
+    const result = buildOutcomePlanningRuntimeEvidence({ ...fixture, handoff })
+    expect(result.planningEvidence.evidenceReadiness.contradictionCount).toBe(1)
+  })
+
+  test('planning rejects a malformed count on an otherwise current handoff', () => {
+    const fixture = makeFixture()
+    fixture.runtimeInstance.framework_state.evidence_pack.discoveryHealth = { contradictionCandidates: [], readiness: { contradictionCount: 1 } }
+    const handoff = buildFrameworkOutcomeStudioHandoff(fixture)
+    handoff.evidenceReadiness.unresolvedContradictionCount = -1
+    expect(() => buildOutcomePlanningRuntimeEvidence({ ...fixture, handoff })).toThrow(expect.objectContaining({ code: 'OUTCOME_PLANNING_TRUTH_BLOCKED' }))
   })
 
   test.each([

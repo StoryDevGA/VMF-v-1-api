@@ -71,6 +71,8 @@ export const projectOutcomeSuccessorContent = (content, title = '') => {
   }
   if (content.sections !== undefined && !Array.isArray(content.sections)) throw outcomeSuccessorError('OUTCOME_SUCCESSOR_CONTENT_UNAVAILABLE')
   const projected = { title: text(title), markdown: text(content.markdown),
+    ...(content.markdownHeadingOffset === 0 ? { markdownHeadingOffset: 0 } : {}),
+    ...(content.sourceQuoteFormat === 'COMMONMARK_LITERAL_V1' ? { sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' } : {}),
     sections: (content.sections || []).map((section) => {
       if (!section || typeof section !== 'object' || Array.isArray(section)) throw outcomeSuccessorError('OUTCOME_SUCCESSOR_CONTENT_UNAVAILABLE')
       return { key: text(section.key), label: text(section.label || section.heading), body: text(section.body || section.markdown) }

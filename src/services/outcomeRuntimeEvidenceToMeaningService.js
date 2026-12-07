@@ -10,6 +10,8 @@ import { projectEvidenceToMeaningProviderContract, EVIDENCE_TO_MEANING_PROVIDER_
   EVIDENCE_TO_DRAFT_PROVIDER_VERSION } from './outcomeEvidenceToMeaningProviderService.js'
 import { EVIDENCE_TO_DRAFT_INPUT_VERSION } from './outcomeEvidenceToDraftContractService.js'
 import { OUTCOME_PLANNING_EVIDENCE_VERSIONS } from './outcomeFrameworkHandoffService.js'
+import { buildSourceAssertionProposalContext, validateSourceAssertionProposal,
+  projectNativeSourceProposal, NATIVE_SOURCE_AUTHORING_VERSION } from './outcomeNativeSourceAssertionContract.js'
 
 const json = (value) => JSON.parse(JSON.stringify(value))
 const same = (left, right) => hashEvidenceToMeaningValue(left) === hashEvidenceToMeaningValue(right)
@@ -133,6 +135,11 @@ export const buildRuntimeEvidenceToMeaningReceipt = async ({ runtime, binding, c
     requestBinding: { ...intent, requestId: candidate.payload.requestId || '' },
     outputBinding, businessFactLedger, targetReadError, frameworkIntelligence,
   }, selectedTarget, sourceSnapshot, request: { audience: intent.audience || [], format: intent.format || '' } })
+  if (buildSourceAssertionProposalContext(input)) {
+    input.composition.nativeDraftAuthoring = { contractVersion: NATIVE_SOURCE_AUTHORING_VERSION }
+  }
+  if (deps.sourceAssertionProposal !== undefined) input.composition.sourceAssertionProposal =
+    validateSourceAssertionProposal(input, deps.sourceAssertionProposal)
   let contract = compileEvidenceToMeaningContract(input)
   if (contract.status === 'READY_TO_DRAFT') {
     try {
@@ -181,6 +188,15 @@ export const readRuntimeEvidenceToMeaningContract = (plan, { required = true } =
     }
   } catch { throw error('CONTRACT_INTEGRITY_OR_BINDING_INVALID') }
   return contract
+}
+
+export const getSourceAssertionProposalContext = (candidate, options) => {
+  const contract = readRuntimeEvidenceToMeaningContract(candidate, { required: false })
+  return contract ? buildSourceAssertionProposalContext(contract.inputs, options) : null
+}
+export const projectSourceAssertionProposal = (candidate, options) => {
+  const contract = readRuntimeEvidenceToMeaningContract(candidate, { required: false })
+  return contract ? projectNativeSourceProposal(contract.inputs, options) : null
 }
 
 export const readRuntimeEvidenceToMeaningProviderProjection = (plan) => {
@@ -252,6 +268,7 @@ export const projectRuntimeEvidenceToMeaningReadiness = (plan) => {
   }
   return { contractVersion: contract.contractVersion, contractId: contract.contractId,
     contractHash: contract.contractHash, status: contract.status, canExecute: ['READY', 'READY_TO_DRAFT'].includes(contract.status),
+    ...(contract.mode ? { mode: contract.mode, draftingBasis: 'SOURCE_PRESENTED_ONLY' } : {}),
     fingerprints: contract.fingerprints, sectionLedger: contract.sectionLedger, clarification: projectPersistedEvidenceClarification(contract),
     snapshotReadiness: snapshotReadinessSummary(contract.inputs.sourceSnapshot),
     ...(contract.contradictionLedger ? { contradictionLedger: contract.contradictionLedger.map(({ candidateId, evidenceReferences, disposition, affectedSectionKeys, dimensions }) =>

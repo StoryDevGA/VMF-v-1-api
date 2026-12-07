@@ -1,3 +1,4 @@
+import { projectOutcomeRlReasoningInvocationProfile, hashOutcomeRlReasoningInvocationProfile } from './outcomeRlReasoningInvocationProfile.js'
 import mongoose from 'mongoose'
 import { createHash } from 'node:crypto'
 import { buildLiveTestEffectivePayload, buildLiveTestRequestFingerprint } from './governedReasoningRuntimeService.js'
@@ -5,8 +6,23 @@ import { buildOutcomeStudioProviderSafeRequest } from './outcomeStudioProviderSa
 import { normalizeOutcomeRenderedExpressionRlProviderOutput } from './openAiOutcomeRenderedExpressionRlProviderAdapter.js'
 import { loadOutcomeMethodDocument } from './outcomeMethodDocumentService.js'
 import { loadOutcomeKnowledgePackVersionContent } from './outcomeKnowledgePackRegistryService.js'
+import { readRuntimeEvidenceToMeaningProviderProjection } from './outcomeRuntimeEvidenceToMeaningService.js'
 import { assertCommercialOutputContract } from '../utils/outcomeCommercialExpressionProfile.js'
 import { COMMERCIAL_RL_CONTEXT_VERSION, loadCommercialReviewDocuments } from './commercialOutputReviewContract.js'
+import { buildRlTransportReviewReceipt, isRlTransportReviewLineage, verifyRlTransportReviewRecords, assertOutcomeInheritedSchemaTitlePolicy, assertOutcomeInheritedReasoningPolicy } from './outcomeRlTransportReviewContract.js'
+import { NATIVE_EXPRESSION_PROFILE_VERSIONS, NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION, NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION,
+  NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION, NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION, NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION, NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION, NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION, NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION, NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION, NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION } from '../utils/outcomeNativeExpressionProfile.js'
+import { isNativeSourceAuthoringProjection } from './outcomeNativeSourceAssertionContract.js'
+import { buildOutcomeRlAuditOmissionReceipt, RL_RENDER_AUDIT_PROJECTION_VERSION,
+  RL_RENDER_AUDIT_RECIPE_PROJECTION_VERSION } from './outcomeRenderedExpressionRlAuditProjection.js'
+import { RL_RENDERED_SURFACE_PROJECTION_VERSION, RL_SCOPED_RENDERED_SURFACE_PROJECTION_VERSION,
+  RL_NAVIGATION_RENDERED_SURFACE_PROJECTION_VERSION, RL_ACCESSIBLE_RENDERED_SURFACE_PROJECTION_VERSION, RL_DOCUMENT_RENDERED_SURFACE_PROJECTION_VERSION, RL_SECTION_ALIGNED_RENDERED_SURFACE_PROJECTION_VERSION, RL_PORTABLE_RENDERED_SURFACE_PROJECTION_VERSION, RL_VISIBLE_QUOTATION_RENDERED_SURFACE_PROJECTION_VERSION, RL_ANSWER_SUMMARY_RENDERED_SURFACE_PROJECTION_VERSION, RL_LABELLED_QUOTE_RENDERED_SURFACE_PROJECTION_VERSION, RL_QUOTE_LEAD_IN_RENDERED_SURFACE_PROJECTION_VERSION, RL_CONTEXTUAL_CITATION_RENDERED_SURFACE_PROJECTION_VERSION, RL_EVIDENCE_LOCATION_RENDERED_SURFACE_PROJECTION_VERSION, buildOutcomeRlRenderedSurfaceCandidate } from './outcomeRenderedExpressionRlSurfaceProjection.js'
+import { buildOutcomeRlRendererFacts, hashOutcomeRlRendererFacts } from './outcomeRenderedExpressionRlRendererFacts.js'
+import { APPROVED_MEANING_RL_CONTEXT_VERSION, loadOutcomeApprovedMeaningBaseline,
+  hashOutcomeApprovedMeaningBaseline, projectOutcomeRlRequirementApplicabilityReceipt } from './outcomeApprovedMeaningBaselineService.js'
+import { RL_REQUIREMENT_APPLICABILITY_VERSION, RL_REQUIREMENT_APPLICABILITY_TITLE_VERSION, RL_REQUIREMENT_APPLICABILITY_RENDERING_CUE_VERSION } from './outcomeRlRequirementApplicabilityPolicy.js'
+import { SELECTED_OUTPUT_RL_CONTEXT_VERSION, buildOutcomeSelectedOutputReviewContract,
+  loadOutcomeSelectedOutputReviewDocuments } from './outcomeSelectedOutputReviewContract.js'
 
 import {
   OUTCOME_QUALITY_STAGE_OUTPUT_TYPES,
@@ -46,10 +62,26 @@ import {
 import {
   assertOutcomeRenderedExpressionRlProviderSafeContext,
   buildOutcomeRenderedExpressionRlProviderSafeContext,
+  projectOutcomeRenderedExpressionRlCandidate,
 } from './outcomeRenderedExpressionRlProviderSafeContextService.js'
 
 const SHA256_PATTERN = /^[a-f0-9]{64}$/
 const SUCCESS = OUTCOME_QUALITY_STAGE_STATUSES.SUCCEEDED
+export const outcomeRlAuditProjectionVersionForSource = source => [NATIVE_EXPRESSION_PRESENTATION_PROFILE_VERSION, NATIVE_EXPRESSION_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION, NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION, NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION, NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION, NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION, NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION, NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION, NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION, NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION].includes(source?.outputSnapshot?.expressionProfileVersion)
+  ? RL_RENDER_AUDIT_RECIPE_PROJECTION_VERSION : RL_RENDER_AUDIT_PROJECTION_VERSION
+export const outcomeRlSurfaceProjectionVersionForSource = source => source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION
+  ? RL_EVIDENCE_LOCATION_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION
+  ? RL_CONTEXTUAL_CITATION_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION
+  ? RL_QUOTE_LEAD_IN_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION
+  ? RL_LABELLED_QUOTE_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION
+  ? RL_ANSWER_SUMMARY_RENDERED_SURFACE_PROJECTION_VERSION : [NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION, NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION, NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION].includes(source?.outputSnapshot?.expressionProfileVersion)
+  ? RL_VISIBLE_QUOTATION_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_PORTABLE_PROFILE_VERSION
+  ? RL_PORTABLE_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_SECTION_ALIGNED_PROFILE_VERSION
+  ? RL_SECTION_ALIGNED_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_DOCUMENT_PROFILE_VERSION
+  ? RL_DOCUMENT_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_ACCESSIBLE_PROFILE_VERSION
+  ? RL_ACCESSIBLE_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_SCOPED_SURFACE_PROFILE_VERSION
+  ? RL_SCOPED_RENDERED_SURFACE_PROJECTION_VERSION : source?.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION
+  ? RL_NAVIGATION_RENDERED_SURFACE_PROJECTION_VERSION : RL_RENDERED_SURFACE_PROJECTION_VERSION
 const REQUIRED_DIMENSIONS = Object.freeze([
   'STATEMENTS', 'HEADINGS', 'DIAGRAMS', 'HIERARCHY', 'QUALIFICATION', 'ACCESSIBILITY', 'BRAND_EXPRESSION',
 ])
@@ -183,7 +215,7 @@ const buildBinding = (plan) => {
   return { stage, pack }
 }
 
-export const buildOutcomeRenderedExpressionRlKnowledgeFacade = ({ plan, binding, source }) => {
+export const buildOutcomeRenderedExpressionRlKnowledgeFacade = ({ plan, binding, source, selectedOutputReview = false }) => {
   const pack = { ...binding.pack }
   const layer = upper(pack.knowledgeLayer)
   const postValidationPacks = [pack]
@@ -222,7 +254,7 @@ export const buildOutcomeRenderedExpressionRlKnowledgeFacade = ({ plan, binding,
         policyVersion: text(plan.payload.resolution.policyVersion),
         request: {
           requestedOutputTypeKey: 'rendered-expression-rl',
-          requestedStyleKey: reviewIdentity(source).styleKey,
+          requestedStyleKey: selectedOutputReview ? 'selected-output-expression-review' : reviewIdentity(source).styleKey,
         },
       },
       lineage: {
@@ -235,8 +267,8 @@ export const buildOutcomeRenderedExpressionRlKnowledgeFacade = ({ plan, binding,
   }
 }
 
-export const buildOutcomeRenderedExpressionRlProviderInput = (source) => ({
-  customerPrompt: `Review this ${reviewIdentity(source).label} rendered expression against the seven required RL dimensions.`,
+export const buildOutcomeRenderedExpressionRlProviderInput = (source, { selectedOutputReview = false, selectedOutputTypeKey = 'governed-response' } = {}) => ({
+  customerPrompt: `Review this ${selectedOutputReview ? selectedOutputTypeKey : reviewIdentity(source).label} rendered expression against the seven required RL dimensions.`,
   currentDraftMarkdown: '',
   request: {
     intentType: 'RENDERED_EXPRESSION_RL',
@@ -245,10 +277,10 @@ export const buildOutcomeRenderedExpressionRlProviderInput = (source) => ({
     outputTypeLabel: 'Rendered-expression RL review',
     outputSchemaKey: 'fs-003-rendered-expression-rl-v0-2',
     requiredSections: [...REQUIRED_DIMENSIONS],
-    styleKey: reviewIdentity(source).styleKey,
-    styleLabel: `${reviewIdentity(source).label} expression review`,
+    styleKey: selectedOutputReview ? 'selected-output-expression-review' : reviewIdentity(source).styleKey,
+    styleLabel: `${selectedOutputReview ? selectedOutputTypeKey : reviewIdentity(source).label} expression review`,
     requestedOutputTypeKey: 'rendered-expression-rl',
-    requestedStyleKey: reviewIdentity(source).styleKey,
+    requestedStyleKey: selectedOutputReview ? 'selected-output-expression-review' : reviewIdentity(source).styleKey,
     workspaceType: 'PLATFORM',
   },
 })
@@ -275,17 +307,18 @@ const buildStageOutput = ({ generatedOutput, plan, source }) => {
   }
 }
 
-export const buildOutcomeRenderedExpressionRlFailureLineage = ({ latestRl, source } = {}) => {
+export const buildOutcomeRenderedExpressionRlFailureLineage = ({ latestRl, source, rlTransportReview } = {}) => {
   if (!latestRl) return {
     expectedLatestAttemptNumber: 0,
     predecessorStageExecutionId: source?.stageExecutionId,
     predecessorAttemptFingerprint: source?.attemptFingerprint,
   }
-  if (latestRl.status !== OUTCOME_QUALITY_STAGE_STATUSES.FAILED
+  if (!isRlTransportReviewLineage({ receipt: rlTransportReview, latest: latestRl, source })
+    && (latestRl.status !== OUTCOME_QUALITY_STAGE_STATUSES.FAILED
     || latestRl.failure?.failureCode !== 'RENDERED_EXPRESSION_RL_REQUIRED_CHANGE'
     || source?.outputSnapshot?.revisionScope !== 'EXPRESSION_ONLY'
     || source?.outputSnapshot?.remediationSourceStageExecutionId !== latestRl.stageExecutionId
-    || lower(source?.outputSnapshot?.remediationSourceAttemptFingerprint) !== lower(latestRl.attemptFingerprint)) {
+    || lower(source?.outputSnapshot?.remediationSourceAttemptFingerprint) !== lower(latestRl.attemptFingerprint))) {
     throw historyInvalid('failureLineage')
   }
   return {
@@ -299,9 +332,9 @@ export const persistOutcomeRenderedExpressionRlFailure = async ({
   actorUserId, createStage, expectedPlanFingerprint, failureCode, grrExecutionId = '',
   grrRuntimeArtifactId = '', latestRl, plan, providerDescriptor, retryable, runtimeInstanceId,
   runtimeVersion, source, stageDeps, startedAt,
-  requestBinding, scopes, completedAt,
+  requestBinding, scopes, completedAt, rlTransportReview,
 }) => {
-  const failureLineage = buildOutcomeRenderedExpressionRlFailureLineage({ latestRl, source })
+  const failureLineage = buildOutcomeRenderedExpressionRlFailureLineage({ latestRl, source, rlTransportReview })
   const args = {
     plan,
     runtimeInstanceId,
@@ -316,6 +349,7 @@ export const persistOutcomeRenderedExpressionRlFailure = async ({
       retryable,
     },
     executionIdentity: {
+    ...(rlTransportReview ? { rlTransportReview } : {}),
       executionMode: 'LIVE_TEST',
       providerKey: lower(providerDescriptor.providerKey),
       providerConfigurationVersion: OUTCOME_RENDERED_EXPRESSION_RL_PROVIDER_CONFIG_VERSION,
@@ -405,6 +439,17 @@ export const executeOutcomeRenderedExpressionRl = async ({
   runtimeInstanceId,
   scopes,
   requestBinding,
+  transportReviewFingerprint,
+  selectedOutputReviewFingerprint,
+  auditViewReviewFingerprint,
+  plainSurfaceReviewFingerprint,
+  outlineReviewFingerprint,
+  approvedMeaningReviewFingerprint,
+  applicabilityReviewFingerprint,
+  schemaTitleReviewFingerprint,
+  renderingCueReviewFingerprint,
+  reasoningReviewFingerprint,
+  captureRlReasoningResponse,
   deps = {},
 } = {}) => {
   if (!mongoose.isValidObjectId(actorUserId)
@@ -442,18 +487,102 @@ export const executeOutcomeRenderedExpressionRl = async ({
     }),
   ])
   const source = assertSource({ source: sourceRecord, plan, runtimeInstanceId })
+  const requestedPlainFingerprint = plainSurfaceReviewFingerprint || outlineReviewFingerprint || approvedMeaningReviewFingerprint || applicabilityReviewFingerprint || schemaTitleReviewFingerprint || renderingCueReviewFingerprint || reasoningReviewFingerprint
+  if (reasoningReviewFingerprint && typeof captureRlReasoningResponse !== 'function') throw invalid('reasoningReviewReceiptCallback')
+  const requestedReviewFingerprint = transportReviewFingerprint || selectedOutputReviewFingerprint || auditViewReviewFingerprint || requestedPlainFingerprint
+  if (requestedReviewFingerprint && !latestRl) throw historyInvalid('transportReview')
+  if ([transportReviewFingerprint, selectedOutputReviewFingerprint, auditViewReviewFingerprint, plainSurfaceReviewFingerprint, outlineReviewFingerprint, approvedMeaningReviewFingerprint, applicabilityReviewFingerprint, schemaTitleReviewFingerprint, renderingCueReviewFingerprint, reasoningReviewFingerprint].filter(Boolean).length > 1) throw historyInvalid('transportReview')
   const review = reviewIdentity(source)
+  let rlTransportReview
+  let selectedReview
+  let approvedMeaningBaseline
+  const nativeProjection = plan.payload.evidenceToMeaning ? readRuntimeEvidenceToMeaningProviderProjection(plan) : null
+  const freshNativeRevision = latestRl?.status === 'FAILED'
+    && latestRl.failure?.failureCode === 'RENDERED_EXPRESSION_RL_REQUIRED_CHANGE'
+    && source.outputSnapshot?.revisionScope === 'EXPRESSION_ONLY'
+    && source.outputSnapshot.remediationSourceStageExecutionId === latestRl.stageExecutionId
+    && source.outputSnapshot.remediationSourceAttemptFingerprint === latestRl.attemptFingerprint
+  const freshSelectedNativeReview = isNativeSourceAuthoringProjection(nativeProjection) && (!latestRl || freshNativeRevision)
+  const navigationReview = freshSelectedNativeReview && source.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_NAVIGATION_PROFILE_VERSION
+  const applicabilityReview = Boolean(applicabilityReviewFingerprint || schemaTitleReviewFingerprint || renderingCueReviewFingerprint || reasoningReviewFingerprint || freshSelectedNativeReview)
+  const inheritsReasoningPolicy = freshSelectedNativeReview && source.outputSnapshot?.expressionProfileVersion === NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION
+  if (inheritsReasoningPolicy) await assertOutcomeInheritedReasoningPolicy({ source, plan, models })
+  const reasoningInvocation = Boolean(reasoningReviewFingerprint || inheritsReasoningPolicy)
+  if (reasoningInvocation && typeof captureRlReasoningResponse !== 'function') throw invalid('reasoningReviewReceiptCallback')
+  const inheritsTitlePolicy = !inheritsReasoningPolicy && freshSelectedNativeReview && [NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION].includes(source.outputSnapshot?.expressionProfileVersion)
+  if (inheritsTitlePolicy) await assertOutcomeInheritedSchemaTitlePolicy({ source, plan, models })
+  const applicabilityPolicyVersion = renderingCueReviewFingerprint || reasoningInvocation ? RL_REQUIREMENT_APPLICABILITY_RENDERING_CUE_VERSION : schemaTitleReviewFingerprint || inheritsTitlePolicy ? RL_REQUIREMENT_APPLICABILITY_TITLE_VERSION : RL_REQUIREMENT_APPLICABILITY_VERSION
+  const visibleQuotations = Boolean(schemaTitleReviewFingerprint || renderingCueReviewFingerprint || reasoningReviewFingerprint || (freshSelectedNativeReview && [NATIVE_EXPRESSION_VISIBLE_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_SPACING_PROFILE_VERSION, NATIVE_EXPRESSION_ANSWER_SUMMARY_PROFILE_VERSION, NATIVE_EXPRESSION_LABELLED_QUOTE_PROFILE_VERSION, NATIVE_EXPRESSION_QUOTE_LEAD_IN_PROFILE_VERSION, NATIVE_EXPRESSION_CONTEXTUAL_CITATION_PROFILE_VERSION, NATIVE_EXPRESSION_EVIDENCE_LOCATION_PROFILE_VERSION].includes(source.outputSnapshot?.expressionProfileVersion)))
+  const needsBaseline = Boolean(approvedMeaningReviewFingerprint || applicabilityReview || freshSelectedNativeReview)
+  const renderedOutline = Boolean(outlineReviewFingerprint || navigationReview || needsBaseline)
+  const plainRenderedSurface = Boolean(requestedPlainFingerprint || navigationReview || needsBaseline)
+  const renderAuditProjection = Boolean(auditViewReviewFingerprint || requestedPlainFingerprint || freshSelectedNativeReview)
+  const renderedSurface = Boolean(requestedPlainFingerprint || (freshSelectedNativeReview && !requestedReviewFingerprint))
+  if (selectedOutputReviewFingerprint || auditViewReviewFingerprint || requestedPlainFingerprint || freshSelectedNativeReview) {
+    const selectedOutputContract = buildOutcomeSelectedOutputReviewContract({ plan, projection: nativeProjection })
+    const selectedOutputDocuments = await loadOutcomeSelectedOutputReviewDocuments({ contract: selectedOutputContract,
+      loadPackContent: deps.loadPackContent || loadOutcomeKnowledgePackVersionContent })
+    selectedReview = { selectedOutputContract, selectedOutputDocuments }
+    review.contextVersion = SELECTED_OUTPUT_RL_CONTEXT_VERSION
+    review.styleKey = 'selected-output-expression-review'
+    review.label = selectedOutputContract.outputTypeKey
+  }
+  if (needsBaseline) {
+    approvedMeaningBaseline = await loadOutcomeApprovedMeaningBaseline({ plan, sourceStageExecution: source,
+      projection: nativeProjection, models })
+    review.contextVersion = APPROVED_MEANING_RL_CONTEXT_VERSION
+  }
   if (review.commercial) assertCommercialOutputContract(source.outputSnapshot.outputContract, { plan })
   if (latestRl) {
     if (latestRl.status === SUCCESS) {
-      if (latestRl.predecessorStageExecutionId !== source.stageExecutionId
-        || lower(latestRl.predecessorAttemptFingerprint) !== lower(source.attemptFingerprint)) throw historyInvalid('existingAttempt')
+      if (latestRl.executionIdentity?.rlTransportReview) {
+        const prior = await execQuery(models.OutcomeQualityStageExecution.findOne({
+          runtimeInstanceId, planId: plan.planId, ...stageScope(requestBinding),
+          stageExecutionId: latestRl.executionIdentity.rlTransportReview.failedStageExecutionId,
+        }))
+        await verifyRlTransportReviewRecords({ receipt: latestRl.executionIdentity.rlTransportReview, latest: prior,
+          source, plan, identity: latestRl.executionIdentity, models })
+        if (requestedReviewFingerprint && requestedReviewFingerprint !== prior.attemptFingerprint) throw historyInvalid('transportReview')
+      } else {
+        const revisedNativeSource = NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(source.outputSnapshot?.expressionProfileVersion)
+          && latestRl.outputSnapshot?.overallStatus === 'PASS'
+          && hashOutcomeQualityStageValue(latestRl.outputSnapshot) === latestRl.outputFingerprint
+          && latestRl.inputSnapshot?.sourceStage?.stageExecutionId === source.stageExecutionId
+          && latestRl.inputSnapshot.sourceStage.attemptFingerprint === source.attemptFingerprint
+          && latestRl.inputSnapshot.sourceStage.outputFingerprint === source.outputFingerprint
+          && latestRl.outputSnapshot?.candidateStageExecutionId === source.stageExecutionId
+          && latestRl.outputSnapshot.candidateOutputFingerprint === source.outputFingerprint
+        if (!revisedNativeSource && (latestRl.predecessorStageExecutionId !== source.stageExecutionId
+          || lower(latestRl.predecessorAttemptFingerprint) !== lower(source.attemptFingerprint))) throw historyInvalid('existingAttempt')
+      }
       return { idempotent: true, grr: {
         executionId: text(latestRl.executionIdentity?.grrExecutionId),
         runtimeArtifactId: text(latestRl.executionIdentity?.grrRuntimeArtifactId),
       }, stage: serializeOutcomeQualityStageExecution(latestRl) }
     }
-    if (latestRl.failure?.failureCode !== 'RENDERED_EXPRESSION_RL_REQUIRED_CHANGE'
+    if (requestedReviewFingerprint) {
+      if (requestedReviewFingerprint !== latestRl.attemptFingerprint) throw historyInvalid('transportReview')
+      const artifact = await execQuery(models.GovernedRuntimeArtifact.findOne({
+        tenantId: plan.tenantId, customerId: plan.customerId, runtimeInstanceId,
+        executionId: latestRl.executionIdentity?.grrExecutionId,
+        runtimeArtifactId: latestRl.executionIdentity?.grrRuntimeArtifactId, status: 'GENERATED',
+      }))
+      rlTransportReview = buildRlTransportReviewReceipt({ latest: latestRl, source, artifact,
+        ...(selectedReview ? { selectedContractFingerprint: hashOutcomeQualityStageValue(selectedReview.selectedOutputContract) } : {}),
+        ...(auditViewReviewFingerprint || requestedPlainFingerprint ? { auditProjectionReceiptHash: hashOutcomeQualityStageValue(buildOutcomeRlAuditOmissionReceipt(nativeProjection,
+          requestedPlainFingerprint ? { version: RL_RENDER_AUDIT_RECIPE_PROJECTION_VERSION,
+            nativeExpression: source.inputSnapshot?.evidenceToMeaning?.nativeStageOutput?.expression } : {})) } : {}),
+        ...(requestedPlainFingerprint ? { plainRenderedSurface: true } : {}),
+        ...(approvedMeaningReviewFingerprint || applicabilityReviewFingerprint || schemaTitleReviewFingerprint || renderingCueReviewFingerprint || reasoningReviewFingerprint ? { approvedMeaningBaselineHash: hashOutcomeApprovedMeaningBaseline(approvedMeaningBaseline) } : {}),
+        ...(applicabilityReviewFingerprint || schemaTitleReviewFingerprint || renderingCueReviewFingerprint || reasoningReviewFingerprint ? { approvedMeaningBaselineReceiptHash: projectOutcomeRlRequirementApplicabilityReceipt(approvedMeaningBaseline).approvedMeaningBaselineReceiptHash } : {}),
+        ...(schemaTitleReviewFingerprint ? { schemaTitleReview: true } : {}),
+        ...(renderingCueReviewFingerprint ? { renderingCueReview: true } : {}),
+        ...(reasoningReviewFingerprint ? { reasoningReview: true } : {}),
+        ...(outlineReviewFingerprint ? { rendererFactsHash: hashOutcomeRlRendererFacts(buildOutcomeRlRendererFacts(
+          buildOutcomeRlRenderedSurfaceCandidate(projectOutcomeRenderedExpressionRlCandidate(source, nativeProjection),
+            { profileVersion: source.outputSnapshot.expressionProfileVersion, projection: nativeProjection }))) } : {}) })
+      await verifyRlTransportReviewRecords({ receipt: rlTransportReview, latest: latestRl, source, plan, models })
+    } else if (latestRl.failure?.failureCode !== 'RENDERED_EXPRESSION_RL_REQUIRED_CHANGE'
       || source.outputSnapshot?.revisionScope !== 'EXPRESSION_ONLY'
       || source.outputSnapshot?.remediationSourceStageExecutionId !== latestRl.stageExecutionId
       || lower(source.outputSnapshot?.remediationSourceAttemptFingerprint) !== lower(latestRl.attemptFingerprint)) {
@@ -470,10 +599,26 @@ export const executeOutcomeRenderedExpressionRl = async ({
     sourceAttemptFingerprint: source.attemptFingerprint,
     sourceOutputFingerprint: source.outputFingerprint,
     providerContextVersion: review.contextVersion,
+    ...(renderAuditProjection ? { renderAuditProjectionVersion: outcomeRlAuditProjectionVersionForSource(source) } : {}),
+    ...(renderedSurface ? { renderedSurfaceProjectionVersion: outcomeRlSurfaceProjectionVersionForSource(source) } : {}),
+    ...(plainRenderedSurface ? { plainRenderedSurfaceVersion: 'rl-plain-rendered-customer-surface.v1' } : {}),
+    ...(renderedOutline ? { renderedOutlineVersion: 'rl-plain-rendered-outline.v1' } : {}),
+    ...(approvedMeaningBaseline ? { approvedMeaningBaselineHash: hashOutcomeApprovedMeaningBaseline(approvedMeaningBaseline) } : {}),
+    ...(applicabilityReview ? { requirementApplicabilityReview: projectOutcomeRlRequirementApplicabilityReceipt(approvedMeaningBaseline, { version: applicabilityPolicyVersion }) } : {}),
+    ...(visibleQuotations ? { visibleQuotationViewVersion: 'rl-visible-quotation-view.v1' } : {}),
+    ...(reasoningInvocation ? { reasoningInvocation: { invocationProfile: projectOutcomeRlReasoningInvocationProfile(), invocationProfileHash: hashOutcomeRlReasoningInvocationProfile(projectOutcomeRlReasoningInvocationProfile()) } } : {}),
+    ...(rlTransportReview ? { rlTransportReview } : {}),
   })
   const createGrr = deps.createGovernedReasoningExecution || createGovernedReasoningExecution
   const createStage = deps.createOutcomeQualityStageExecution || createOutcomeQualityStageExecution
   const startedAt = new Date().toISOString()
+  if (rlTransportReview) {
+    const existingReview = await execQuery(models.GovernedReasoningExecution.findOne({
+      tenantId: plan.tenantId, customerId: plan.customerId, runtimeInstanceId,
+      idempotencyKey: `RENDERED_EXPRESSION_RL:${plan.planId}:v${plan.planVersion}:${bindingFingerprint.slice(0, 24)}`,
+    }))
+    if (existingReview) throw historyInvalid('transportReviewAlreadySubmitted')
+  }
   let grr
   try {
     grr = await createGrr({
@@ -490,10 +635,20 @@ export const executeOutcomeRenderedExpressionRl = async ({
       },
       deps: {
         executionMode: 'LIVE_TEST',
-        providerAdapter,
+        providerAdapter: rlTransportReview || selectedReview || NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(source.outputSnapshot?.expressionProfileVersion)
+          ? input => providerAdapter({ ...input, readableCandidate: true,
+            ...(renderAuditProjection ? { renderAuditProjection: true } : {}),
+            ...(renderedSurface ? { renderedSurface: true } : {}),
+            ...(plainRenderedSurface ? { plainRenderedSurface: true } : {}),
+            ...(renderedOutline ? { renderedOutline: true } : {}),
+            ...(applicabilityReview ? { applicabilityReview: true, applicabilityPolicyVersion } : {}),
+            ...(visibleQuotations ? { visibleQuotations: true } : {}),
+            ...(reasoningInvocation ? { reasoningReview: true, onProviderReceipt: captureRlReasoningResponse } : {}) }) : providerAdapter,
         providerDescriptor,
-        providerInput: buildOutcomeRenderedExpressionRlProviderInput(source),
-        resolveKnowledgeBinding: async () => buildOutcomeRenderedExpressionRlKnowledgeFacade({ plan, binding, source }),
+        providerInput: buildOutcomeRenderedExpressionRlProviderInput(source, { selectedOutputReview: Boolean(selectedReview),
+          selectedOutputTypeKey: selectedReview?.selectedOutputContract.outputTypeKey }),
+        resolveKnowledgeBinding: async () => buildOutcomeRenderedExpressionRlKnowledgeFacade({ plan, binding, source,
+          selectedOutputReview: Boolean(selectedReview) }),
         buildProviderSafeContext: async ({ boundarySelection, ...args }) => buildOutcomeRenderedExpressionRlProviderSafeContext({
           ...args,
           methodDocument: await loadOutcomeMethodDocument({
@@ -502,7 +657,17 @@ export const executeOutcomeRenderedExpressionRl = async ({
           }),
           knowledgeSelection: boundarySelection,
           sourceStageExecution: source,
+          evidenceToMeaning: plan.payload.evidenceToMeaning ? readRuntimeEvidenceToMeaningProviderProjection(plan) : null,
           targetStageKey: OUTCOME_QUALITY_STAGES.RENDERED_EXPRESSION_RL,
+          renderAuditProjection,
+          renderedSurface,
+          renderedOutline,
+          applicabilityReview,
+          applicabilityPolicyVersion,
+          visibleQuotations,
+          reasoningReview: reasoningInvocation,
+          ...(approvedMeaningBaseline ? { approvedMeaningBaseline } : {}),
+          ...selectedReview,
           ...(review.commercial ? { outputContractDocuments: await loadCommercialReviewDocuments({
             contract: source.outputSnapshot.outputContract,
             loadPackContent: deps.loadPackContent || loadOutcomeKnowledgePackVersionContent,
@@ -523,6 +688,7 @@ export const executeOutcomeRenderedExpressionRl = async ({
       latestRl, providerDescriptor, retryable: RETRYABLE_PROVIDER_REASONS.has(reason), runtimeInstanceId,
       runtimeVersion, source, stageDeps: deps.stageDeps || {}, startedAt,
       requestBinding, scopes,
+      rlTransportReview,
     })
     return { idempotent: failure.idempotent, grr: null, stage: failure.execution }
   }
@@ -543,6 +709,7 @@ export const executeOutcomeRenderedExpressionRl = async ({
       latestRl, plan, providerDescriptor, retryable: false, runtimeInstanceId, runtimeVersion, source,
       stageDeps: deps.stageDeps || {}, startedAt,
       requestBinding, scopes,
+      rlTransportReview,
     })
     return { idempotent: failure.idempotent, grr: { executionId: grrExecutionId, runtimeArtifactId: grrRuntimeArtifactId }, stage: failure.execution }
   }
@@ -551,6 +718,7 @@ export const executeOutcomeRenderedExpressionRl = async ({
     actorUserId,
     expectedPlanFingerprint,
     executionIdentity: {
+      ...(rlTransportReview ? { rlTransportReview } : {}),
       executionMode: 'LIVE_TEST',
       providerKey: 'openai',
       providerConfigurationVersion: OUTCOME_RENDERED_EXPRESSION_RL_PROVIDER_CONFIG_VERSION,

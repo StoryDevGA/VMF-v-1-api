@@ -57,7 +57,7 @@ describe('controlled replay disabled in-process route handler chain', () => {
   test.each(['BUILD_EVIDENCE_PACK', 'REFRESH_EVIDENCE_PACK'])('%s returns409 after permission and before admission/effects', async actionKey => {
     const res = await dispatch({ ...base(), controlledReplay: selector() }, actionKey)
     expect(res.statusCode).toBe(409)
-    expect(res.body.error.details.reason).toBe('CONTROLLED_REPLAY_NOT_ACTIVATED')
+    expect(res.body.error.details.reason).toBe('RESEARCH_EXECUTION_RETIRED')
     expect(permission).toHaveBeenCalledWith(expect.objectContaining({ actorUserId: actor, permission: 'VMF_UPDATE' }))
     expectNoEffects()
   })
@@ -96,7 +96,7 @@ describe('controlled replay disabled in-process route handler chain', () => {
     const payload = { ...base(), controlledReplay: value }
     await expect(executeRuntimeAction({ actionKey: 'BUILD_EVIDENCE_PACK', runtimeInstanceId: id,
       actorUserId: actor, scopes: {}, payload })).rejects.toMatchObject({ status: 409,
-      details: { reason: 'CONTROLLED_REPLAY_NOT_ACTIVATED' } })
+      details: { reason: 'RESEARCH_EXECUTION_RETIRED' } })
     await expect(lookupAcquisitionRequest({ payload })).rejects.toMatchObject({ status: 409,
       details: { reason: 'CONTROLLED_REPLAY_NOT_ACTIVATED' } })
     expect(() => acquisitionRequestFingerprint({ payload, actionKey: 'BUILD_EVIDENCE_PACK', actorUserId: actor }))

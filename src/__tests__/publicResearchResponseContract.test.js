@@ -10,7 +10,6 @@ import { configurationPurpose, researchConfigurationHash, hashProviderFreeSearch
   PROVIDER_FREE_SEARCH_PLANNER_VERSION } from '../services/researchConfigurationContract.js'
 import { buildWebsiteDiscoveryEvidenceFromDecodedHtml } from '../services/discoveryIntelligenceService.js'
 import { sourceEvidenceHash, assertSourceEvidenceMetadataPairs } from '../services/sourceEvidenceContract.js'
-import { executeTavilySearchTransport } from '../services/publicResearchTransportService.js'
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/syntheticPublicResearchResponses.json', import.meta.url), 'utf8'))
 const originalFixture = JSON.parse(readFileSync(new URL('./fixtures/controlledWebsiteCapture.json', import.meta.url), 'utf8'))
@@ -32,16 +31,14 @@ const nativeTavilyTransport = change => {
   return { transportOutcome: 'COMPLETE', httpStatus: 200, responseText: JSON.stringify(body) }
 }
 
-test.each(['EXACT', 'LEADING_APPROVED_SITE_OPERATOR_REMOVED'])('native Tavily v2 records %s without rewriting the request', async normalization => {
+test.each(['EXACT', 'LEADING_APPROVED_SITE_OPERATOR_REMOVED'])('native Tavily v2 records %s without rewriting the request', normalization => {
   const request = nativeTavilyRequest(), before = clone(request), prepared = prepareTavilySearchRequest(request)
   const response = nativeTavilyTransport(body => {
     if (normalization !== 'EXACT') body.query = 'workflow monitoring'
   })
-  const send = jest.fn(async () => new Response(response.responseText))
-  const transport = await executeTavilySearchTransport(request, { mode: 'OFFLINE', send })
-  const result = adaptTavilySearchTransportResponse({ request, transport })
-  expect(send).toHaveBeenCalledTimes(1)
-  expect(JSON.parse(send.mock.calls[0][1].body)).toEqual(prepared.body)
+  const recordedResponse = clone(response)
+  // Recorded-response parsing remains maintained after the executor is retired.
+  const result = adaptTavilySearchTransportResponse({ request, transport: response })
   expect(prepared.body).toMatchObject({ query: 'site:controlled-capture.example workflow monitoring',
     include_domains: ['controlled-capture.example'], include_domains_mode: 'restrict', max_results: 4 })
   expect(result).toMatchObject({ status: 'SUCCESS', classification: 'DISCOVERY_ONLY', queryBinding: {
@@ -51,7 +48,7 @@ test.each(['EXACT', 'LEADING_APPROVED_SITE_OPERATOR_REMOVED'])('native Tavily v2
   expect(result).not.toHaveProperty('evidenceObjects')
   expect(result.qualifications).toContain('SEARCH_METADATA_NOT_ORIGINAL_EVIDENCE')
   expect(request).toEqual(before)
-  expect(transport.responseText).toBe(response.responseText)
+  expect(response).toEqual(recordedResponse)
 })
 
 test.each(['workflow', 'monitoring workflow', 'Workflow monitoring', 'workflow  monitoring',

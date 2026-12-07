@@ -127,3 +127,79 @@ export const decodeOutcomeArlContext = (wire, { expectedBytes } = {}) => {
   if (used.size !== wire.values.length || result.size !== expectedBytes || hash(result.value) !== wire.contextHash) fail()
   return result.value
 }
+
+const keyTableSafeKey = key => typeof key === 'string' && !['__proto__', 'prototype', 'constructor'].includes(key)
+
+// Optional second-layer encoding for an already validated dictionary envelope.
+// It replaces repeated property names, while preserving values and key order.
+export const encodeOutcomeContextKeys = value => {
+  const keys = [], indexes = new Map()
+  const encode = (item, depth = 0) => {
+    if (depth > 64) fail()
+    if (Array.isArray(item)) return [1, ...item.map(child => encode(child, depth + 1))]
+    if (plain(item)) {
+      const entries = [0]
+      for (const [key, child] of Object.entries(item)) {
+        if (!keyTableSafeKey(key)) fail()
+        if (!indexes.has(key)) {
+          if (keys.length >= 4096) fail()
+          indexes.set(key, keys.length)
+          keys.push(key)
+        }
+        entries.push(indexes.get(key), encode(child, depth + 1))
+      }
+      return entries
+    }
+    if (item !== null && !['string', 'number', 'boolean'].includes(typeof item)
+      || typeof item === 'number' && !Number.isFinite(item)) fail()
+    return item
+  }
+  const tree = encode(value)
+  const result = { keys, tree }
+  if (JSON.stringify(decodeOutcomeContextKeys(result, { expectedBytes: bytes(value) })) !== JSON.stringify(value)) fail()
+  return result
+}
+
+export const decodeOutcomeContextKeys = (envelope, { expectedBytes } = {}) => {
+  if (!plain(envelope) || Object.keys(envelope).sort().join(',') !== 'keys,tree'
+    || !Array.isArray(envelope.keys) || envelope.keys.length > 4096
+    || new Set(envelope.keys).size !== envelope.keys.length || !envelope.keys.every(keyTableSafeKey)
+    || !Number.isSafeInteger(expectedBytes) || expectedBytes < 1) fail()
+  const used = new Set()
+  let visited = 0
+  const bounded = size => {
+    if (!Number.isSafeInteger(size) || size > expectedBytes || visited > expectedBytes) fail()
+    return size
+  }
+  const decode = (item, depth = 0) => {
+    if (depth > 64 || ++visited > expectedBytes) fail()
+    if (Array.isArray(item)) {
+      if (item[0] !== 0 && item[0] !== 1) fail()
+      const object = item[0] === 0
+      if (object && item.length % 2 !== 1) fail()
+      const entries = [], objectKeys = new Set()
+      let size = 2
+      for (let index = 1; index < item.length; index += object ? 2 : 1) {
+        let key
+        if (object) {
+          const keyIndex = item[index]
+          if (!Number.isSafeInteger(keyIndex) || keyIndex < 0 || keyIndex >= envelope.keys.length
+            || objectKeys.has(keyIndex)) fail()
+          objectKeys.add(keyIndex)
+          used.add(keyIndex)
+          key = envelope.keys[keyIndex]
+        }
+        const child = decode(item[index + (object ? 1 : 0)], depth + 1)
+        size = bounded(size + child.size + (entries.length ? 1 : 0) + (object ? bytes(key) + 1 : 0))
+        entries.push(object ? [key, child.value] : child.value)
+      }
+      return { value: Object.freeze(object ? Object.fromEntries(entries) : entries), size }
+    }
+    if (item !== null && !['string', 'number', 'boolean'].includes(typeof item)
+      || typeof item === 'number' && !Number.isFinite(item)) fail()
+    return { value: item, size: bounded(bytes(item)) }
+  }
+  const result = decode(envelope.tree)
+  if (used.size !== envelope.keys.length || result.size !== expectedBytes || bytes(result.value) !== expectedBytes) fail()
+  return result.value
+}

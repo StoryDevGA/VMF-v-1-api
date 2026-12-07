@@ -3,6 +3,8 @@ import { OUTCOME_ARL_MEANING_REVIEW_PROVIDER_CONFIG_VERSIONS as configs } from '
 
 export const ARL_REQUEST_MAX_BYTES = 160000
 export const ARL_REQUEST_SAFETY_MARGIN_BYTES = 1000
+export const AUTHORED_NATIVE_ARL_TRANSPORT_VERSION = 'arl-native-source-review.v3'
+export const NATIVE_CITATION_RECONCILIATION_TRANSPORT_VERSION = 'arl-native-source-review.v4'
 const hash = /^[a-f0-9]{64}$/
 const keys = ['payloadBytes', 'payloadSha256', 'contextBytes', 'contextHash', 'transportVersion', 'maxBytes', 'safetyMarginBytes']
 
@@ -10,7 +12,7 @@ export const assertOutcomeArlTransportReceipt = (value, { succeeded = false } = 
   if (!value || Object.keys(value).sort().join(',') !== [...keys].sort().join(',')
     || !['payloadBytes', 'contextBytes'].every(key => Number.isSafeInteger(value[key]) && value[key] > 0)
     || !hash.test(value.payloadSha256) || !hash.test(value.contextHash)
-    || !['arl-context-values.v3', 'unencoded-context.v1'].includes(value.transportVersion)
+    || !['arl-context-values.v3', 'unencoded-context.v1', 'arl-native-source-review.v1', 'arl-native-source-review.v2', AUTHORED_NATIVE_ARL_TRANSPORT_VERSION, NATIVE_CITATION_RECONCILIATION_TRANSPORT_VERSION].includes(value.transportVersion)
     || value.maxBytes !== ARL_REQUEST_MAX_BYTES || value.safetyMarginBytes !== ARL_REQUEST_SAFETY_MARGIN_BYTES
     || (succeeded && value.payloadBytes > value.maxBytes - value.safetyMarginBytes)) {
     throw new TypeError('ARL transport receipt is invalid.')

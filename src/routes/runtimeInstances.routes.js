@@ -43,6 +43,8 @@ import { readReviewCompletion, recordReviewCompletion, readPublishedDispositionR
   readSupplementalFindingReview, recordSupplementalFinding, readRuntimeProductAuthority, recordRuntimeProductAuthority,
   readEvidenceSnapshotRecovery, recordEvidenceSnapshotRecovery } from '../controllers/reviewCompletion.controller.js'
 import { readAcquisitionRuns, readAcquisitionRun, readResearchConfiguration, writeResearchConfiguration, cancelRecordedAcquisitionRun } from '../controllers/acquisitionRun.controller.js'
+import { createWebResearchRun, readWebResearchRuns } from '../controllers/webResearchRun.controller.js'
+import { validateWebResearchQuery, validateWebResearchStart } from '../validators/webResearchRun.validator.js'
 import { getRuntimeStateSourceSummary, getRuntimeStateEvidenceInventory, getRuntimeStateDiscoveryHealth, getRuntimeStateLockBasis, getRuntimeStateContradictionHistory, getRuntimeStateFindings } from '../controllers/runtimeInstance.controller.js'
 import { validateContradictionHistoryQuery } from '../validators/contradictionHistory.validator.js'
 import { validateIntelligenceFindingQuery } from '../validators/intelligenceFinding.validator.js'
@@ -263,6 +265,9 @@ router.post('/:runtimeInstanceId/synthetic-test-disposition', validateRuntimeIns
 router.get('/:runtimeInstanceId/synthetic-test-completion', validateRuntimeInstanceId, validateReviewCompletionScope, readSyntheticTestCompletion)
 router.post('/:runtimeInstanceId/synthetic-test-completion', validateRuntimeInstanceId, validateReviewCompletionScope, validateReviewCompletionBody, saveSyntheticTestCompletion)
 router.get('/:runtimeInstanceId/acquisition-runs', validateRuntimeInstanceId, validateAcquisitionRunScope, readAcquisitionRuns)
+router.post('/:runtimeInstanceId/web-research-runs', validateRuntimeInstanceId, validateResearchConfigurationScope, validateWebResearchStart, createWebResearchRun)
+router.get('/:runtimeInstanceId/web-research-runs', validateRuntimeInstanceId, validateWebResearchQuery, readWebResearchRuns)
+router.get('/:runtimeInstanceId/web-research-runs/:runId', validateAcquisitionRunParams, validateResearchConfigurationScope, readWebResearchRuns)
 router.get('/:runtimeInstanceId/research-configuration', validateRuntimeInstanceId, validateResearchConfigurationScope, readResearchConfiguration)
 router.put('/:runtimeInstanceId/research-configuration', validateRuntimeInstanceId, validateResearchConfigurationScope, validateResearchConfigurationSave, writeResearchConfiguration)
 router.post('/:runtimeInstanceId/acquisition-runs/:runId/cancel', validateAcquisitionRunParams, validateResearchConfigurationScope, validateAcquisitionCancellation, cancelRecordedAcquisitionRun)

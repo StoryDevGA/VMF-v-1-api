@@ -4,7 +4,9 @@ import path from 'path'
 import { execFile } from 'child_process'
 import { fileURLToPath } from 'url'
 import { promisify } from 'util'
-import { afterEach, describe, expect, jest, test } from '@jest/globals'
+import { createHash } from 'node:crypto'
+import { gunzipSync } from 'node:zlib'
+import { afterAll, afterEach, beforeAll, describe, expect, jest, test } from '@jest/globals'
 import mongoose from 'mongoose'
 import RuntimeSupportAsset from '../models/RuntimeSupportAsset.js'
 import {
@@ -30,12 +32,7 @@ const workspaceRoot = path.resolve(apiRoot, '..')
 const seedDir = path.resolve(workspaceRoot, 'docs/seed-data')
 const importScript = path.resolve(apiRoot, 'src/scripts/importFrameworkSeed.js')
 const r3SeedDir = path.resolve(seedDir, 'vmf-v3-1-1-rkm-r3-action-alignment')
-const v312SeedDir = path.resolve(workspaceRoot, '.tmp/ss-013-source')
-const v312AmendedSeedDir = path.resolve(workspaceRoot, '.tmp/ss-013-amended-source')
-const v316SeedDir = path.resolve(
-  workspaceRoot,
-  '.tmp/ss-020-v3-1-6-drive-source-2026-09-07/zip-extract/vmf_framework_seed_pack_v3-1-6_excluding_deal_analysis_schema_faithful',
-)
+let historicalSeedRoot, v312SeedDir, v312AmendedSeedDir, v316SeedDir
 const executionStatusPathKey = 'framework_state.runtime.execution_status'
 const sectionSkillBindingMatrix = Object.freeze({
   'framework_state.sections.customer_context': 'skill-customer-context-interpreter',
@@ -49,6 +46,54 @@ const sectionSkillBindingMatrix = Object.freeze({
 jest.setTimeout(30_000)
 
 const tempRoots = new Set()
+
+const removeHistoricalSeedRoot = () => {
+  if (!historicalSeedRoot) return
+  const root = historicalSeedRoot
+  historicalSeedRoot = undefined
+  fs.rmSync(root, { recursive: true, force: true })
+}
+
+beforeAll(() => {
+  const compressed = fs.readFileSync(path.join(__dirname, 'fixtures/framework-seed-compatibility/historical-seeds.json.gz'))
+  const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
+  if (sha256(compressed) !== '0c91f57e256b05746805daa6e1425e042546668aff739ddde34f0bd15c05e709') {
+    throw new Error('Historical seed fixture archive changed.')
+  }
+  const fixture = JSON.parse(gunzipSync(compressed).toString('utf8'))
+  const packs = new Set(['v312', 'v312Amended', 'v316']), paths = new Set()
+  if (fixture.format !== 'exact-historical-seed-fixtures.v1' || fixture.files.length !== 888) {
+    throw new Error('Historical seed fixture inventory changed.')
+  }
+  const files = fixture.files.map((entry) => {
+    const key = `${entry.pack}/${entry.path}`
+    if (!packs.has(entry.pack) || typeof entry.path !== 'string' || /[\\:]/.test(entry.path)
+      || entry.path.split('/').some((part) => !part || part === '.' || part === '..') || paths.has(key)) {
+      throw new Error('Historical seed fixture path is invalid.')
+    }
+    paths.add(key)
+    const bytes = Buffer.from(entry.base64, 'base64')
+    if (bytes.length !== entry.bytes || sha256(bytes) !== entry.sha256) throw new Error('Historical seed fixture bytes changed.')
+    return { key, bytes }
+  })
+  historicalSeedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'framework-seed-history-'))
+  try {
+    for (const { key, bytes } of files) {
+      const target = path.resolve(historicalSeedRoot, key)
+      if (!target.startsWith(`${historicalSeedRoot}${path.sep}`)) throw new Error('Historical fixture escaped its test root.')
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(target, bytes, { flag: 'wx' })
+    }
+    v312SeedDir = path.join(historicalSeedRoot, 'v312')
+    v312AmendedSeedDir = path.join(historicalSeedRoot, 'v312Amended')
+    v316SeedDir = path.join(historicalSeedRoot, 'v316')
+  } catch (error) {
+    removeHistoricalSeedRoot()
+    throw error
+  }
+})
+
+afterAll(removeHistoricalSeedRoot)
 
 const createTempRoot = (prefix) => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -102,6 +147,23 @@ describe('Discovery Policy importer boundary', () => {
 
 const findBundleRecords = (bundle, fileName) =>
   bundle.find((step) => String(step.fileName || '').endsWith(fileName))?.records || []
+
+test('runtime support assets preserve real declared skill, agent and policy owners without test-only content', () => {
+  const bundle = loadSeedBundle(path.resolve(seedDir, 'vmf-v3-1-8-rkm'), '3.1.8')
+  const records = bundle.find(entry => entry.label === 'Runtime Support Assets').records
+  expect(new Set(records.map(row => row.ownerType))).toEqual(new Set(['RuntimeSkill', 'RuntimeAgent', 'WorkflowPolicy']))
+  expect(records.find(row => row.assetKey === 'advisor-agent-policy-guidance')).toMatchObject({ ownerType: 'RuntimeAgent', ownerKey: 'advisor-agent' })
+  expect(records.find(row => row.assetKey === 'truth-generation-policy-policy-guidance')).toMatchObject({ ownerType: 'WorkflowPolicy', ownerKey: 'truth-generation-policy' })
+  expect(records.every(row => row.assetType !== 'TEST_ASSET' && row.content && row.contentHash && row.runtimeAccessible)).toBe(true)
+})
+
+test('runtime support assets exclude an owner absent from the package declaration', () => {
+  const fixture = createV320Fixture(), pkg = JSON.parse(fs.readFileSync(fixture.packageFile, 'utf8'))
+  pkg.dependencyLock.references = pkg.dependencyLock.references.filter(ref => !(ref.collectionKey === 'RuntimeAgent' && ref.key === 'advisor-agent'))
+  fs.writeFileSync(fixture.packageFile, JSON.stringify(pkg))
+  const records = loadSeedBundle(fixture.root, '3.2.0').find(entry => entry.label === 'Runtime Support Assets').records
+  expect(records.some(row => row.ownerType === 'RuntimeAgent' && row.ownerKey === 'advisor-agent')).toBe(false)
+})
 
 const validateR3CrossReferences = (mutate) => {
   const bundle = loadR3Bundle()

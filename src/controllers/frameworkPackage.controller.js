@@ -8,6 +8,8 @@ import FrameworkPackage, {
   FRAMEWORK_PACKAGE_VISIBILITY,
 } from '../models/FrameworkPackage.js'
 import RuntimeAgent from '../models/RuntimeAgent.js'
+import RuntimeSupportAsset from '../models/RuntimeSupportAsset.js'
+import { buildRuntimeSupportAssetCopies, readSharedRuntimeSupportAssetOwners } from '../services/runtimeSupportAssetService.js'
 import ValidationRegistry, { VALIDATION_REGISTRY_STATUSES } from '../models/ValidationRegistry.js'
 import WorkflowPolicy, {
   WORKFLOW_POLICY_STATUSES,
@@ -3244,12 +3246,25 @@ export const cloneFrameworkPackage = async (req, res, next) => {
       return sendValidationFailed(res, req, validationDetails)
     }
 
-    const clonedPackage = new FrameworkPackage(clonedPackagePayload)
-    await clonedPackage.save()
-    await populateFrameworkPackage(clonedPackage)
-
-    // Clone audit is provenance evidence only; validation/activation audit events remain the fail-closed governance gates.
-    await governanceAuditService.logSystemEventFromRequest(req, 'PACKAGE_CLONED', {
+    let clonedPackage
+    const session = await mongoose.startSession()
+    try { await session.withTransaction(async () => {
+      const currentSource = await FrameworkPackage.findById(source._id, null, { session })
+      if (!currentSource || generateChecksum(currentSource.toObject({ depopulate: true })) !== generateChecksum(sourceObject)) {
+        throw Object.assign(new Error('The source package changed before cloning.'), { status: 409, code: 'CONFLICT' })
+      }
+      const sourceAssets = await RuntimeSupportAsset.find({ packageKey: source.packageKey, packageVersion: source.version })
+        .session(session).select('+content').lean()
+      const copied = buildRuntimeSupportAssetCopies({ sourcePackage: sourceObject, destinationPackage: clonedPackagePayload,
+        assets: sourceAssets, actorUserId })
+      const shared = await readSharedRuntimeSupportAssetOwners({ frameworkPackage: sourceObject, assets: copied.records, session })
+      if (copied.records.some(asset => asset.ownerType !== 'RuntimeSkill' && !shared.has(`${asset.ownerType}:${asset.ownerKey}`))) {
+        throw Object.assign(new Error('A shared source support asset does not match its locked owner.'), { status: 409, code: 'CONFLICT' })
+      }
+      clonedPackage = new FrameworkPackage(clonedPackagePayload)
+      await clonedPackage.save({ session })
+      if (copied.records.length) await RuntimeSupportAsset.insertMany(copied.records, { session, ordered: true })
+      const cloneAudit = await governanceAuditService.logSystemEventFromRequest(req, 'PACKAGE_CLONED', {
       resourceType: auditService.RESOURCE_TYPES.FrameworkPackage,
       resourceId: clonedPackage._id,
       scope: {
@@ -3273,9 +3288,13 @@ export const cloneFrameworkPackage = async (req, res, next) => {
         status: clonedPackage.status,
         derivedFromPackageId: clonedPackage.derivedFromPackageId,
         reasoningArtefacts: clonedPackage.reasoningArtefacts,
+        supportAssets: { copiedCount: copied.records.length, manifestHash: copied.manifestHash, excluded: copied.excluded },
         ...(clonedPackage.discoveryPolicy === undefined ? {} : { discoveryPolicy: cloneAuditValue(clonedPackage.discoveryPolicy) }),
       },
-    })
+      }, { session, throwOnError: true })
+      if (!cloneAudit?._id) throw Object.assign(new Error('Package clone audit is unavailable.'), { status: 503, code: 'SERVICE_UNAVAILABLE' })
+    }) } finally { await session.endSession() }
+    await populateFrameworkPackage(clonedPackage)
 
     return res.status(201).json({
       data: serializeFrameworkPackage(clonedPackage, {

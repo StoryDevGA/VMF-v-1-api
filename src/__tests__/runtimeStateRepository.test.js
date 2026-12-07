@@ -17,7 +17,7 @@ import { ingestUploadedDocumentDiscoveryEvidence } from '../services/discoveryIn
 import { createRuntimeStateLegacySourceRowSet } from '../services/runtimeStateLegacyMapper.js'
 import { serializeRuntimeStateLegacyDomains } from '../services/runtimeStateCanonicalSerializer.js'
 import { snapshotHash } from '../utils/outcomeEvidenceSnapshot.js'
-import { contradictionReviewRequestHash, getDiscoveryContradictionReview } from '../services/discoveryContradictionReviewService.js'
+import { contradictionReviewRequestHash, getDiscoveryContradictionReview, getUnresolvedDiscoveryContradictions } from '../services/discoveryContradictionReviewService.js'
 import { postLockSubmissionId, postLockRequestDigest, postLockSourceHash } from '../services/postLockEvidenceIntakeContract.js'
 import { postLockImpactPayloadHash, postLockImpactDecisionId, postLockImpactDecisionHash } from '../services/postLockImpactDecisionContract.js'
 import { buildPostLockSuccessorCandidatePlan } from '../services/postLockSuccessorAdmissionContract.js'
@@ -2708,6 +2708,76 @@ const metadataDescriptor = (native = { customerId: '1'.repeat(24), tenantId: '2'
     operation: 'CONTROLLED_HTML_REPLAY_CAPTURE', adapter: 'controlled-html-replay-v1', bindingId: binding.bindingId,
     bindingVersion: 1, bindingDigest: storedControlledReplayBindingDigest(binding), ...fixture } }
 }
+
+describe('original contradiction basis in bounded Outcome handoff', () => {
+  let basisSpy
+  afterEach(() => basisSpy?.mockRestore())
+  const install = () => {
+    const candidate = { contradictionId: 'unit-title-description', domain: 'Company', severity: 'MEDIUM',
+      basis: 'Unit title and description comparison.', evidenceObjectIds: ['fact-a', 'fact-b'] }
+    const runtime = makeControl({ stateVersion: 'rsv2:11111111-1111-4111-8111-111111111111',
+      updatedAt: '2026-11-27T12:00:00.000Z' })
+    const original = candidate.evidenceObjectIds.map((evidenceObjectId, index) => ({ evidenceObjectId,
+      sourceId: 'source-1', extractedFact: index ? 'The organisation registers information.' : 'Organisation title.',
+      reviewStatus: 'ACCEPTED', validationStatus: 'VALIDATED', lineageRef: 'lineage:' + evidenceObjectId }))
+    const epoch = '22222222-2222-4222-8222-222222222222'
+    const pair = getDiscoveryContradictionReview(candidate, original, [], RUNTIME_ID, epoch)
+    const review = { contractVersion: 'discovery-contradiction-review-v1', reviewId: 'unit-native-review',
+      runtimeInstanceId: RUNTIME_ID, contradictionId: candidate.contradictionId, evidencePairHash: pair.evidencePairHash,
+      disposition: 'NOT_CONTRADICTORY', rationale: 'These unit statements do not assert opposing propositions.',
+      reviewEpoch: epoch, reviewedBy: CUSTOMER_ID, reviewedAt: runtime.updatedAt }
+    runtime.framework_state = { evidence_pack: { contradictionReviewEpoch: epoch, contradictionReviews: [review],
+      discoveryHealth: { contradictionCandidates: [candidate], readiness: { contradictionCount: 1 } } } }
+    const rows = original.map(item => ({ ...item, sourceType: 'WEBSITE', customerId: CUSTOMER_ID, tenantId: TENANT_ID,
+      runtimeInstanceId: RUNTIME_ID, runtimeInstanceKey: runtime.runtimeInstanceKey, current: true,
+      stateVersion: runtime.stateVersion, sourceStateVersion: runtime.stateVersion }))
+    const basis = { version: 1, scope: { runtimeInstanceId: RUNTIME_ID, runtimeInstanceKey: runtime.runtimeInstanceKey,
+      customerId: CUSTOMER_ID, tenantId: TENANT_ID, stateVersion: runtime.stateVersion }, updatedAt: runtime.updatedAt,
+      candidates: [candidate], reviews: [review], reviewEpoch: epoch, evidence: original,
+      sources: [{ sourceId: 'source-1', sourceType: 'WEBSITE' }] }
+    getRuntimeInstance.mockResolvedValue(runtime)
+    collections.set(RUNTIME_STATE_V2_COLLECTIONS.EVIDENCE_OBJECTS, { find: jest.fn((_filter, { projection }) =>
+      makeCursor(rows.map(row => projectRendererRow(row, projection)))) })
+    basisSpy = jest.spyOn(mongoose.model('RuntimeInstance'), 'aggregate').mockImplementation(pipeline => {
+      expect(String(pipeline[0].$match._id)).toBe(RUNTIME_ID)
+      expect(pipeline[0].$match.stateVersion).toBe(runtime.stateVersion)
+      expect(pipeline[0].$match.updatedAt).toEqual(new Date(runtime.updatedAt))
+      expect(pipeline[1].$limit).toBe(2)
+      return { session: () => ({ option: options => {
+        expect(options.maxTimeMS).toBe(2000)
+        return Promise.resolve([{ ...basis, candidates: structuredClone(basis.candidates), reviews: structuredClone(basis.reviews) }])
+      } }) }
+    })
+    resolveFrameworkOutcomeStudioHandoff.mockImplementation(async ({ runtimeInstance }) => ({ handoff: { status: 'READY',
+      evidenceReadiness: { unresolvedContradictionCount: getUnresolvedDiscoveryContradictions(
+        runtimeInstance.framework_state.evidence_pack, RUNTIME_ID).length } } }))
+    return { runtime, original, rows, basis, review }
+  }
+  test('handoff honours a current original-basis dismissal without hashing registry enrichment', async () => {
+    const f = install(), before = JSON.stringify(f)
+    const result = await getRuntimeStateOutcomeHandoffReadiness({ scopes: SCOPES, runtimeInstanceId: RUNTIME_ID })
+    expect(result.handoff.evidenceReadiness.unresolvedContradictionCount).toBe(0)
+    const passed = resolveFrameworkOutcomeStudioHandoff.mock.calls[0][0].runtimeInstance.framework_state.evidence_pack
+    expect(getDiscoveryContradictionReview(passed.discoveryHealth.contradictionCandidates[0], passed.evidenceObjects,
+      passed.contradictionReviews, RUNTIME_ID, passed.contradictionReviewEpoch).evidencePairHash).toBe(f.review.evidencePairHash)
+    expect(basisSpy).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(f)).toBe(before)
+  })
+  test.each(['CONFIRMED', 'REOPENED', 'STALE'])('handoff retains the unresolved %s relationship', async disposition => {
+    const f = install()
+    if (disposition === 'STALE') f.review.evidencePairHash = 'sha256:' + 'f'.repeat(64)
+    else f.review.disposition = disposition
+    const result = await getRuntimeStateOutcomeHandoffReadiness({ scopes: SCOPES, runtimeInstanceId: RUNTIME_ID })
+    expect(result.handoff.evidenceReadiness.unresolvedContradictionCount).toBe(1)
+  })
+  test.each(['scope', 'read failure'])('handoff rejects original-basis %s instead of projecting zero', async variant => {
+    const f = install()
+    if (variant === 'scope') f.basis.scope.customerId = '507f1f77bcf86cd799439099'
+    else basisSpy.mockImplementation(() => ({ session: () => ({ option: () => Promise.reject(new Error('Unit basis read failed.')) }) }))
+    await expect(getRuntimeStateOutcomeHandoffReadiness({ scopes: SCOPES, runtimeInstanceId: RUNTIME_ID })).rejects.toThrow()
+    expect(resolveFrameworkOutcomeStudioHandoff).not.toHaveBeenCalled()
+  })
+})
 
 describe('inherited contradiction source ownership', () => {
   let basisSpy

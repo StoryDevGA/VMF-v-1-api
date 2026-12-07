@@ -3,6 +3,7 @@ import { assertOutcomeEvidenceInventory } from '../utils/outcomeEvidenceSnapshot
 import { assertOutcomeSelectedTargetSelection } from './outcomeSelectedTargetService.js'
 import { isEvidenceToDraftV2, enrichDraftClaim, draftClaimDeficits, buildDraftSectionLedger,
   buildDraftInventoryDisposition } from './outcomeEvidenceToDraftContractService.js'
+import { buildNativeSourceDraft, isExecutableDraftSection, NATIVE_SOURCE_MODE } from './outcomeNativeSourceAssertionContract.js'
 
 export const EVIDENCE_TO_MEANING_CONTRACT_VERSION = 'evidence-to-meaning.v1'
 const text = (value) => typeof value === 'string' ? value.trim() : ''
@@ -177,6 +178,7 @@ export const compileEvidenceToMeaningContract = (rawInput) => {
   const errors = []
   let claims = []
   let sections = []
+  let nativeDraft = null
   try {
     input = normalizeInput(rawInput)
     if (v2 && !input.sourceSnapshot.inventoryReceipt) invalid('sourceSnapshot.INVENTORY_RECEIPT_REQUIRED')
@@ -209,6 +211,11 @@ export const compileEvidenceToMeaningContract = (rawInput) => {
       || !equal((composition.outputBinding.optionalSections || []).map(sectionKey), target.targetSections.optional.map((item) => item.targetSectionKey))) invalid('selectedTarget.outputBinding')
     const evidence = uniqueRecords(sourceSnapshot.evidenceObjects, (item) => text(item.evidenceObjectId), 'evidenceObjects', v2)
     const sources = uniqueRecords(sourceSnapshot.sourceRegistry, sourceIdentity, 'sourceRegistry', v2)
+    nativeDraft = v2 ? buildNativeSourceDraft(input) : null
+    if (nativeDraft) {
+      claims = nativeDraft.claims
+      sections = nativeDraft.sections
+    } else {
     const facts = uniqueRecords(composition.businessFactLedger.facts, (item) => text(item.evidenceObjectId), 'facts', v2)
     for (const [id, fact] of facts) {
       const stored = evidence.get(id)
@@ -275,6 +282,7 @@ export const compileEvidenceToMeaningContract = (rawInput) => {
     }
     claims.forEach(visit)
     claims = ordered
+    }
   } catch (error) {
     // Integrity failure is a machine-readable clarification, never a provider retry.
     const field = error.details?.field || 'selectedTarget'
@@ -297,7 +305,7 @@ export const compileEvidenceToMeaningContract = (rawInput) => {
       }))
     }
   }
-  const deficits = sections.filter((section) => section.required && section.status !== 'SUPPORTED')
+  const deficits = sections.filter((section) => section.required && !isExecutableDraftSection(section, nativeDraft?.descriptor))
   const readyStatus = v2 ? 'READY_TO_DRAFT' : 'READY'
   const status = errors.length || deficits.length ? 'CLARIFICATION_REQUIRED' : readyStatus
   const payload = {
@@ -310,6 +318,7 @@ export const compileEvidenceToMeaningContract = (rawInput) => {
       composition: hashEvidenceToMeaningValue(input.composition || {}),
     },
     customerClaims: claims, sectionLedger: sections,
+    ...(nativeDraft ? { mode: NATIVE_SOURCE_MODE, nativeSourceDescriptor: nativeDraft.descriptor } : {}),
     ...(v2 ? buildDraftInventoryDisposition(input, claims, sections) : {}),
     frameworkGuidance: { label: 'FRAMEWORK_GUIDANCE_ONLY', content: input.composition?.frameworkIntelligence || null },
     lineage: { packs: input.composition?.outputBinding?.lineage || {}, truth: input.composition?.truthBinding || {} },
@@ -342,7 +351,7 @@ export const assertEvidenceToMeaningContract = (contract) => {
 export const validateEvidenceToMeaningGeneratedClaims = ({ contract, claims }) => {
   assertEvidenceToMeaningContract(contract)
   if (!['READY', 'READY_TO_DRAFT'].includes(contract.status) || !Array.isArray(claims)) invalid('generatedClaims.readiness')
-  const keys = new Set(contract.sectionLedger.filter((section) => section.status === 'SUPPORTED').flatMap((section) => section.claimKeys))
+  const keys = new Set(contract.sectionLedger.filter((section) => isExecutableDraftSection(section, contract.nativeSourceDescriptor)).flatMap((section) => section.claimKeys))
   const expected = contract.customerClaims.filter((claim) => keys.has(claim.claimKey))
   if (claims.length !== expected.length || claims.some((claim, index) => !exactKeys(claim, Object.keys(expected[index]))
     || !equal(claim, expected[index]))) invalid('generatedClaims.mappingOrMeaning')

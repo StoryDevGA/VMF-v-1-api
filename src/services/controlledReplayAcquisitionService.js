@@ -9,7 +9,6 @@ import { isControlledSyntheticOutcomeRuntime } from './syntheticOutcomeIsolation
 import { isRuntimeLocked, isRuntimeLifecycleTruthImmutable } from './runtimeActionPolicyService.js'
 import { validateControlledReplayIsolation, assertNoControlledReplayIsolation } from './controlledReplayIsolationService.js'
 import { buildControlledReplayEvidenceFromDecodedHtml } from './discoveryIntelligenceService.js'
-import { executeTavilySearchTransport } from './publicResearchTransportService.js'
 
 const resolved = new WeakSet()
 const freeze = value => {
@@ -82,20 +81,6 @@ export const buildProviderFreeSearchFixtureInput = async ({ selector, settings }
     approvedTerms: asset.approvedTerms, responseId: asset.responseId, capturedAt: asset.capturedAt,
     transportOutcome: asset.transportOutcome, httpStatus: asset.httpStatus, simulatedElapsedMs: asset.simulatedElapsedMs,
     responseText: JSON.stringify(asset.response) }
-}
-// Internal fixture transport only. Start supplies no transport dependency; its
-// responder consumes the verified local asset, never fetch or credentials.
-export const dispatchProviderFreeSearchFixture = async (args, { send } = {}) => {
-  const fixture = await buildProviderFreeSearchFixtureInput(args)
-  try {
-    const response = await executeTavilySearchTransport(fixture, { mode: 'OFFLINE',
-      send: send || (async () => new Response(fixture.responseText, { status: fixture.httpStatus })) })
-    return { ...fixture, transportOutcome: response.transportOutcome, httpStatus: response.httpStatus, responseText: response.responseText }
-  } catch (error) {
-    if (error?.code === 'PUBLIC_RESEARCH_RESPONSE_INVALID') throw error
-    fail(error?.details?.reason === 'PUBLIC_RESEARCH_RESPONSE_TOO_LARGE'
-      ? 'PROVIDER_FREE_SEARCH_RESPONSE_TOO_LARGE' : 'PROVIDER_FREE_SEARCH_TRANSPORT_INVALID')
-  }
 }
 const fail = reason => { throw Object.assign(new Error('Controlled replay is unavailable for this scope.'), {
   status: 409, code: 'CONFLICT', details: { reason },

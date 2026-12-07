@@ -2,6 +2,7 @@ import { OUTCOME_QUALITY_STAGE_SEQUENCE } from '../constants/outcomeGovernedQual
 import { loadOutcomeKnowledgePackVersionContent } from './outcomeKnowledgePackRegistryService.js'
 import { OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeGovernedCommercialExpressionProfile.js'
 import { OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeDecisionLedCommercialExpressionProfile.js'
+import { assertNativeWorkingDraftWitness, assertReviewedPreviewAdoptionReceipt } from './outcomeNativeSourceAssertionContract.js'
 import {
   assertOutcomeKnowledgeCompositionPlanIntegrity,
   assertOutcomeKnowledgeCompositionPlanMatchesRuntime,
@@ -14,11 +15,45 @@ import {
 
 const sequence = OUTCOME_QUALITY_STAGE_SEQUENCE.slice(0, 6)
 const text = (value) => String(value ?? '').trim()
+export const projectOutcomeGovernedQualityStageReceipt = (stage, index = stage.stageOrder - 1) => ({
+  stageKey: sequence[index], stageOrder: index + 1, status: stage.status,
+  stageExecutionId: text(stage.stageExecutionId), attemptFingerprint: text(stage.attemptFingerprint).toLowerCase(),
+  outputFingerprint: text(stage.outputFingerprint).toLowerCase(), predecessorStageExecutionId: text(stage.predecessorStageExecutionId),
+  sourceStageExecutionId: text(stage.inputSnapshot?.sourceStage?.stageExecutionId),
+  sourceAttemptFingerprint: text(stage.inputSnapshot?.sourceStage?.attemptFingerprint),
+  predecessorAttemptFingerprint: text(stage.predecessorAttemptFingerprint).toLowerCase(),
+  grrExecutionId: text(stage.executionIdentity?.grrExecutionId), grrRuntimeArtifactId: text(stage.executionIdentity?.grrRuntimeArtifactId),
+})
 const invalid = (stageKey = '') => Object.assign(new Error('The accepted governed quality chain is not current or complete.'), {
   status: 409,
   code: 'CONFLICT',
   details: { blockerReason: 'OUTCOME_QUALITY_CHAIN_LINEAGE_INVALID', stageKey },
 })
+
+export const resolveOutcomeQualityStageRemediationId = (stage, history) => {
+  const direct = text(stage.outputSnapshot?.remediationSourceStageExecutionId)
+  if (stage.stageKey !== 'WORKING_DRAFT' || stage.executionIdentity?.executionMode !== 'REVIEWED_PREVIEW_ADOPTION') return direct
+  if (stage.status !== 'SUCCEEDED') throw invalid(stage.stageKey)
+  const receipt = stage.inputSnapshot?.evidenceToMeaning
+  const adoption = assertReviewedPreviewAdoptionReceipt(stage.executionIdentity.reviewedPreviewAdoption, receipt?.projectionHash)
+  const witness = assertNativeWorkingDraftWitness(receipt, stage.outputSnapshot)
+  const revision = stage.outputSnapshot?.compositionRevision
+  const original = history.get(adoption.sourceStageExecutionId)
+  const remediation = history.get(revision?.arlStageExecutionId)
+  if (witness.contractVersion !== 'native-working-draft-output.v3'
+    || hashOutcomeQualityStageValue(witness.adoption) !== hashOutcomeQualityStageValue(adoption)
+    || revision?.draftStageExecutionId !== adoption.sourceStageExecutionId
+    || revision.draftOutputFingerprint !== adoption.sourceOutputFingerprint
+    || original?.stageKey !== 'WORKING_DRAFT' || original.status !== 'SUCCEEDED'
+    || original.outputFingerprint !== adoption.sourceOutputFingerprint
+    || remediation?.stageKey !== 'ARL_MEANING_REVIEW' || remediation.status !== 'FAILED'
+    || remediation.failure?.failureCode !== 'ARL_MEANING_REVIEW_REQUIRED_CHANGE'
+    || remediation.attemptFingerprint !== revision.arlAttemptFingerprint
+    || remediation.inputSnapshot?.sourceStage?.stageExecutionId !== adoption.sourceStageExecutionId
+    || remediation.inputSnapshot.sourceStage.outputFingerprint !== adoption.sourceOutputFingerprint
+    || (direct && direct !== remediation.stageExecutionId)) throw invalid(stage.stageKey)
+  return remediation.stageExecutionId
+}
 
 // Resolve content at the asynchronous owner boundary; the validator below stays
 // pure and still recomputes the existing exact pack/version/hash style receipt.
@@ -85,7 +120,7 @@ export const validateOutcomeGovernedQualityChain = ({
       if (prior) validateRecord(prior)
       if (Number(stage.attemptNumber) > 1 && (!prior || prior.stageKey !== stage.stageKey
         || Number(prior.attemptNumber) !== Number(stage.attemptNumber) - 1)) throw invalid(stage.stageKey)
-      const remediationId = text(stage.outputSnapshot?.remediationSourceStageExecutionId)
+      const remediationId = resolveOutcomeQualityStageRemediationId(stage, history)
       const remediation = remediationId ? history.get(remediationId) : null
       if (remediationId) validateRecord(remediation)
       const candidate = buildOutcomeQualityStageExecutionCandidate({

@@ -220,7 +220,7 @@ const ADMISSION_DISPOSITIONS = Object.freeze({
   NOT_ADMITTED: 'NOT_ADMITTED',
 })
 const FRAMEWORK_GUIDANCE_REFERENCE_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,178}[a-z0-9])?$/
-const FRAMEWORK_GUIDANCE_APPLICATION_GUIDANCE = Object.freeze({
+export const FRAMEWORK_GUIDANCE_APPLICATION_GUIDANCE = Object.freeze({
   businessInstructions: Object.freeze([
     'Decision analysis. Assess only the verified business information supplied, distinguish observations from implications, and retain material qualifications and uncertainty.',
   ]),

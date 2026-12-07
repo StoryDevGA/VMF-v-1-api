@@ -14,6 +14,9 @@ import {
 const capturedSchema = readFileSync(new URL('./fixtures/executive-brief-schema-v1-captured.md', import.meta.url), 'utf8').trimEnd()
 const capturedDecisionType = readFileSync(new URL('./fixtures/commercial-strategy-and-decision-paper-v1-captured.md', import.meta.url), 'utf8')
 const capturedDecisionSchema = readFileSync(new URL('./fixtures/commercial-strategy-and-decision-paper-schema-v1-captured.md', import.meta.url), 'utf8')
+// Exact approved Development/Test source-preview bodies, 27 November 2026; unit resources only.
+const capturedSemanticType = readFileSync(new URL('./fixtures/governed-response-type-v0.3-captured.md', import.meta.url), 'utf8')
+const capturedSemanticSchema = readFileSync(new URL('./fixtures/governed-response-schema-v0.2-captured.md', import.meta.url), 'utf8')
 
 const makePack = ({ packKey, capabilityKey = packKey, boundary = '', format = 'YAML' } = {}) => ({
   packId: `pack-${packKey}`,
@@ -196,6 +199,75 @@ const expectBlockedWithoutComposition = async (input, reason) => {
   await expect(buildOutcomeStudioLiveComposition(input)).rejects.toMatchObject({ reason })
   expect(input.buildComposition).not.toHaveBeenCalled()
 }
+
+const semanticInput = ({ content = capturedSemanticType, metadata = {}, typeKey = 'governed-response' } = {}) => {
+  const input = makeInput()
+  const { context, reasoningBinding: binding } = input.knowledgeContextResult
+  const [type] = binding.selectedByLayer.OUTPUT_TYPE, [schema] = binding.selectedByLayer.OUTPUT_SCHEMA
+  const originalLoader = input.loadPackContent
+  Object.assign(type, { packId: `kp-output-type-definition-${typeKey}`, packKey: typeKey, capabilityKey: typeKey,
+    versionId: `kpv-output-type-definition-${typeKey}-0-3-0-global`, semanticVersion: '0.3.0', knowledgeLayer: 'OUTPUT_TYPE',
+    packType: 'OUTPUT_TYPE_DEFINITION', contentFormat: 'MARKDOWN', contentHash: `sha256:${createHash('sha256').update(content).digest('hex')}`, ...metadata })
+  Object.assign(schema, { packId: 'kp-output-schema-governed-response-schema', packKey: 'governed-response-schema', capabilityKey: 'governed-response-schema',
+    versionId: 'kpv-output-schema-governed-response-schema-0-2-0-global', semanticVersion: '0.2.0', knowledgeLayer: 'OUTPUT_SCHEMA',
+    packType: 'OUTPUT_SCHEMA', contentFormat: 'MARKDOWN', contentHash: `sha256:${createHash('sha256').update(capturedSemanticSchema).digest('hex')}` })
+  context.outputType = { key: typeKey, label: 'Governed Response', version: '0.3.0' }
+  context.outputSchema = { key: schema.packKey, version: '0.2.0' }
+  for (const [field, key] of [['activationIds', 'activationId'], ['versionIds', 'versionId'], ['contentHashes', 'contentHash']])
+    binding.lineage[field] = Object.values(binding.selectedByLayer).flat().map(pack => pack[key])
+  input.requestedOutputTypeKey = typeKey
+  input.loadPackContent = jest.fn(async args => {
+    const selected = [type, schema].find(pack => pack.packId === args.packId && pack.versionId === args.versionId)
+    return selected ? { ...selected, available: true, content: selected === type ? content : capturedSemanticSchema } : originalLoader(args)
+  })
+  return input
+}
+
+describe('approved semantic output type and schema ownership', () => {
+  test.each(['governed-response', 'future-semantic-response'])('reads full approved intent and schema-owned headings for %s without a key exception', async typeKey => {
+    const input = semanticInput({ typeKey })
+    const result = await buildOutcomeStudioLiveComposition(input)
+    const purpose = 'Governed Response defines the governed output intent for a clear, evidence-bounded response to a customer, stakeholder or operational request where the response must remain traceable to authorised context and explicit decision boundaries.'
+    expect(result.compositionPackage.outputBinding.outputTypeStructure).toHaveLength(8)
+    expect(result.compositionPackage.outputBinding.outputTypeStructure[0]).toBe(purpose)
+    expect(result.compositionPackage.outputBinding.outputTypeStructure).toContain('Preserve source qualifications and avoid silent reclassification of truth.')
+    expect(result.compositionPackage.outputBinding.requiredSections).toHaveLength(5)
+    expect(result.compositionPackage.outputBinding.requiredSections.join(' ')).toContain('supporting evidence and source lineage')
+    expect(result.compositionPackage.outputBinding.requiredSections).not.toContain(purpose.toLowerCase())
+    const constraints = result.governanceConstraints.join(' ')
+    expect(constraints).toContain('It does not prescribe a fixed schema')
+    expect(constraints).toContain('Include an explicit limitation or uncertainty section whenever evidence is partial, conflicting, stale or insufficient.')
+    expect(constraints).toContain('Omit sections that have no governed content rather than manufacturing filler.')
+    expect(constraints).toContain('This compatibility does not authorise publication.')
+    expect(constraints).toContain('Out of scope are invented facts, unsupported commitments')
+    expect(constraints).toContain('Avoid inventing actions, permissions, commitments or outcomes.')
+    expect(createHash('sha256').update(capturedSemanticType).digest('hex')).toBe('4d01380c06030af6d38b18b17cc60645c52b4cd4f71a391025e6bdd5dfed6c70')
+    expect(createHash('sha256').update(capturedSemanticSchema).digest('hex')).toBe('2c4ce457dcfd313d50c7b079bc82e72c88c88f51f3fd2e6f363d48baf2a996ac')
+    expect(capturedSemanticType).toContain('status: DRAFT')
+    expect(input.knowledgeContextResult.reasoningBinding.selectedByLayer.OUTPUT_TYPE[0].status).toBe('ACTIVE')
+  })
+
+  test.each([
+    ['duplicate purpose', content => `${content}\n## Purpose\nDuplicate purpose.`],
+    ['indented duplicate purpose', content => `${content}\n  ## Purpose\nDuplicate purpose.`],
+    ['duplicate obligations', content => `${content}\n## Semantic Obligations\n- Duplicate obligations.`],
+    ['missing purpose', content => content.replace('## Purpose', '## Unknown purpose')],
+    ['mixed list syntax', content => content.replace('- Answer the stated request', '1. Answer the stated request')],
+    ['duplicate obligation', content => content.replace('## Success Conditions', '- Answer the stated request directly and within the resolved scope.\n\n## Success Conditions')],
+    ['unknown normative container', content => `${content}\n## Additional mandatory rules\nKeep this entire instruction.`],
+    ['indented unknown normative container', content => content.replace('## Scope', '  ## Additional mandatory rules\n\nKeep this entire mandatory instruction.\n\n## Scope')],
+    ['malformed legacy container cannot fall through', content => `${content}\n## Required Structure\n1. First\n## Required Structure\n1. Second`],
+    ['oversized purpose', content => content.replace('Governed Response defines the governed output intent', `${'x'.repeat(241)} Governed Response defines the governed output intent`)],
+  ])('rejects %s without dropping authored meaning', async (_label, mutate) => {
+    await expect(buildOutcomeStudioLiveComposition(semanticInput({ content: mutate(capturedSemanticType) })))
+      .rejects.toMatchObject({ reason: OUTCOME_STUDIO_LIVE_COMPOSITION_BLOCKERS.KNOWLEDGE_CONTENT_SHAPE_INVALID })
+  })
+
+  test.each([{ knowledgeLayer: 'STYLE' }, { executionMode: 'SYSTEM_ONLY' }])('rejects unsupported semantic type metadata %j', async metadata => {
+    await expect(buildOutcomeStudioLiveComposition(semanticInput({ metadata })))
+      .rejects.toMatchObject({ reason: OUTCOME_STUDIO_LIVE_COMPOSITION_BLOCKERS.KNOWLEDGE_CONTENT_SHAPE_INVALID })
+  })
+})
 
 describe('Outcome Studio live composition bridge', () => {
   test('consumes a renamed active Markdown ARL in full without a source-specific profile', async () => {

@@ -5,6 +5,85 @@ import { projectEvidenceToMeaningProviderContract, assertEvidenceToMeaningBounde
 import { WORKING_DRAFT_COMPOSITION_VERSION, WORKING_DRAFT_READER_COMPOSITION_VERSION, WORKING_DRAFT_DECISION_GATE_COMPOSITION_VERSION, WORKING_DRAFT_SEPARATE_INPUT_COMPOSITION_VERSION, WORKING_DRAFT_METADATA_COMPOSITION_VERSION, WORKING_DRAFT_SCOPED_QUALIFICATION_COMPOSITION_VERSION, WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION, WORKING_DRAFT_HOLISTIC_COMPOSITION_VERSION, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION, workingDraftReaderHeading, isWorkingDraftCompositionIdentity, composeEvidenceBoundWorkingDraftSections, isWorkingDraftCompositionRevision, isFreshArlAfterCompositionRevision } from '../services/outcomeWorkingDraftCompositionService.js'
 import { assertOutcomeQualityStageRetryLineage } from '../services/outcomeQualityStageExecutionService.js'
 import { OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS } from '../constants/outcomeGovernedQuality.js'
+import { assertNativeSectionDirectQuotes, composeNativeRequestContext, labelNativeSectionExcerpts } from '../services/outcomeWorkingDraftCompositionService.js'
+
+describe('new native source quotation admission', () => {
+  const statement = '  The unit maintains records.\nIt publishes\u00a0reports.  '
+  test('labels only exact local excerpts and preserves the other bytes', () => {
+    const full = `From the recorded page: “${statement}”`
+    const partial = '- From the recorded page: “It publishes\u00a0reports.”'
+    const content = `${full}\n${partial}\n${partial}\nInterpretation: retained text.`
+    const expected = `${full}\n${partial.replace('From', 'Excerpt from')}\n${partial.replace('From', 'Excerpt from')}\nInterpretation: retained text.`
+    expect(labelNativeSectionExcerpts(content, [statement])).toBe(expected)
+    expect(labelNativeSectionExcerpts(expected, [statement])).toBe(expected)
+    expect(() => labelNativeSectionExcerpts(`${content}\nFrom another page: “Foreign quote.”`, [statement]))
+      .toThrow(expect.objectContaining({ rule: 'QUOTE_NOT_LOCAL_EXACT' }))
+  })
+  test.each([statement, 'It publishes\u00a0reports.'])('preserves exact full or contiguous short source text %j', quotation => {
+    const attribution = quotation === statement ? 'From' : 'Excerpt from'
+    const content = `${attribution} the recorded page: “${quotation}”\nInterpretation: it does not establish the reader's buying authority.`
+    expect(assertNativeSectionDirectQuotes(content, [statement])).toBe(content)
+    expect(statement).toBe('  The unit maintains records.\nIt publishes\u00a0reports.  ')
+  })
+  test('supports bullet attribution, nested source quotation marks and ordinary apostrophes in interpretation', () => {
+    const source = 'The unit calls its reports “public records”.'
+    const content = `- From the unit page: “${source}”\nInterpretation: the reader's use remains unverified.`
+    expect(assertNativeSectionDirectQuotes(content, [source])).toBe(content)
+  })
+  test.each([
+    ['unlabelled partial source', 'From the recorded page: “It publishes\u00a0reports.”'],
+    ['another section only', 'From the recorded page: “Other-section factual statement.”'],
+    ['whitespace-normalized source', 'From the recorded page: “It publishes reports.”'],
+    ['verb-object conflated direct quote', 'From the recorded page: “The unit maintains/publishes reports.”'],
+    ['unclosed quotation', 'From the recorded page: “The unit maintains records.'],
+    ['empty quotation', 'From the recorded page: “”'],
+    ['missing explicit quotation', "Interpretation: the reader's question remains open."],
+  ])('rejects %s without rewriting it', (_kind, content) => {
+    expect(() => assertNativeSectionDirectQuotes(content, [statement])).toThrow(TypeError)
+  })
+  test.each([
+    ['No quotation.', [statement], 'QUOTE_MISSING_ATTRIBUTION', undefined],
+    ['From the page: “Open.', [statement], 'QUOTE_UNCLOSED', 1],
+    ['From the page: “”', [statement], 'QUOTE_EMPTY', 1],
+    ['From the page: “It publishes\u00a0reports.”', [statement], 'QUOTE_UNLABELLED_EXCERPT', 1],
+    ['From the page: “Foreign quote.”', [statement], 'QUOTE_NOT_LOCAL_EXACT', 1],
+    ['From the page: “Foreign quote.”', [], 'QUOTE_SOURCE_CONTEXT_INVALID', undefined],
+  ])('reports a fixed diagnostic for %j', (content, sources, rule, ordinal) => {
+    expect(() => assertNativeSectionDirectQuotes(content, sources)).toThrow(expect.objectContaining({ rule, ordinal }))
+  })
+  test('checks every explicit quote against this section rather than accepting one valid quote', () => {
+    const content = `From one page: “${statement}”\nFrom another page: “Only available in a different section.”`
+    expect(() => assertNativeSectionDirectQuotes(content, [statement])).toThrow(TypeError)
+    expect(assertNativeSectionDirectQuotes(content, [statement, 'Only available in a different section.'])).toBe(content)
+  })
+  test('leaves interpretation outside explicit source quotation to ARL', () => {
+    const content = `From one page: “${statement}”\nInterpretation: an unmarked statement still needs semantic review.`
+    expect(assertNativeSectionDirectQuotes(content, [statement])).toBe(content)
+  })
+})
+
+describe('server-owned native request context', () => {
+  const projection = { nativeRequest: { originalRequest: 'Explain the captured remit and evidence gaps.' },
+    nativeSourceProposal: { contractVersion: 'native-source-assertion-draft-proposal.v2', sections: [
+      { targetSectionKey: 'purpose', representation: 'REQUEST_CONTEXT', requestUse: 'PURPOSE' },
+      { targetSectionKey: 'follow-up', representation: 'REQUEST_CONTEXT', requestUse: 'FOLLOW_UP' },
+    ] } }
+  test('retains the existing exact purpose and follow-up wording without model prose', () => {
+    const before = JSON.stringify(projection)
+    expect(composeNativeRequestContext(projection, { targetSectionKey: 'purpose', status: 'REQUEST_CONTEXT' }))
+      .toBe('Purpose: answer the confirmed request through a concise interpretation of the selected source assertions, retaining their exact supporting passages and limitations. Source representations are not independently verified business facts.')
+    expect(composeNativeRequestContext(projection, { targetSectionKey: 'follow-up', status: 'REQUEST_CONTEXT' }))
+      .toBe('Follow-up questions, not authorised actions or adopted proof requirements: What scope and effective time do the assertions cover? Which recorded source differences need clarification? What independent information would establish relevant buying roles, budgets or measured outcomes? Those matters are not established by source acceptance alone.')
+    expect(JSON.stringify(projection)).toBe(before)
+  })
+  test('retains historical request quotation behavior and rejects a foreign role', () => {
+    const old = structuredClone(projection)
+    old.nativeSourceProposal.contractVersion = 'native-source-assertion-draft-proposal.v1'
+    expect(composeNativeRequestContext(old, { targetSectionKey: 'purpose', status: 'REQUEST_CONTEXT' }))
+      .toBe('Confirmed request (request context, not an established business fact):\n\n> Explain the captured remit and evidence gaps.')
+    expect(() => composeNativeRequestContext(projection, { targetSectionKey: 'purpose', status: 'SOURCE_ASSERTION_CONTEXT' })).toThrow()
+  })
+})
 
 const fixture = async (required = ['Executive Summary', 'Evidence Boundary']) => {
   const input = await makeSs041Fixture({ required })

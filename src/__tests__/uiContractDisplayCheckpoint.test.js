@@ -3,6 +3,7 @@ import FrameworkPackage from '../models/FrameworkPackage.js'
 import UIContract from '../models/UIContract.js'
 import RuntimeSkill from '../models/RuntimeSkill.js'
 import RuntimeSupportAsset from '../models/RuntimeSupportAsset.js'
+import RuntimeAgent from '../models/RuntimeAgent.js'
 import WorkflowPolicy from '../models/WorkflowPolicy.js'
 import RuntimePathRegistry from '../models/RuntimePathRegistry.js'
 import { compareUIContractDisplay } from '../services/uiContractDisplayCompatibilityService.js'
@@ -44,6 +45,29 @@ beforeEach(() => {
 })
 afterEach(() => { writes.forEach((spy) => expect(spy).not.toHaveBeenCalled()); jest.restoreAllMocks() })
 const run = () => runUIContractDisplayCheckpoint({ packageId: 'website', uiContractKey: 'new' })
+
+test('explicit shared owners are validated in the checkpoint session and included in its observation hash', async () => {
+  pkg.dependencyLock.references.push({ collectionKey: 'RuntimeAgent', id: 'agent-one', key: 'agent-one',
+    componentVersion: 1, lineageId: 'agent-one' })
+  skills[0].referenceAssets.push({ assetId: 'asset-shared-guide', status: 'ACTIVE', isRuntimeAccessible: true })
+  assets.push({ packageKey: 'website', packageVersion: '1.0.0', assetKey: 'shared-guide', ownerType: 'RuntimeAgent',
+    ownerKey: 'agent-one', status: 'ACTIVE', runtimeAccessible: true })
+  const owner = { stableId: 'agent-one', key: 'agent-one', componentVersion: 1, lineageId: 'agent-one',
+    status: 'ACTIVE', versionStatus: 'ACTIVE', isLocked: true, supportedFrameworkKeys: ['WEBSITE'], name: 'First' }
+  const q = query([owner]); q.session = jest.fn().mockReturnValue(q)
+  q.lean = async () => [clone(owner)]
+  jest.spyOn(RuntimeAgent, 'find').mockReturnValue(q)
+  const session = {}, first = await runUIContractDisplayCheckpoint({ packageId: 'website', uiContractKey: 'new', session })
+  expect(first.compatible).toBe(true)
+  expect(q.session).toHaveBeenCalledWith(session)
+  owner.supportedFrameworkKeys.push('OTHER')
+  const second = await run()
+  expect(second.compatible).toBe(true); expect(second.checkpointHash).not.toBe(first.checkpointHash)
+  owner.componentVersion = 2
+  const stale = await run()
+  expect(stale.compatible).toBe(false)
+  expect(stale.issues.map(issue => issue.code)).toContain('RUNTIME_SUPPORT_ASSET_OWNER_INVALID')
+})
 test('display-only checkpoint passes without mutating source, package, or assets; hash stable', async () => {
   const baseline = clone({ pkg, source, candidate, skills, assets })
   const result = await run()
@@ -148,7 +172,8 @@ test('storage filename fallback resolves without reading content or reasoning ga
   delete skills[0].referenceAssets[0].assetId
   skills[0].referenceAssets[0].storageKey = 'folder/instructions_v1.md'
   expect((await run()).compatible).toBe(true)
-  expect(RuntimeSupportAsset.find).toHaveBeenCalledWith(expect.objectContaining({ packageKey: 'website', ownerType: 'RuntimeSkill' }))
+  expect(RuntimeSupportAsset.find).toHaveBeenCalledWith(expect.objectContaining({ packageKey: 'website',
+    ownerType: { $in: ['RuntimeSkill', 'RuntimeAgent', 'WorkflowPolicy'] } }))
 })
 test('ineligible assets are excluded', async () => {
   skills[0].referenceAssets[0].isAdminOnly = true; assets = []

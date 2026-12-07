@@ -1004,6 +1004,16 @@ export const buildOutcomePlanningRuntimeEvidence = ({ runtimeInstance, framework
   const handoffHash = normalizeText(handoff?.currentness?.handoffHash)
   const handoffContext = handoff?.knowledgeResolution?.context || {}
   const canonicalEligibility = handoff?.canonicalEligibility || getCanonicalOutputEligibility(state)
+  let contradictionCount = Number(readiness.contradictionCount || readiness.unresolvedContradictionCount || 0)
+  if (Array.isArray(evidencePack.discoveryHealth?.contradictionCandidates)
+    && handoff?.currentness?.status === 'CURRENT'
+    && checkFrameworkOutcomeStudioHandoffCurrentness({ handoff, runtimeInstance: runtime }).current
+    && normalizeText(handoff.package?.packageKey) === normalizeText(runtime.packageKey)
+    && normalizeText(handoff.package?.packageVersion) === normalizeText(runtime.packageVersion)) {
+    const currentCount = handoff.evidenceReadiness?.unresolvedContradictionCount
+    if (!Number.isInteger(currentCount) || currentCount < 0) fail()
+    contradictionCount = currentCount
+  }
   return copyControlledReplayIsolationWitness(runtime, {
     ...runtime, _id: runtime._id || runtime.id,
     framework_state: { ...state, sections: truthSections },
@@ -1046,7 +1056,7 @@ export const buildOutcomePlanningRuntimeEvidence = ({ runtimeInstance, framework
       malformedScopedViewKeys,
       evidenceReadiness: {
         status: normalizeToken(readiness.status || readiness.state),
-        contradictionCount: Number(readiness.contradictionCount || readiness.unresolvedContradictionCount || 0),
+        contradictionCount,
         missingDomains: [...new Set(missingDomains)].sort(),
       },
       sectionDeclarations: sections.map((section) => ({ sectionKey: section.sectionKey, runtimePath: section.runtimePath,

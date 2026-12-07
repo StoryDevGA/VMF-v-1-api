@@ -15,6 +15,43 @@ app.use(express.json())
 app.post('/planning/:runtimeInstanceId', planRuntimeOutcomeRequest)
 
 describe('planning public error projection', () => {
+  it.each([
+    { reason: 'NARRATIVE_BUDGET', field: 'narrative', observedBytes: 601, maxBytes: 600 },
+    { reason: 'NARRATIVE_BUDGET', field: 'narrativeTotal', observedBytes: 1250, maxBytes: 1200 },
+    { reason: 'DESCRIPTOR_BUDGET', field: 'proposal', observedBytes: 4100, maxBytes: 4000 },
+    { reason: 'OUTPUT_INVALID', field: 'assignments' },
+    { reason: 'TIMEOUT' },
+  ])('retains only the approved source-proposal diagnostic $reason/$field', async diagnostic => {
+    operation.mockRejectedValueOnce(Object.assign(new Error('secret provider text'), {
+      status: 503, code: 'OUTCOME_SOURCE_ASSERTION_PROPOSAL_UNAVAILABLE',
+      details: { ...diagnostic, responseId: 'secret identity', raw: 'secret provider body' },
+    }))
+    const response = await request(app).post('/planning/runtime').send({})
+    expect(response.status).toBe(503)
+    expect(response.body.error.code).toBe('OUTCOME_PLANNING_UNAVAILABLE')
+    expect(response.body.error.details.sourceProposal).toEqual(diagnostic)
+    expect(JSON.stringify(response.body)).not.toContain('secret')
+  })
+  it.each([
+    { reason: 'PRIVATE_REASON', field: 'narrative' },
+    { reason: 'NARRATIVE_BUDGET', field: 'private.provider.output' },
+    { reason: 'TIMEOUT', field: 'narrative' },
+  ])('keeps unapproved reason/field pairs generic', async diagnostic => {
+    operation.mockRejectedValueOnce(Object.assign(new Error('secret'), { status: 503,
+      code: 'OUTCOME_SOURCE_ASSERTION_PROPOSAL_UNAVAILABLE', details: diagnostic }))
+    const response = await request(app).post('/planning/runtime').send({})
+    expect(response.status).toBe(503)
+    expect(response.body.error.details.sourceProposal).toBeUndefined()
+    expect(JSON.stringify(response.body)).not.toContain(diagnostic.field)
+  })
+  it.each([NaN, Infinity, -1, 1.5, 1000001, 'secret'])('does not project untrusted byte counters %s', async observedBytes => {
+    operation.mockRejectedValueOnce(Object.assign(new Error('secret'), { status: 503,
+      code: 'OUTCOME_SOURCE_ASSERTION_PROPOSAL_UNAVAILABLE', details: {
+        reason: 'NARRATIVE_BUDGET', field: 'narrative', observedBytes, maxBytes: 600,
+      } }))
+    const response = await request(app).post('/planning/runtime').send({})
+    expect(response.body.error.details.sourceProposal).toEqual({ reason: 'NARRATIVE_BUDGET', field: 'narrative' })
+  })
   it.each(['RAW_TENANT_SECRET_123', 'MongoServerError', 'OUTCOME_PLANNING_INVENTED', 8000])(
     'does not expose an unapproved dependency code %s', async (code) => {
       operation.mockRejectedValueOnce(Object.assign(new Error('secret diagnostic'), {

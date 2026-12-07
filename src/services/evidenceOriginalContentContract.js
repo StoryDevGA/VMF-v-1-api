@@ -23,7 +23,15 @@ export const originalPolicyReferenceSchema = z.object({ policyId: z.literal('FS-
     }) }).strict().optional(),
   customerSuppliedResearch: z.object({ amendment: z.literal('SS-058-AM02'),
     provenance: customerSuppliedResearchSchema }).strict().optional(),
-}).strict().refine(value => !(value.nativeResearch && value.customerSuppliedResearch))
+  webResearch: z.object({ runId: z.string().uuid(), attemptId: z.string().uuid(), captureAuditId: id,
+    capture: z.unknown().transform((value, context) => {
+      try { return validateSourceCapture(value) }
+      catch { context.addIssue({ code: 'custom', message: 'Invalid recorded source capture' }); return z.NEVER }
+    }),
+    access: z.object({ observed: z.literal('PUBLIC_ACCESS'), licence: z.enum(['OGL_3_0', 'UNKNOWN']),
+      reference: text(2000).nullable(), attribution: text(1000).nullable() }).strict(),
+  }).strict().optional(),
+}).strict().refine(value => [value.nativeResearch, value.customerSuppliedResearch, value.webResearch].filter(Boolean).length <= 1)
 export const originalBindingSchema = z.object({ customerId: id, tenantId: id, runtimeInstanceId: id,
   runtimeInstanceKey: text(160), revisionNumber: z.number().int().positive().safe(), sourceId: text(240),
   sourceContentHash: hash.nullable(), sourceLocator: text(2000) }).strict()
@@ -89,6 +97,17 @@ export const originalIdentity = ({ binding, inputKind, byteHash }) => `original_
     ['customerId', 'tenantId', 'runtimeInstanceId', 'runtimeInstanceKey', 'revisionNumber', 'sourceId'].map(key => [key, binding[key]])),
   inputKind, byteHash,
 }).slice(7)}`
+export const webResearchOriginalPolicyReference = ({ binding, inputKind, byteHash, webResearch }) => {
+  const capture = validateSourceCapture(webResearch?.capture)
+  requireOriginal(inputKind === 'PUBLIC_URL' && capture.sourceId === binding.sourceId
+    && capture.originalContentHash === binding.sourceContentHash
+    && capture.captureReceipt.operation === 'WEBSITE_DECODED_TEXT_CAPTURE'
+    && capture.captureReceipt.runId === webResearch.runId && capture.captureReceipt.attemptId === webResearch.attemptId,
+  'WEB_RESEARCH_POLICY_INVALID')
+  const baseline = { policyId: 'FS-006', policyVersion: '0.2', effectiveEnvironment: 'DEVELOPMENT_TEST',
+    effectiveDate: '2026-11-19', retentionDays: 30, webResearch }
+  return originalPolicyReferenceSchema.parse({ ...baseline, policyHash: originalHash({ ...baseline, binding, inputKind, byteHash }) })
+}
 export const originalSourceLocator = source => String(source.sourceRef ?? source.url ?? source.fileRef
   ?? (source.sourceType === 'UPLOADED_DOCUMENT' ? source.fileName : '') ?? '').trim()
 
@@ -122,11 +141,15 @@ export const assertOriginalContentReference = (ref, { source, scope } = {}) => {
     requireOriginal(originalHash(result.policy) === originalHash(customerOriginalPolicyReference({ ...result,
       provenance: result.policy.customerSuppliedResearch.provenance })), 'CUSTOMER_POLICY_INVALID')
   }
+  if (result.policy.webResearch) requireOriginal(originalHash(result.policy) === originalHash(webResearchOriginalPolicyReference({
+    ...result, webResearch: result.policy.webResearch })), 'WEB_RESEARCH_POLICY_INVALID')
   if (source !== undefined) requireOriginal(source && result.binding.sourceId === source.sourceId
     && result.binding.sourceContentHash === (source.contentHash ?? null)
     && result.binding.sourceLocator === originalSourceLocator(source), 'SOURCE_BINDING_INVALID')
   if (source !== undefined && result.policy.nativeResearch) requireOriginal(
     originalHash(result.policy.nativeResearch.capture) === originalHash(source.sourceCapture), 'SOURCE_BINDING_INVALID')
+  if (source !== undefined && result.policy.webResearch) requireOriginal(
+    originalHash(result.policy.webResearch.capture) === originalHash(source.sourceCapture), 'SOURCE_BINDING_INVALID')
   if (source !== undefined && result.policy.customerSuppliedResearch) requireOriginal(
     originalHash(projectCustomerSuppliedResearch(source).customerSuppliedResearch)
       === originalHash(result.policy.customerSuppliedResearch.provenance), 'SOURCE_BINDING_INVALID')

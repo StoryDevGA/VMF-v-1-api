@@ -4,6 +4,7 @@ import FrameworkPackage from '../models/FrameworkPackage.js'
 import UIContract from '../models/UIContract.js'
 import RuntimeSkill from '../models/RuntimeSkill.js'
 import RuntimeSupportAsset from '../models/RuntimeSupportAsset.js'
+import { readSharedRuntimeSupportAssetOwners, runtimeSupportAssetOwnerAllowed } from './runtimeSupportAssetService.js'
 import WorkflowPolicy from '../models/WorkflowPolicy.js'
 import RuntimePathRegistry from '../models/RuntimePathRegistry.js'
 import { compareUIContractDisplay } from './uiContractDisplayCompatibilityService.js'
@@ -125,9 +126,13 @@ export const runUIContractDisplayCheckpoint = async ({ packageId, uiContractKey,
   const refs = lock.references.filter((row) => row.collectionKey === 'RuntimeSkill')
   const skills = await read(RuntimeSkill.find({ stableId: { $in: refs.map((row) => row.id) } }).sort({ stableId: 1 }))
   const assets = await read(RuntimeSupportAsset.find({ packageKey: pkg.packageKey, packageVersion: pkg.version,
-    ownerType: 'RuntimeSkill', status: 'ACTIVE', runtimeAccessible: true }).select('-content').sort({ assetKey: 1, _id: 1 }))
+    ownerType: { $in: ['RuntimeSkill', 'RuntimeAgent', 'WorkflowPolicy'] }, status: 'ACTIVE', runtimeAccessible: true })
+    .select('-content').sort({ assetKey: 1, _id: 1 }))
+  const sharedOwners = await readSharedRuntimeSupportAssetOwners({ frameworkPackage: pkg, assets, session, read })
   for (const asset of assets) {
-    if (!refs.some((ref) => ref.key === asset.ownerKey && skills.some((skill) => skill.stableId === ref.id && skill.key === ref.key))) {
+    if (asset.ownerType === 'RuntimeSkill'
+      ? !refs.some((ref) => ref.key === asset.ownerKey && skills.some((skill) => skill.stableId === ref.id && skill.key === ref.key))
+      : !sharedOwners.has(`${asset.ownerType}:${asset.ownerKey}`)) {
       add('RUNTIME_SUPPORT_ASSET_OWNER_INVALID', 'dependencyLock')
     }
   }
@@ -147,7 +152,7 @@ export const runUIContractDisplayCheckpoint = async ({ packageId, uiContractKey,
     for (const reference of references) {
       const filename = token(reference.storageKey).split(/[\\/]/).pop()?.replace(/\.[^.]+$/, '')
       const matched = assets.filter((row) => row.packageKey === pkg.packageKey && row.packageVersion === pkg.version
-        && row.ownerType === 'RuntimeSkill' && row.ownerKey === skill.key && row.status === 'ACTIVE'
+        && runtimeSupportAssetOwnerAllowed(row, skill, sharedOwners) && row.status === 'ACTIVE'
         && row.runtimeAccessible === true && (text(reference.assetId)
           ? assetId(row.assetKey) === assetId(reference.assetId) : filename && token(row.assetKey) === filename))
       if (matched.length !== 1) add('RUNTIME_SUPPORT_ASSET_IDENTITY_INVALID', `skills.${skill.key}.referenceAssets`)

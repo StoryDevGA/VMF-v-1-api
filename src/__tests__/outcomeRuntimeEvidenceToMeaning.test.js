@@ -74,7 +74,10 @@ describe('SS-040 immutable plan receipt and pre-provider gate', () => {
   })
   test('persisted JSON survives source identity and timestamp fields', () => {
     const { plan, contract } = fixture()
+    const stored = plan.payload.evidenceToMeaning.contractJson
     expect(readRuntimeEvidenceToMeaningContract(JSON.parse(JSON.stringify(plan)))).toEqual(contract)
+    expect(readRuntimeEvidenceToMeaningContract(plan).inputs.composition).not.toHaveProperty('nativeDraftAuthoring')
+    expect(plan.payload.evidenceToMeaning.contractJson).toBe(stored)
     expect(projectRuntimeEvidenceToMeaningReadiness(plan).canExecute).toBe(true)
     expect(projectRuntimeEvidenceToMeaningReadiness(plan)).not.toHaveProperty('inputs')
     expect(projectRuntimeEvidenceToMeaningReadiness(plan)).not.toHaveProperty('contractJson')

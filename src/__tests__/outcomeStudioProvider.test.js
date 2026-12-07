@@ -105,6 +105,22 @@ const makeAdapter = ({ fetchImpl, maxRetries = 0, sleep = jest.fn(), ...override
 
 afterEach(() => jest.restoreAllMocks())
 
+test('source proposal factory reuses the Development/Test provider gate and never retries', async () => {
+  const fetchImpl = jest.fn(async () => new Response('{}', { status: 429 }))
+  const configured = buildOutcomeStudioProviderRuntime({ config: validConfig(), fetchImpl })
+  const proposal = configured.deps.sourceAssertionProposalProviderAdapterFactory()
+  await expect(proposal({ proposalContext: { assertions: [{ evidenceReference: 'evidence_unit' }],
+    sections: [{ targetSectionKey: 'findings' }] } })).rejects.toMatchObject({ details: { reason: 'PROVIDER_REJECTED' } })
+  expect(fetchImpl).toHaveBeenCalledTimes(1)
+  const payload = JSON.parse(fetchImpl.mock.calls[0][1].body)
+  expect(payload).toMatchObject({ model: 'gpt-5.2', max_output_tokens: 3000, store: false })
+  for (const overrides of [{ outcomeStudioProviderEnabled: false }, { isAppProduction: true }, { appEnv: 'production' },
+    { outcomeStudioProviderKey: 'other' }, { outcomeStudioProviderModel: 'other' }]) {
+    expect(buildOutcomeStudioProviderRuntime({ config: validConfig(overrides), fetchImpl })
+      .deps.sourceAssertionProposalProviderAdapterFactory).toBeUndefined()
+  }
+})
+
 test.each([
   [400, 'context_length_exceeded', 'LIVE_TEST_PROVIDER_CONTEXT_OVERFLOW'],
   [500, 'context_window_exceeded', 'LIVE_TEST_PROVIDER_CONTEXT_OVERFLOW'],
@@ -243,6 +259,7 @@ describe('Outcome Studio Development/Test provider configuration', () => {
       executionMode: 'LIVE_TEST',
       arlMeaningReviewProviderAdapterFactory: expect.any(Function),
       frameworkGuidanceProviderAdapterFactory: expect.any(Function),
+      sourceAssertionProposalProviderAdapterFactory: expect.any(Function),
       providerAdapter: expect.any(Function),
       providerDescriptor: {
         providerKey: 'openai',

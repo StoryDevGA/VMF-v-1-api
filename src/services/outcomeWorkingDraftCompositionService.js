@@ -1,4 +1,7 @@
 import { OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS as configs } from '../constants/outcomeGovernedQuality.js'
+import { isExecutableDraftSection, NATIVE_SOURCE_MODE, isNativeSourceAuthoringProjection,
+  NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION } from './outcomeNativeSourceAssertionContract.js'
+export { NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION } from './outcomeNativeSourceAssertionContract.js'
 // Pure composition of an already validated projection. Claims remain immutable;
 // these paragraphs explain their limits, rather than asserting new customer facts.
 export const WORKING_DRAFT_COMPOSITION_VERSION = 'evidence-bound-composition.v1'
@@ -10,7 +13,7 @@ export const WORKING_DRAFT_SCOPED_QUALIFICATION_COMPOSITION_VERSION = 'evidence-
 export const WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION = 'evidence-bound-composition.v7'
 export const WORKING_DRAFT_HOLISTIC_COMPOSITION_VERSION = 'evidence-bound-composition.v8'
 export const WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION = 'evidence-bound-composition.v9'
-export const WORKING_DRAFT_COMPOSITION_VERSIONS = Object.freeze([WORKING_DRAFT_COMPOSITION_VERSION, WORKING_DRAFT_READER_COMPOSITION_VERSION, WORKING_DRAFT_DECISION_GATE_COMPOSITION_VERSION, WORKING_DRAFT_SEPARATE_INPUT_COMPOSITION_VERSION, WORKING_DRAFT_METADATA_COMPOSITION_VERSION, WORKING_DRAFT_SCOPED_QUALIFICATION_COMPOSITION_VERSION, WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION, WORKING_DRAFT_HOLISTIC_COMPOSITION_VERSION, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION])
+export const WORKING_DRAFT_COMPOSITION_VERSIONS = Object.freeze([WORKING_DRAFT_COMPOSITION_VERSION, WORKING_DRAFT_READER_COMPOSITION_VERSION, WORKING_DRAFT_DECISION_GATE_COMPOSITION_VERSION, WORKING_DRAFT_SEPARATE_INPUT_COMPOSITION_VERSION, WORKING_DRAFT_METADATA_COMPOSITION_VERSION, WORKING_DRAFT_SCOPED_QUALIFICATION_COMPOSITION_VERSION, WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION, WORKING_DRAFT_HOLISTIC_COMPOSITION_VERSION, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION, NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION])
 export const workingDraftReaderHeading = (section, version) => version === WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION
   && section.targetSectionKey === 'next-legal-downstream-action' && section.heading === 'Next legal downstream action'
   ? 'Recorded question and review context' : [WORKING_DRAFT_DECISION_GATE_COMPOSITION_VERSION, WORKING_DRAFT_SEPARATE_INPUT_COMPOSITION_VERSION, WORKING_DRAFT_METADATA_COMPOSITION_VERSION, WORKING_DRAFT_SCOPED_QUALIFICATION_COMPOSITION_VERSION, WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION, WORKING_DRAFT_HOLISTIC_COMPOSITION_VERSION].includes(version)
@@ -26,6 +29,7 @@ export const isWorkingDraftCompositionIdentity = ({ version, configurationVersio
   || (version === WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION && configurationVersion === configs.OPENAI_RESPONSES_V49_COMPLETE_EVIDENCE_REFERENCE)
   || (version === WORKING_DRAFT_HOLISTIC_COMPOSITION_VERSION && configurationVersion === configs.OPENAI_RESPONSES_V50_HOLISTIC_COMPOSITION)
   || (version === WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION && configurationVersion === configs.OPENAI_RESPONSES_V51_DESCRIPTIVE_DECISION_CONTEXT)
+  || (version === NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION && configurationVersion === configs.OPENAI_RESPONSES_V52_NATIVE_SOURCE_AUTHORING)
 export const isWorkingDraftCompositionRevision = ({ latest, remediation, revision }) => Boolean(
   latest?.stageKey === 'WORKING_DRAFT' && latest.status === 'SUCCEEDED'
   && remediation?.stageKey === 'ARL_MEANING_REVIEW' && remediation.status === 'FAILED'
@@ -69,7 +73,11 @@ const purposes = Object.freeze({
 })
 
 export const composeEvidenceBoundWorkingDraftSections = (projection, version = WORKING_DRAFT_COMPOSITION_VERSION) => {
+  if (isNativeSourceAuthoringProjection(projection) || version === NATIVE_SOURCE_AUTHORED_COMPOSITION_VERSION) {
+    throw new TypeError('Authored native content must come from its saved Working Draft, not planning text.')
+  }
   if (!WORKING_DRAFT_COMPOSITION_VERSIONS.includes(version)) throw new TypeError('Working Draft composition version is invalid.')
+  if (projection.mode === NATIVE_SOURCE_MODE) return composeNativeSourceSections(projection)
   if ([WORKING_DRAFT_HOLISTIC_COMPOSITION_VERSION, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION].includes(version)) return composeHolisticSections(projection, version)
   const completeReference = version === WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION
   const readerFacing = version !== WORKING_DRAFT_COMPOSITION_VERSION
@@ -147,6 +155,180 @@ export const composeEvidenceBoundWorkingDraftSections = (projection, version = W
         ? 'The decision under consideration remains subject to access review. Neither consideration nor this draft authorises execution; the recorded prerequisites and restrictions remain in force.'
         : purposes[section.targetSectionKey]) || 'Interpret the attributed record within its exact scope and qualifications; this section establishes no additional fact or permission.',
       ...passages, limitations].filter(Boolean).join([WORKING_DRAFT_SEPARATE_INPUT_COMPOSITION_VERSION, WORKING_DRAFT_METADATA_COMPOSITION_VERSION, WORKING_DRAFT_SCOPED_QUALIFICATION_COMPOSITION_VERSION, WORKING_DRAFT_COMPLETE_REFERENCE_COMPOSITION_VERSION].includes(version) ? '\n\n' : ' ') }
+  })
+}
+
+const authoredRolePrefix = role => role === 'SOURCE_ASSERTION_CONTEXT'
+  ? 'Source-grounded interpretation (not independently verified):'
+  : role === 'REQUEST_CONTEXT' ? 'Request context (not verified business evidence):'
+    : 'Evidence limitations (not established business facts):'
+const nativeCitationSuffix = (projection, section, legacyCitations = false) => {
+  if (!section.claimKeys.length) return ''
+  const assertions = projection.nativeSourceProposal.assertions
+  const lines = section.claimKeys.map(key => {
+    const claim = projection.customerClaims.find(row => row.claimKey === key)
+    const index = assertions.findIndex(row => row.evidenceReference === claim?.evidenceReference)
+    const source = assertions[index]
+    if (!source || source.exactExcerpt !== claim.statement) throw new TypeError('Native citation source changed.')
+    const locator = legacyCitations ? '' : ` (${source.capture.coordinateSystem}: ${source.capture.start}–${source.capture.end})`
+    return `- Source passage ${index + 1}: ${source.sourceLabel} — ${source.sourceUrl}${locator}`
+  })
+  return `\n\nCaptured source citations (source assertions, not independent verification):\n${lines.join('\n')}`
+}
+export class NativeSectionCompositionError extends TypeError {
+  constructor(rule, index) {
+    super('Native section composition validation failed.')
+    this.rule = rule
+    this.index = index
+  }
+}
+
+const assertAuthoredProse = (content, projection, index) => {
+  if (typeof content !== 'string' || !content.trim() || content !== content.trim()) throw new NativeSectionCompositionError('COMPOSITION_PROSE_WHITESPACE', index)
+  if (Buffer.byteLength(content, 'utf8') > 16000) throw new NativeSectionCompositionError('COMPOSITION_PROSE_BYTES', index)
+  // eslint-disable-next-line no-control-regex -- Reject controls while preserving ordinary source line breaks.
+  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(content)) throw new NativeSectionCompositionError('COMPOSITION_PROSE_CONTROL', index)
+  if (/https?:\/\//i.test(content)) throw new NativeSectionCompositionError('COMPOSITION_PROSE_URL', index)
+  if (projection.customerClaims.some(claim => [claim.claimKey, claim.evidenceReference, claim.sourceReference]
+    .some(value => value && content.includes(value)))) throw new NativeSectionCompositionError('COMPOSITION_PROSE_REFERENCE', index)
+}
+
+// Admission for newly authored outputs only. Historical readers keep their
+// original body/witness checks; interpretation outside these explicit quotes
+// remains subject to ARL semantic review.
+export class NativeSectionQuoteError extends TypeError {
+  constructor(rule, ordinal) {
+    super('Native section quotation validation failed.')
+    this.rule = rule
+    this.ordinal = ordinal
+  }
+}
+
+const scanNativeSectionDirectQuotes = (content, statements, excerptLabels) => {
+  if (typeof content !== 'string' || !Array.isArray(statements) || !statements.length
+    || statements.some(value => typeof value !== 'string')) throw new NativeSectionQuoteError('QUOTE_SOURCE_CONTEXT_INVALID')
+  const openings = [...content.matchAll(/^[\t ]*(?:[-*][\t ]+)?(?:(Excerpt from)|From) [^\r\n:]{1,300}:[\t ]*“/gm)]
+  if (!openings.length) throw new NativeSectionQuoteError('QUOTE_MISSING_ATTRIBUTION')
+  for (const [index, opening] of openings.entries()) {
+    const start = opening.index + opening[0].length
+    let depth = 1, end = start
+    for (; end < content.length; end += 1) {
+      if (content[end] === '“') depth += 1
+      if (content[end] === '”' && --depth === 0) break
+    }
+    const quotation = content.slice(start, end)
+    const ordinal = index + 1
+    if (depth) throw new NativeSectionQuoteError('QUOTE_UNCLOSED', ordinal)
+    if (!quotation.trim()) throw new NativeSectionQuoteError('QUOTE_EMPTY', ordinal)
+    if (statements.includes(quotation)) continue
+    const exactExcerpt = statements.some(statement => statement.includes(quotation))
+    if (!exactExcerpt) throw new NativeSectionQuoteError('QUOTE_NOT_LOCAL_EXACT', ordinal)
+    if (!opening[1]) {
+      if (!excerptLabels) throw new NativeSectionQuoteError('QUOTE_UNLABELLED_EXCERPT', ordinal)
+      excerptLabels.push(opening.index + opening[0].indexOf('From '))
+    }
+  }
+  return content
+}
+
+export const assertNativeSectionDirectQuotes = (content, statements) => scanNativeSectionDirectQuotes(content, statements)
+
+export const labelNativeSectionExcerpts = (content, statements) => {
+  const offsets = []
+  scanNativeSectionDirectQuotes(content, statements, offsets)
+  for (const start of offsets.reverse()) {
+    content = content.slice(0, start) + 'Excerpt from' + content.slice(start + 'From'.length)
+  }
+  return assertNativeSectionDirectQuotes(content, statements)
+}
+
+const nativeQuote = value => `> ${String(value).replace(/[\\`*_[\]<>]/g, character => `\\${character}`).replace(/\r?\n/g, '\n> ')}`
+export const composeNativeRequestContext = (projection, section) => {
+  const proposal = projection.nativeSourceProposal
+  const use = proposal?.sections.find(row => row.targetSectionKey === section.targetSectionKey)
+  const request = projection.nativeRequest
+  const requestText = request?.originalRequest || request?.decisionPurpose || request?.outcome
+  if (section.status !== 'REQUEST_CONTEXT' || use?.representation !== 'REQUEST_CONTEXT'
+    || typeof requestText !== 'string' || !requestText.trim()) throw new TypeError('Confirmed native request is unavailable.')
+  return proposal.contractVersion === 'native-source-assertion-draft-proposal.v2'
+    ? use.requestUse === 'PURPOSE'
+      ? 'Purpose: answer the confirmed request through a concise interpretation of the selected source assertions, retaining their exact supporting passages and limitations. Source representations are not independently verified business facts.'
+      : 'Follow-up questions, not authorised actions or adopted proof requirements: What scope and effective time do the assertions cover? Which recorded source differences need clarification? What independent information would establish relevant buying roles, budgets or measured outcomes? Those matters are not established by source acceptance alone.'
+    : `Confirmed request (request context, not an established business fact):\n\n${nativeQuote(requestText)}`
+}
+
+export const composeNativeSourceAuthoredSections = (projection, rows, { legacyCitations = false } = {}) => {
+  if (!isNativeSourceAuthoringProjection(projection) || !Array.isArray(rows)
+    || rows.length !== projection.sectionLedger.length) throw new NativeSectionCompositionError('COMPOSITION_LAYOUT')
+  return projection.sectionLedger.map((section, index) => {
+    const row = rows[index]
+    if (!row || Object.keys(row).sort().join(',') !== 'claimKeys,content,sectionKey'
+      || row.sectionKey !== section.targetSectionKey || JSON.stringify(row.claimKeys) !== JSON.stringify(section.claimKeys)) {
+      throw new NativeSectionCompositionError('COMPOSITION_REFERENCES', index)
+    }
+    assertAuthoredProse(row.content, projection, index)
+    const content = `${authoredRolePrefix(section.status)}\n\n${row.content}${nativeCitationSuffix(projection, section, legacyCitations)}`
+    if (Buffer.byteLength(content, 'utf8') > 16000) throw new NativeSectionCompositionError('COMPOSITION_SECTION_BYTES', index)
+    return { sectionKey: row.sectionKey, content }
+  })
+}
+
+export const assertNativeSourceAuthoredSections = (projection, sections) => {
+  if (!isNativeSourceAuthoringProjection(projection) || !Array.isArray(sections)
+    || sections.length !== projection.sectionLedger.length) throw new TypeError('Native authored sections are invalid.')
+  const firstCitedIndex = projection.sectionLedger.findIndex(section => section.claimKeys.length)
+  const firstCitedSection = projection.sectionLedger[firstCitedIndex]
+  const legacyCitations = firstCitedIndex >= 0 && sections[firstCitedIndex]?.content?.endsWith?.(nativeCitationSuffix(projection, firstCitedSection, true)) === true
+  const rows = projection.sectionLedger.map((section, index) => {
+    const value = sections[index], prefix = `${authoredRolePrefix(section.status)}\n\n`, suffix = nativeCitationSuffix(projection, section, legacyCitations)
+    if (value?.sectionKey !== section.targetSectionKey || typeof value.content !== 'string'
+      || !value.content.startsWith(prefix) || (suffix && !value.content.endsWith(suffix))) throw new TypeError('Native authored citations changed.')
+    return { sectionKey: value.sectionKey, claimKeys: section.claimKeys,
+      content: value.content.slice(prefix.length, suffix ? -suffix.length : undefined) }
+  })
+  const expected = composeNativeSourceAuthoredSections(projection, rows, { legacyCitations })
+  if (sections.some((section, index) => section.content !== expected[index].content)) throw new TypeError('Native authored body changed.')
+  return sections
+}
+
+const composeNativeSourceSections = projection => {
+  const proposal = projection.nativeSourceProposal, descriptor = projection.nativeSourceDescriptor
+  if (!proposal || proposal.proposalHash !== descriptor?.proposalHash) throw new TypeError('Native source proposal is unavailable.')
+  const quote = nativeQuote
+  const request = projection.nativeRequest
+  const brief = proposal.contractVersion === 'native-source-assertion-draft-proposal.v2'
+  const requestText = request.originalRequest || request.decisionPurpose || request.outcome
+  if (typeof requestText !== 'string' || !requestText.trim()) throw new TypeError('Confirmed native request is unavailable.')
+  return projection.sectionLedger.filter(row => isExecutableDraftSection(row, descriptor)).map(section => {
+    const use = proposal.sections.find(row => row.targetSectionKey === section.targetSectionKey)
+    let content
+    if (section.status === 'REQUEST_CONTEXT') {
+      content = composeNativeRequestContext(projection, section)
+    } else if (section.status === 'RECORDED_LIMITATIONS') {
+      const limits = [...new Set(proposal.assertions.flatMap(row => row.unknowns))]
+      const decisions = [...new Set(proposal.assertions.map(row => row.review.rationale))]
+      content = ['Recorded limitations of this source-assertion draft:', ...limits.map(value => `- ${value}`),
+        ...(brief ? ['Buying roles, budgets and measured outcomes are not established by source assertion acceptance alone.',
+          'Different source descriptions remain source-specific and unresolved; dates in quotations are source-stated timing, not verified events or an inferred effective business date.'] : []),
+        'Recorded acceptance qualifications:', ...decisions.map(quote),
+        ...proposal.sourceRelationshipReviews.map(row => row.limitation),
+        ...(proposal.omissions.length ? ['Explicitly omitted from this proposed drafting use:',
+          ...proposal.omissions.map(row => `- ${row.evidenceReference}: ${row.reason}`)] : [])].join('\n\n')
+    } else {
+      content = ['These are attributed statements in the captured sources. Their acceptance permits this drafting use; it does not independently verify them.',
+        ...(brief ? ['Proposed source-grounded interpretation (not independently verified):', quote(use.narrative),
+          `Supporting source passages: ${use.evidenceReferences.map(id => proposal.assertions.findIndex(row => row.evidenceReference === id) + 1).join(', ')}.`, 'Exact supporting source passages:'] : []),
+        ...section.claimKeys.map(key => {
+          const claim = projection.customerClaims.find(row => row.claimKey === key)
+          const source = proposal.assertions.find(row => row.evidenceReference === claim?.evidenceReference)
+          if (!claim || !source || source.exactExcerpt !== claim.statement) throw new TypeError('Native exact source quote changed.')
+          return [...(brief ? [`Source passage ${proposal.assertions.indexOf(source) + 1}`] : []),
+            `Source: ${source.sourceLabel}`, `Recorded URL: ${source.sourceUrl}`,
+            `Captured: ${source.capture.capturedAt}. This is the capture time, not the effective time of the assertion.`,
+            quote(source.exactExcerpt)].join('\n\n')
+        }), 'Repeated use of a quotation retains the same source lineage and supplies no independent corroboration.'].join('\n\n')
+    }
+    return { sectionKey: section.targetSectionKey, content }
   })
 }
 

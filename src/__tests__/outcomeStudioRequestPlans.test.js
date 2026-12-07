@@ -1,15 +1,17 @@
-import { randomUUID, createHmac } from 'node:crypto'
+import { randomUUID, createHmac, createHash } from 'node:crypto'
 import { jest } from '@jest/globals'
 import mongoose from 'mongoose'
 import { OutcomeKnowledgeCompositionPlan, RuntimeInstance, AuditLog, Customer, Tenant, FrameworkPackage } from '../models/index.js'
 import { getRuntimeOutcomePlanningEvidence, RUNTIME_STATE_V2_COLLECTIONS } from '../services/runtimeStateRepository.js'
 import { getRuntimeOutcomeEvidenceContractSnapshot } from '../services/runtimeStateRepository.js'
-import { readRuntimeEvidenceToMeaningContract } from '../services/outcomeRuntimeEvidenceToMeaningService.js'
+import { readRuntimeEvidenceToMeaningContract, getSourceAssertionProposalContext } from '../services/outcomeRuntimeEvidenceToMeaningService.js'
 import encryption from '../services/fieldEncryptionService.js'
 import { OUTCOME_KCP_OPERATIONS } from '../constants/outcomeGovernedQuality.js'
-import { buildOutcomeKnowledgeCompositionPlanCandidate } from '../services/outcomeKnowledgeCompositionPlanService.js'
-import { buildOutcomePlanningRuntimeEvidence, OUTCOME_PLANNING_EVIDENCE_VERSIONS } from '../services/outcomeFrameworkHandoffService.js'
+import { buildOutcomeKnowledgeCompositionPlanCandidate, buildOutcomeKnowledgeCompositionPlanForRuntime } from '../services/outcomeKnowledgeCompositionPlanService.js'
+import { buildOutcomePlanningRuntimeEvidence, OUTCOME_PLANNING_EVIDENCE_VERSIONS,
+  FRAMEWORK_OUTCOME_CLAIM_TYPES, FRAMEWORK_OUTCOME_HANDOFF_POLICY_VERSION } from '../services/outcomeFrameworkHandoffService.js'
 import { inferOutcomeStudioRequestIntent, planOutcomeStudioRequest, confirmOutcomeStudioRequestPlan, retrieveOutcomeStudioRequestPlan } from '../services/outcomeStudioRequestPlanService.js'
+import { makeNativeSourceAssertionFixture } from './fixtures/outcomeNativeSourceAssertionFixtures.js'
 const ids = {
   runtime: new mongoose.Types.ObjectId('6a6c8115bb9cebc18a1eca9c'),
   tenant: new mongoose.Types.ObjectId('6a6b14eca737c717e99b8069'),
@@ -390,6 +392,43 @@ describe('prompt-only planning contract', () => {
     const bad = { ...sealed, planningEvidenceVersion: 'unknown' }
     await expect(confirm(current, { ...preview, continuation: encryption.encrypt(JSON.stringify(bad), receiptKey) })).rejects.toMatchObject({ code: 'OUTCOME_PLANNING_RECEIPT_INVALID' })
   })
+  it.each([OUTCOME_PLANNING_EVIDENCE_VERSIONS.V2, OUTCOME_PLANNING_EVIDENCE_VERSIONS.V1, undefined])(
+    'preserves stored planning version %s when reopening before explicit re-resolution', async (version) => {
+      const state = fixture()
+      if (version === undefined) delete state.runtime.planningEvidence.contractVersion
+      else state.runtime.planningEvidence.contractVersion = version
+      const boundaries = [{ claimType: 'SOURCE_ASSERTION', policyVersion: 'source-policy.v1', status: 'QUALIFIED' }]
+      if (version === OUTCOME_PLANNING_EVIDENCE_VERSIONS.V2) state.runtime.planningEvidence.frameworkHandoff.claimBoundaries = boundaries
+      const saved = await confirm(state, await complete(state))
+      const before = JSON.stringify({ rows: state.rows, audits: state.audits })
+      state.deps.readKcpRuntimeEvidence.mockClear()
+      const retrieved = await retrieveOutcomeStudioRequestPlan({ ...args(state), requestId: saved.requestId, planId: saved.plan.planId })
+      const reopened = JSON.parse(encryption.decrypt(retrieved.continuation, receiptKey))
+      expect(reopened.planningEvidenceVersion).toBe(version)
+      expect(retrieved.plan.currentness).toMatchObject({ current: false, evidenceStatus: 'NOT_REVALIDATED' })
+      expect(state.deps.readKcpRuntimeEvidence).not.toHaveBeenCalled()
+      expect(JSON.stringify({ rows: state.rows, audits: state.audits })).toBe(before)
+      let next = await planOutcomeStudioRequest(args(state, { action: 'RE_RESOLVE', prompt: 'Use the same governed evidence', continuation: retrieved.continuation }))
+      for (const prompt of ['Prepare an executive brief', 'Support the bounded decision', 'Board; Finance']) {
+        if (next.status === 'CONFIRMATION_REQUIRED') break
+        next = await planOutcomeStudioRequest(args(state, { prompt, continuation: next.continuation }))
+      }
+      expect(next.status).toBe('CONFIRMATION_REQUIRED')
+      expect(state.deps.readKcpRuntimeEvidence).toHaveBeenCalled()
+      expect(state.deps.readKcpRuntimeEvidence.mock.calls.every(([value]) => value.planningEvidenceVersion
+        === (version || OUTCOME_PLANNING_EVIDENCE_VERSIONS.V1))).toBe(true)
+      if (version === OUTCOME_PLANNING_EVIDENCE_VERSIONS.V2) expect(next.intent.runtimeIntegrity.frameworkHandoff.claimBoundaries).toEqual(boundaries)
+      expect(JSON.stringify({ rows: state.rows, audits: state.audits })).toBe(before)
+    })
+  it.each(['unknown', null, {}])('rejects unsupported stored planning version %p before issuing a continuation', async (version) => {
+    const state = fixture()
+    state.runtime.planningEvidence.contractVersion = version
+    const saved = await confirm(state, await complete(state))
+    const before = JSON.stringify({ rows: state.rows, audits: state.audits })
+    await expect(retrieveOutcomeStudioRequestPlan({ ...args(state), requestId: saved.requestId, planId: saved.plan.planId }))
+      .rejects.toMatchObject({ code: 'OUTCOME_PLANNING_EVIDENCE_VERSION_UNSUPPORTED', status: 409 })
+    expect(JSON.stringify({ rows: state.rows, audits: state.audits })).toBe(before)
+  })
   it('infers the exact Parlon request and reaches confirmation without unnecessary questions or writes', async () => {
     const prompt = 'Create a Commercial Strategy and Decision Paper for Parlon leadership using the current governed Parlon evidence base. Focus on how Parlon should move from a coherent replacement proposition to a repeatable, evidence-backed buying decision system. Preserve all evidence boundaries, claim restrictions and governance gates.'
     const resolution = {
@@ -595,6 +634,165 @@ describe('prompt-only planning contract', () => {
     await expect(confirm(state, preview)).rejects.toMatchObject({ status: 409, details: { field: 'planningEvidence' } })
     expect(state.rows).toHaveLength(0)
     expect(state.audits).toHaveLength(0)
+  })
+})
+
+describe('source proposal planning orchestration', () => {
+  it.each(['v1', 'v2'])('confirms and reopens the same native %s proposal through the real candidate/compiler without redispatch', async version => {
+    const native = await makeNativeSourceAssertionFixture(), state = fixture()
+    const frameworkState = structuredClone(state.runtime.framework_state)
+    frameworkState.lock.snapshot = native.input.sourceSnapshot.inventoryReceipt.frozenMembership.body.lockTruthRecord
+    frameworkState.sections.customer_context.accepted.supportingEvidenceRefs = native.evidence.map(row => row.evidenceObjectId)
+    state.runtime = buildOutcomePlanningRuntimeEvidence({ planningEvidenceVersion: OUTCOME_PLANNING_EVIDENCE_VERSIONS.V2,
+      handoff: { claimBoundaries: FRAMEWORK_OUTCOME_CLAIM_TYPES.map(claimType => ({ claimType,
+        policyVersion: FRAMEWORK_OUTCOME_HANDOFF_POLICY_VERSION, status: 'BLOCKED_UNLESS_ACCEPTED_EVIDENCE_AND_BOUNDARY_PASS' })) },
+      runtimeInstance: { ...state.runtime, ...native.runtime,
+      frameworkKey: 'VMF', updatedAt: new Date(runtimeUpdatedAt), framework_state: frameworkState },
+    frameworkPackage: { packageKey: native.runtime.packageKey, version: native.runtime.packageVersion,
+      sections: Object.keys(frameworkState.sections).map(sectionKey => ({ sectionKey,
+        runtimePath: `framework_state.sections.${sectionKey}`, required: true, sectionMode: 'GUIDED' })) } })
+    const structure = '1. Response purpose\n2. Source statements\n3. Limitations'
+    const contents = {
+      'executive-brief': `# Executive Brief\n\n## Required Structure\n${structure}\n\n## Governance Rules\n- Preserve source attribution and unknowns.`,
+      'executive-brief-schema': `# Executive Brief Schema\n\n## Required Structure\n${structure}\n\n## Prohibited Content\n- Unsupported certainty`,
+      'adaptive-reasoning-layer': 'pack:\n  key: adaptive-reasoning-layer\n  principle: Preserve source attribution.\ntruth_binding_rules:\n  must_preserve:\n    - Exact source wording\n  must_not:\n    - Invent business proof\nreasoning_stages:\n  - key: assess\n    purpose: Identify source limitations\nsafety_gates:\n  - key: truth\n    outcome: Preserve current evidence',
+      'rendering-layer': 'pack:\n  key: rendering-layer\n  principle: Render the recorded source.\nrendering_rules:\n  must_include:\n    - Source limitations\n  must_not:\n    - Add unsupported certainty\ncustomer_safe_output:\n  sections:\n    - Source statements\n  prohibited:\n    - Unsupported claims\nexport_rules:\n  DOCUMENT:\n    allowed: true\n    customer_content_only: true\n  MARKDOWN:\n    allowed: true\n    customer_content_only: true',
+    }
+    state.binding.selectedByLayer.REASONING = state.binding.mandatorySafeguards.filter(pack => pack.packType === 'ARL')
+    const packs = Object.values(state.binding.selectedByLayer).flat()
+    for (const pack of packs) if (contents[pack.packKey]) {
+      pack.contentHash = `sha256:${createHash('sha256').update(contents[pack.packKey]).digest('hex')}`
+      pack.contentFormat = ['executive-brief', 'executive-brief-schema'].includes(pack.packKey) ? 'MARKDOWN' : 'YAML'
+      if (pack.packType === 'ARL') pack.boundary = 'GENERATION_CONTEXT'
+      if (pack.packType === 'RL') pack.boundary = 'POST_GENERATION_VALIDATION'
+    }
+    state.binding.lineage.contentHashes = packs.map(pack => pack.contentHash)
+    state.deps.loadPackContent = jest.fn(async ({ packId, versionId }) => {
+      const pack = packs.find(row => row.packId === packId && row.versionId === versionId)
+      return { ...pack, available: true, content: contents[pack.packKey] }
+    })
+    state.deps.readOutcomeEvidenceContractSnapshot = jest.fn(async () => structuredClone(native.input.sourceSnapshot))
+    if (version === 'v1') state.deps.getSourceAssertionProposalContext = candidate => getSourceAssertionProposalContext(candidate)
+    state.deps.sourceAssertionProposalProviderAdapter = jest.fn(async ({ proposalContext }) => ({
+      assignments: proposalContext.sections.map((section, index) => ({ targetSectionKey: section.targetSectionKey,
+        representation: index === 0 ? 'REQUEST_CONTEXT' : index === 2 ? 'RECORDED_LIMITATIONS' : 'SOURCE_ASSERTIONS',
+        assertionIds: index === 1 ? proposalContext.assertions.map(row => row.evidenceReference) : [],
+        ...(version === 'v2' ? { narrative: index === 1 ? 'The source describes a public reference service and document intake, without independent verification.' : '',
+          requestUse: index === 0 ? 'PURPOSE' : null } : {}) })), omissions: [],
+      providerReceipt: { requestedModel: 'gpt-5.2', returnedModel: 'gpt-5.2', responseId: 'resp_native_unit', requestId: null,
+        requestHash: 'e'.repeat(64), responseHash: 'f'.repeat(64), requestedAt: runtimeUpdatedAt, receivedAt: runtimeUpdatedAt },
+    }))
+    const nativeArgs = payload => ({ ...args(state, payload), runtimeInstanceId: native.runtime._id })
+    let preview = await planOutcomeStudioRequest(nativeArgs({ prompt: 'Prepare an executive brief for Executive Team in Markdown.' }))
+    const answers = { outcome: 'Summarise attributed sources', decisionPurpose: 'Identify what the sources state and what remains unknown',
+      audience: 'Executive Team', format: 'Markdown', channel: 'skip', requirements: 'skip' }
+    for (let count = 0; preview.status === 'CLARIFICATION_REQUIRED' && count < 7; count++) {
+      const field = JSON.parse(encryption.decrypt(preview.continuation, receiptKey)).field
+      preview = await planOutcomeStudioRequest(nativeArgs({ prompt: answers[field], continuation: preview.continuation }))
+    }
+    expect(preview.status).toBe('CONFIRMATION_REQUIRED')
+    expect(preview.nativeSourceProposal).toMatchObject({ status: 'PROPOSED', assertions: expect.any(Array) })
+    const descriptor = JSON.parse(encryption.decrypt(preview.continuation, receiptKey)).sourceAssertionProposal
+    expect(descriptor.contractVersion).toBe(`native-source-assertion-draft-proposal.${version}`)
+    const saved = await confirmOutcomeStudioRequestPlan({ ...nativeArgs({ continuation: preview.continuation, confirm: true }), requestId: preview.requestId })
+    expect(saved.plan.nativeSourceProposal).toEqual({ ...preview.nativeSourceProposal, status: 'CONFIRMED' })
+    expect(state.rows).toHaveLength(1)
+    expect(readRuntimeEvidenceToMeaningContract(state.rows[0]).inputs.composition.sourceAssertionProposal).toEqual(descriptor)
+    expect(readRuntimeEvidenceToMeaningContract(state.rows[0]).inputs.composition.nativeDraftAuthoring)
+      .toEqual({ contractVersion: 'native-source-authoring.v1' })
+    const storedContract = state.rows[0].payload.evidenceToMeaning.contractJson
+    const reopened = await retrieveOutcomeStudioRequestPlan({ ...nativeArgs(), requestId: saved.requestId, planId: saved.plan.planId })
+    expect(reopened.plan.nativeSourceProposal).toEqual(saved.plan.nativeSourceProposal)
+    expect(reopened.plan.evidenceToMeaning.contractHash).toBe(saved.plan.evidenceToMeaning.contractHash)
+    expect(JSON.parse(encryption.decrypt(reopened.continuation, receiptKey)).sourceAssertionProposal).toEqual(descriptor)
+    const retried = await confirmOutcomeStudioRequestPlan({ ...nativeArgs({ continuation: preview.continuation, confirm: true }), requestId: preview.requestId })
+    expect(retried.plan.planId).toBe(saved.plan.planId)
+    expect(state.rows[0].payload.evidenceToMeaning.contractJson).toBe(storedContract)
+    expect(state.deps.sourceAssertionProposalProviderAdapter).toHaveBeenCalledTimes(1)
+    expect(state.rows).toHaveLength(1)
+  })
+  // The validated native context/candidate is a unit boundary here. Native
+  // membership/compiler tests and the real application prove that boundary.
+  const prepared = async () => {
+    const state = fixture(), initial = await complete(state)
+    const opened = JSON.parse(encryption.decrypt(initial.continuation, receiptKey))
+    const candidate = await buildOutcomeKnowledgeCompositionPlanForRuntime({ actorUserId: ids.actor,
+      runtimeInstanceId: ids.runtime, scopes: { fixture: true }, consumerIntent: opened.intent,
+      requestScope: { requestId: initial.requestId, runtimeInstanceId: String(ids.runtime),
+        tenantId: String(ids.tenant), customerId: String(ids.customer) }, requestAssociation: { sessionId: '' },
+      expectedRuntimeUpdatedAt: runtimeUpdatedAt, deps: state.deps })
+    state.deps.buildKcpCandidate = jest.fn(async () => candidate)
+    state.deps.getSourceAssertionProposalContext = jest.fn(() => ({ contextHash: 'a'.repeat(64),
+      sourceSnapshotHash: 'b'.repeat(64), targetReceiptFingerprint: 'c'.repeat(64), requestHash: 'd'.repeat(64),
+      assertions: [{ evidenceReference: 'evidence_unit' }], sections: [{ targetSectionKey: 'findings' }] }))
+    state.deps.sourceAssertionProposalProviderAdapter = jest.fn(async () => ({
+      assignments: [{ targetSectionKey: 'findings', representation: 'SOURCE_ASSERTIONS', assertionIds: ['evidence_unit'] }], omissions: [],
+      providerReceipt: { requestedModel: 'gpt-5.2', returnedModel: 'gpt-5.2', responseId: 'resp_unit', requestId: null,
+        requestHash: 'e'.repeat(64), responseHash: 'f'.repeat(64), requestedAt: runtimeUpdatedAt, receivedAt: runtimeUpdatedAt },
+    }))
+    return { state, initial }
+  }
+  const preview = (state, continuation) => planOutcomeStudioRequest(args(state, { prompt: 'Review this source proposal', continuation }))
+  it('obtains one proposal then reuses its exact signed descriptor without another call', async () => {
+    const { state, initial } = await prepared()
+    const result = await preview(state, initial.continuation)
+    const opened = JSON.parse(encryption.decrypt(result.continuation, receiptKey))
+    expect(opened.sourceAssertionProposal).toMatchObject({ contextHash: 'a'.repeat(64), providerReceipt: { responseId: 'resp_unit' } })
+    expect(state.deps.buildKcpCandidate.mock.calls[1][0].deps.sourceAssertionProposal).toEqual(opened.sourceAssertionProposal)
+    expect(result.continuation.length).toBeLessThanOrEqual(32768)
+    const again = await preview(state, result.continuation)
+    expect(JSON.parse(encryption.decrypt(again.continuation, receiptKey)).sourceAssertionProposal).toEqual(opened.sourceAssertionProposal)
+    expect(state.deps.sourceAssertionProposalProviderAdapter).toHaveBeenCalledTimes(1)
+    expect(state.deps.getSourceAssertionProposalContext).toHaveBeenCalledTimes(1)
+    // A different, non-native candidate cannot consume the cached proposal.
+    await expect(confirm(state, result)).rejects.toMatchObject({ status: 409 })
+    expect(state.deps.sourceAssertionProposalProviderAdapter).toHaveBeenCalledTimes(1)
+    expect(state.rows).toHaveLength(0)
+  })
+  it('discards the old proposal on explicit re-resolution before planning anything again', async () => {
+    const { state, initial } = await prepared(), result = await preview(state, initial.continuation)
+    state.deps.getSourceAssertionProposalContext.mockReturnValue(null)
+    const next = await planOutcomeStudioRequest(args(state, { prompt: 'Executive brief', action: 'RE_RESOLVE', continuation: result.continuation }))
+    expect(JSON.parse(encryption.decrypt(next.continuation, receiptKey)).sourceAssertionProposal).toBeUndefined()
+    expect(state.deps.sourceAssertionProposalProviderAdapter).toHaveBeenCalledTimes(1)
+  })
+  it('does not retry when the deterministic rebuild rejects a changed proposal binding', async () => {
+    const { state, initial } = await prepared()
+    state.deps.buildKcpCandidate.mockImplementationOnce(state.deps.buildKcpCandidate.getMockImplementation())
+      .mockRejectedValueOnce(Object.assign(new Error('Changed binding'), { status: 409, code: 'NATIVE_SOURCE_ASSERTION_PROPOSAL_INVALID' }))
+    await expect(preview(state, initial.continuation)).rejects.toMatchObject({ status: 409 })
+    expect(state.deps.sourceAssertionProposalProviderAdapter).toHaveBeenCalledTimes(1)
+    expect(state.rows).toHaveLength(0)
+  })
+  it('rejects an oversized descriptor before candidate rebuild or persistence', async () => {
+    const { state, initial } = await prepared()
+    state.deps.sourceAssertionProposalProviderAdapter.mockResolvedValue({ assignments: ['x'.repeat(4000)], omissions: [], providerReceipt: {} })
+    await expect(preview(state, initial.continuation)).rejects.toMatchObject({ status: 503,
+      details: { reason: 'DESCRIPTOR_BUDGET', field: 'proposal', observedBytes: expect.any(Number), maxBytes: 4000 } })
+    expect(state.deps.buildKcpCandidate).toHaveBeenCalledTimes(1)
+    expect(state.rows).toHaveLength(0)
+  })
+  it('rejects a final encrypted continuation above the actual route limit', async () => {
+    const { state, initial } = await prepared()
+    const opened = JSON.parse(encryption.decrypt(initial.continuation, receiptKey))
+    let token = initial.continuation
+    opened.intent.requirements = ['']
+    while (token.length < 32200) {
+      opened.intent.requirements[0] += 'x'.repeat(50)
+      token = encryption.encrypt(JSON.stringify(opened), receiptKey)
+    }
+    expect(token.length).toBeLessThan(32768)
+    await expect(preview(state, token)).rejects.toMatchObject({ code: 'OUTCOME_PLANNING_RECEIPT_UNAVAILABLE', status: 503 })
+    expect(state.deps.sourceAssertionProposalProviderAdapter).toHaveBeenCalledTimes(1)
+    expect(state.rows).toHaveLength(0)
+  })
+  it('does not create a plan or retry a failed provider preview', async () => {
+    const { state, initial } = await prepared()
+    state.deps.sourceAssertionProposalProviderAdapter.mockRejectedValue(Object.assign(new Error('Unavailable'), { status: 503 }))
+    await expect(preview(state, initial.continuation)).rejects.toMatchObject({ status: 503 })
+    expect(state.deps.sourceAssertionProposalProviderAdapter).toHaveBeenCalledTimes(1)
+    expect(state.deps.buildKcpCandidate).toHaveBeenCalledTimes(1)
+    expect(state.rows).toHaveLength(0)
   })
 })
 

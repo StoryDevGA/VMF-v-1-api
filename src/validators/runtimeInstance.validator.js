@@ -25,6 +25,7 @@ import { createBodyValidator, createParamsValidator, createQueryValidator } from
 import { customerReportUrlSchema, customerSuppliedResearchInputSchema, validateCustomerReportSubmission } from '../services/customerSuppliedResearchContract.js'
 import { evidenceDraftQualificationRequestSchema } from '../services/evidenceDraftQualification.js'
 import { parsePostLockEvidenceListQuery, isPostLockEvidenceListError } from '../services/postLockEvidenceListContract.js'
+import { OUTCOME_ARL_REVIEW_DIMENSIONS } from '../services/outcomeArlReviewContract.js'
 
 export const validatePostLockEvidenceSubmission = createBodyValidator(postLockSubmissionSchema)
 export const validatePostLockImpactDecision = createBodyValidator(postLockImpactRequestSchema)
@@ -1208,6 +1209,7 @@ const generateRuntimeOutcomeResponseSchema = z.object({
     .optional()
     .default(false),
 }).strict()
+
 const discardRuntimeOutcomeDraftSchema = z.object({
   expectedUpdatedAt: expectedUpdatedAtSchema,
 }).strict()

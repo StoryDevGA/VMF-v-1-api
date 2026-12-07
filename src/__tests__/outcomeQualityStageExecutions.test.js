@@ -42,7 +42,67 @@ import {
   createOutcomeQualityStageExecution,
   hashOutcomeQualityStageValue,
   serializeOutcomeQualityStageExecution,
+  createOutcomeReviewedPreviewAdoption,
+  assertOutcomeQualityStageRetryLineage,
 } from '../services/outcomeQualityStageExecutionService.js'
+
+test('reviewed preview adoption refuses an unverified pair before either stage is written', async () => {
+  const session = { withTransaction: jest.fn(async callback => callback()), endSession: jest.fn(async () => {}) }
+  const verifyAdoption = jest.fn(async () => { throw new Error('Saved review changed') })
+  const buildArlArgs = jest.fn()
+  const adoption = { contractVersion: 'reviewed-preview-adoption.v1' }
+  await expect(createOutcomeReviewedPreviewAdoption({
+    adoption, workingDraft: { executionIdentity: { reviewedPreviewAdoption: adoption } },
+    verifyAdoption, buildArlArgs,
+    deps: { mongoose: { startSession: async () => session }, assertTransactionSupport: jest.fn() },
+  })).rejects.toThrow('Saved review changed')
+  expect(verifyAdoption).toHaveBeenCalledWith(session)
+  expect(buildArlArgs).not.toHaveBeenCalled()
+  expect(session.endSession).toHaveBeenCalledTimes(1)
+})
+
+test('reviewed preview adoption requires matching original failed ARL and immutable cohort', () => {
+  const hash = 'a'.repeat(64)
+  const source = { stageExecutionId: 'framework', outputFingerprint: hash }
+  const latest = { stageExecutionId: 'draft', stageKey: 'WORKING_DRAFT', status: 'SUCCEEDED', attemptNumber: 1,
+    attemptFingerprint: hash, outputFingerprint: hash, planFingerprint: hash, qualityRunId: 'run',
+    inputSnapshot: { sourceStage: source } }
+  const remediation = { stageKey: 'ARL_MEANING_REVIEW', status: 'FAILED',
+    failure: { failureCode: 'ARL_MEANING_REVIEW_REQUIRED_CHANGE' },
+    inputSnapshot: { sourceStage: { stageExecutionId: 'draft', outputFingerprint: hash } } }
+  const candidate = { stageKey: 'WORKING_DRAFT', status: 'SUCCEEDED', planFingerprint: hash, qualityRunId: 'run',
+    predecessorStageExecutionId: 'draft', predecessorAttemptFingerprint: hash, inputSnapshot: { sourceStage: source },
+    executionIdentity: { executionMode: 'REVIEWED_PREVIEW_ADOPTION',
+      reviewedPreviewAdoption: { sourceStageExecutionId: 'draft', sourceOutputFingerprint: hash } } }
+  expect(() => assertOutcomeQualityStageRetryLineage({ candidate, latest, source, remediation })).not.toThrow()
+  expect(() => assertOutcomeQualityStageRetryLineage({ candidate, latest, source,
+    remediation: { ...remediation, status: 'SUCCEEDED' } })).toThrow()
+  expect(() => assertOutcomeQualityStageRetryLineage({ candidate: { ...candidate, qualityRunId: 'other' },
+    latest, source, remediation })).toThrow()
+})
+
+test('native expression revisions retain the exact failed RL and narrative lineage', () => {
+  const digest = 'a'.repeat(64)
+  const source = { stageExecutionId: 'narrative', outputFingerprint: digest }
+  const latest = { stageKey: 'OUTPUT_SHAPING', status: 'SUCCEEDED', stageExecutionId: 'shaping',
+    attemptNumber: 1, attemptFingerprint: digest, outputFingerprint: digest, qualityRunId: 'run', planFingerprint: digest,
+    inputSnapshot: { sourceStage: source } }
+  const remediation = { stageKey: 'RENDERED_EXPRESSION_RL', status: 'FAILED', stageExecutionId: 'rl2',
+    attemptNumber: 2, attemptFingerprint: digest, failure: { failureCode: 'RENDERED_EXPRESSION_RL_REQUIRED_CHANGE' },
+    inputSnapshot: { sourceStage: { stageExecutionId: 'shaping', attemptFingerprint: digest, outputFingerprint: digest } } }
+  const candidate = { stageKey: 'OUTPUT_SHAPING', status: 'SUCCEEDED', attemptNumber: 2,
+    predecessorStageExecutionId: 'shaping', predecessorAttemptFingerprint: digest, qualityRunId: 'run', planFingerprint: digest,
+    inputSnapshot: { sourceStage: source }, outputSnapshot: { expressionProfileVersion: 'native-readable-expression.v1',
+      revisionScope: 'EXPRESSION_ONLY', revisionOfStageExecutionId: 'shaping', revisionOfOutputFingerprint: digest,
+      remediationSourceStageExecutionId: 'rl2', remediationSourceAttemptFingerprint: digest } }
+  expect(() => assertOutcomeQualityStageRetryLineage({ candidate, latest, source, remediation })).not.toThrow()
+  expect(() => assertOutcomeQualityStageRetryLineage({ candidate, latest, source,
+    remediation: { ...remediation, attemptFingerprint: 'b'.repeat(64) } })).toThrow()
+  expect(() => assertOutcomeQualityStageRetryLineage({ candidate: { ...candidate,
+    inputSnapshot: { sourceStage: { ...source, outputFingerprint: 'b'.repeat(64) } } }, latest, source, remediation })).toThrow()
+  expect(latest.status).toBe('SUCCEEDED')
+  expect(remediation.status).toBe('FAILED')
+})
 import {
   buildOutcomeNarrativePlanOutput,
   buildOutcomeShapedCandidateRevisionOutput,
@@ -144,6 +204,12 @@ describe('strict evidence lineage receipt at the quality-stage model boundary', 
     expect(Object.hasOwn(value.toObject().inputSnapshot, 'evidenceToMeaning')).toBe(false)
     expect(JSON.stringify(candidate.inputSnapshot)).toBe(before)
     expect(hashOutcomeQualityStageValue(value.toObject().inputSnapshot)).toBe(candidate.inputFingerprint)
+  })
+  it.each([null, { contractVersion: 'native-source-authoring.v9' }, { contractVersion: 'native-source-authoring.v1' }])('rejects unsupported or unbound authoring policy at the real model boundary: %j', async policy => {
+    const candidate = buildWorkingDraft()
+    candidate.inputSnapshot.evidenceToMeaning = { ...receipt(), nativeDraftAuthoring: policy }
+    refreshStageRecordFingerprints(candidate)
+    await expect(document(candidate).validate()).rejects.toBeInstanceOf(mongoose.Error.ValidationError)
   })
   it.each([
     ['null', null], ['empty', {}], ['missing projection', { ...receipt(), projectionHash: undefined }],

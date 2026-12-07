@@ -12,6 +12,8 @@ import { RENDITION_TRANSPORT } from '../services/outcomeRenditionReviewClaimCont
 import { assertAuthorisedArlReceipt } from '../services/outcomeArlTransportRecoveryService.js'
 import { assertOutcomeArlTransportReceipt } from '../services/outcomeArlTransportRecoveryService.js'
 import { createHash } from 'node:crypto'
+import { assertRlTransportReviewReceipt } from '../services/outcomeRlTransportReviewContract.js'
+import { NATIVE_EXPRESSION_PROFILE_VERSIONS } from '../utils/outcomeNativeExpressionProfile.js'
 import mongoose from 'mongoose'
 import { OUTCOME_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_PRESENTATION_EXPRESSION_PROFILE_VERSION, OUTCOME_STRUCTURED_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeRenderedExpressionRevision.js'
 import { assertCommercialOutputContract, getCommercialDiagramApplicability, OUTCOME_COMMERCIAL_CANDIDATE_TYPE, OUTCOME_COMMERCIAL_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeCommercialExpressionProfile.js'
@@ -20,6 +22,8 @@ import { OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION } from '../utils
 import { WORKING_DRAFT_COMPOSITION_VERSIONS, isWorkingDraftCompositionIdentity } from '../services/outcomeWorkingDraftCompositionService.js'
 import { resolveOutcomeAudienceRequest } from '../services/outcomeAudienceRequestResolutionService.js'
 import { resolveOutcomeCompositionRequest } from '../services/outcomeCompositionRequestResolutionService.js'
+import { assertNativeWorkingDraftWitness, assertNativeStageWitness, isNativeSourceAuthoringProjection, assertReviewedPreviewAdoptionReceipt,
+  assertNativeWorkingDraftBasis } from '../services/outcomeNativeSourceAssertionContract.js'
 
 import {
   OUTCOME_ACCEPTED_TRUTH_IDENTITY_CONTRACT_VERSION,
@@ -164,10 +168,31 @@ const consumerIntentSchema = new mongoose.Schema({
   answeredClarificationQuestions: stringArray({ max: 50, itemMax: 2000 }),
 }, { ...nestedOptions, minimize: false })
 
+const nativeOutputWitnessSchema = new mongoose.Schema({
+          contractVersion: { ...receiptString, enum: ['native-working-draft-output.v1', 'native-review-chain-output.v1', 'native-working-draft-output.v2', 'native-review-chain-output.v2', 'native-working-draft-output.v3', 'native-review-chain-output.v3', 'native-review-chain-output.v4'] },
+          adoption: { type: mongoose.Schema.Types.Mixed, default: undefined },
+          expression: { type: mongoose.Schema.Types.Mixed, default: undefined },
+          projectionHash: { ...receiptString, match: sha256Pattern },
+          outputHash: { ...receiptString, match: sha256Pattern },
+          descriptor: { type: new mongoose.Schema({
+            contractVersion: { ...receiptString, enum: ['native-source-assertion-draft-proposal.v1', 'native-source-assertion-draft-proposal.v2'] },
+            contextHash: { ...receiptString, match: sha256Pattern }, proposalHash: { ...receiptString, match: sha256Pattern },
+            sourceSnapshotHash: { ...receiptString, match: sha256Pattern }, targetReceiptFingerprint: { ...receiptString, match: sha256Pattern },
+            requestHash: { ...receiptString, match: sha256Pattern }, reviewPopulationHash: { ...receiptString, match: sha256Pattern },
+          }, nestedOptions), required: true },
+          sections: { type: [new mongoose.Schema({
+            sectionKey: { ...receiptString, match: stableKeyPattern },
+            role: { ...receiptString, enum: ['SOURCE_ASSERTION_CONTEXT', 'REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'] },
+            claimKeys: { type: [{ ...receiptString, match: stableKeyPattern }], required: true, default: undefined },
+            contentHash: { type: String, match: sha256Pattern, default: undefined },
+          }, nestedOptions)], required: true, default: undefined },
+        }, nestedOptions)
+
 const inputSnapshotSchema = new mongoose.Schema({
   workingDraftReferenceLedger: {
     type: new mongoose.Schema({
-      version: { ...receiptString, enum: ['working-draft-reference-ledger.v1'] },
+      version: { ...receiptString, enum: ['working-draft-reference-ledger.v1', 'working-draft-reference-ledger.v2'] },
+      retainedOnly: { type: mongoose.Schema.Types.Mixed, default: undefined },
       contractId: { ...receiptString, match: /^etm_[a-f0-9]{64}$/ },
       contractHash: { ...receiptString, match: sha256Pattern },
       projectionHash: { ...receiptString, match: sha256Pattern },
@@ -189,6 +214,17 @@ const inputSnapshotSchema = new mongoose.Schema({
         validate: { validator(value) { return value === `etm_${this.contractHash}` }, message: 'Evidence contract identity must match its hash.' } },
       contractHash: { ...receiptString, match: sha256Pattern },
       projectionHash: { ...receiptString, match: sha256Pattern },
+      nativeDraftAuthoring: { type: new mongoose.Schema({
+        contractVersion: { ...receiptString, enum: ['native-source-authoring.v1'] },
+      }, nestedOptions), default: undefined, validate: { validator: value => value !== null, message: 'Native authoring policy cannot be null.' } },
+      nativeWorkingDraftBasis: { type: new mongoose.Schema({
+        stageExecutionId: requiredText(200), outputFingerprint: { ...receiptString, match: sha256Pattern },
+        witness: { type: nativeOutputWitnessSchema, required: true },
+      }, nestedOptions), default: undefined, validate: { validator: value => value !== null, message: 'Native Working Draft basis cannot be null.' } },
+      nativeSourceOutput: { type: nativeOutputWitnessSchema, default: undefined,
+        validate: { validator: value => value !== null, message: 'Native output witness cannot be null.' } },
+      nativeStageOutput: { type: nativeOutputWitnessSchema, default: undefined,
+        validate: { validator: value => value !== null, message: 'Native stage witness cannot be null.' } },
     }, nestedOptions),
     default: undefined,
     validate: { validator: (value) => value !== null, message: 'Evidence lineage receipt cannot be null.' },
@@ -317,6 +353,8 @@ const failureSchema = new mongoose.Schema({
 }, nestedOptions)
 
 const executionIdentitySchema = new mongoose.Schema({
+  rlTransportReview: { type: mongoose.Schema.Types.Mixed, default: undefined },
+  reviewedPreviewAdoption: { type: mongoose.Schema.Types.Mixed, default: undefined },
   transportReceipt: { type: mongoose.Schema.Types.Mixed, default: undefined },
   authorisedReview: { type: mongoose.Schema.Types.Mixed, default: undefined },
   executionMode: requiredText(80),
@@ -494,6 +532,12 @@ const stringArrayValid = (value, { min = 0 } = {}) => Array.isArray(value)
   && value.every(nonEmptyString)
 const outputShapeValid = ({ stageKey, output, input }) => {
   if (!output || JSON.stringify(output.visibleGaps) !== JSON.stringify(input.visibleGaps)) return false
+  let nativeStageWitness
+  if (Object.hasOwn(input.evidenceToMeaning || {}, 'nativeStageOutput')) {
+    try { nativeStageWitness = assertNativeStageWitness(input.evidenceToMeaning, output) } catch { return false }
+  }
+  const nativeContext = index => Boolean(nativeStageWitness
+    && ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeStageWitness.sections[index]?.role))
   if (stageKey === OUTCOME_QUALITY_STAGES.FRAMEWORK_GUIDANCE) {
     return output.outputType === OUTCOME_QUALITY_STAGE_OUTPUT_TYPES.FRAMEWORK_GUIDANCE_ANALYSIS
       && output.schemaVersion === OUTCOME_FRAMEWORK_GUIDANCE_SCHEMA_VERSION
@@ -504,6 +548,10 @@ const outputShapeValid = ({ stageKey, output, input }) => {
       ])
   }
   if (stageKey === OUTCOME_QUALITY_STAGES.WORKING_DRAFT) {
+    let nativeWitness
+    if (Object.hasOwn(input.evidenceToMeaning || {}, 'nativeSourceOutput')) {
+      try { nativeWitness = assertNativeWorkingDraftWitness(input.evidenceToMeaning, output) } catch { return false }
+    }
     const sectionsValid = Array.isArray(output.sections)
       && output.sections.length >= 1
       && output.sections.every((section, sectionIndex) => exactKeys(section, [
@@ -514,12 +562,12 @@ const outputShapeValid = ({ stageKey, output, input }) => {
         && nonEmptyString(section.sectionKey)
         && nonEmptyString(section.title)
         && nonEmptyString(section.content)
-        && stringArrayValid(section.truthReferences, { min: 1 })
+        && stringArrayValid(section.truthReferences, { min: nativeWitness && ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWitness.sections[sectionIndex]?.role) ? 0 : 1 })
         && stringArrayValid(section.contributingActivationIds, { min: 1 })
         && stringArrayValid(section.assumptions)
         && stringArrayValid(section.gaps)
         && Array.isArray(section.claims)
-        && section.claims.length >= 1
+        && section.claims.length >= (nativeWitness && ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWitness.sections[sectionIndex]?.role) ? 0 : 1)
         && section.claims.every((claim) => exactKeys(claim, [
           'claimKey', 'statement', 'truthReferences', 'evidence', 'meaningClass', 'proofDependencies',
           'validationStatus', 'proofDisposition', 'whatCanBeSaidNow', 'blockedStrongerClaim', 'evidenceRequiredToSubstantiate',
@@ -599,7 +647,7 @@ const outputShapeValid = ({ stageKey, output, input }) => {
         'order', 'sectionKey', 'heading', 'purpose', 'keyMessages', 'truthReferences', 'qualification', 'diagramIntent',
       ]) && section.order === index + 1 && nonEmptyString(section.sectionKey)
         && nonEmptyString(section.heading) && nonEmptyString(section.purpose)
-        && stringArrayValid(section.keyMessages, { min: 1 }) && stringArrayValid(section.truthReferences, { min: 1 }))
+        && stringArrayValid(section.keyMessages, { min: 1 }) && stringArrayValid(section.truthReferences, { min: nativeContext(index) ? 0 : 1 }))
       && stringArrayValid(output.truthReferences, { min: 1 })
       && stringArrayValid(output.contributingActivationIds, { min: 1 })
       && exactKeys(output, [
@@ -663,7 +711,7 @@ const outputShapeValid = ({ stageKey, output, input }) => {
       } catch { commercial = false }
     }
     const readableRevision = exactKeys(output, [...revisionKeys, 'expressionProfileVersion'])
-      && [OUTCOME_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_PRESENTATION_EXPRESSION_PROFILE_VERSION, OUTCOME_STRUCTURED_EXPRESSION_PROFILE_VERSION].includes(output.expressionProfileVersion)
+      && [OUTCOME_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_PRESENTATION_EXPRESSION_PROFILE_VERSION, OUTCOME_STRUCTURED_EXPRESSION_PROFILE_VERSION, ...NATIVE_EXPRESSION_PROFILE_VERSIONS].includes(output.expressionProfileVersion)
     const revision = commercial || readableRevision || exactKeys(output, revisionKeys)
     return output.outputType === OUTCOME_QUALITY_STAGE_OUTPUT_TYPES.RENDERED_EXPRESSION
       && output.schemaVersion === OUTCOME_RENDERED_EXPRESSION_SCHEMA_VERSION
@@ -677,7 +725,7 @@ const outputShapeValid = ({ stageKey, output, input }) => {
         'order', 'elementId', 'sectionKey', 'heading', 'body', 'qualification', 'diagram', 'truthReferences',
       ]) && section.order === index + 1 && nonEmptyString(section.elementId)
         && nonEmptyString(section.sectionKey) && nonEmptyString(section.heading)
-        && nonEmptyString(section.body) && stringArrayValid(section.truthReferences, { min: 1 })
+        && nonEmptyString(section.body) && stringArrayValid(section.truthReferences, { min: nativeContext(index) ? 0 : 1 })
         && exactKeys(section.diagram, ['present', 'description', 'accessibleText'])
         && typeof section.diagram.present === 'boolean')
       && stringArrayValid(output.truthReferences, { min: 1 })
@@ -805,7 +853,61 @@ schema.pre('validate', function validateShape(next) {
   const input = plain(this.inputSnapshot)
   const output = plain(this.outputSnapshot)
   const failure = plain(this.failure)
+  const receipt = input?.evidenceToMeaning
+  if (NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(output?.expressionProfileVersion)
+    && (this.stageKey !== 'OUTPUT_SHAPING'
+      || receipt?.nativeStageOutput?.contractVersion !== 'native-review-chain-output.v4'
+      || receipt.nativeStageOutput.expression?.profileVersion !== output.expressionProfileVersion)) {
+    return next(shapeError('Native expression profile requires its exact expression witness.'))
+  }
+  let authored
+  try { authored = isNativeSourceAuthoringProjection({ ...receipt, mode: 'NATIVE_SOURCE_ASSERTIONS' }) }
+  catch { return next(shapeError('Native authoring policy is invalid.')) }
+  const basisStages = ['ARL_MEANING_REVIEW', 'OUTCOME_NARRATIVE_PLAN', 'OUTPUT_SHAPING', 'RENDERED_EXPRESSION_RL']
+  if (Object.hasOwn(receipt || {}, 'nativeWorkingDraftBasis')) {
+    if (!authored || !basisStages.includes(this.stageKey)) return next(shapeError('Native Working Draft basis is out of scope.'))
+    try {
+      const basis = assertNativeWorkingDraftBasis({ projection: { ...receipt, mode: 'NATIVE_SOURCE_ASSERTIONS',
+        nativeSourceDescriptor: receipt.nativeWorkingDraftBasis?.witness?.descriptor }, basis: receipt.nativeWorkingDraftBasis })
+      if (this.stageKey === 'ARL_MEANING_REVIEW' && (basis.stageExecutionId !== input.sourceStage?.stageExecutionId
+        || basis.outputFingerprint !== input.sourceStage?.outputFingerprint)) throw new TypeError()
+    } catch { return next(shapeError('Native Working Draft basis is invalid.')) }
+  } else if (authored && basisStages.includes(this.stageKey)) return next(shapeError('Native Working Draft basis is required.'))
+  if (authored && this.status === 'SUCCEEDED'
+    && ((this.stageKey === 'WORKING_DRAFT' && !receipt.nativeSourceOutput)
+      || (['OUTCOME_NARRATIVE_PLAN', 'OUTPUT_SHAPING'].includes(this.stageKey) && !receipt.nativeStageOutput))) {
+    return next(shapeError('Native authored output witness is required.'))
+  }
+  if (Object.hasOwn(input?.evidenceToMeaning || {}, 'nativeSourceOutput')
+    && (this.stageKey !== 'WORKING_DRAFT' || this.status !== 'SUCCEEDED')) {
+    return next(shapeError('Native output witness requires a successful Working Draft.'))
+  }
+  if (Object.hasOwn(input?.evidenceToMeaning || {}, 'nativeStageOutput')
+    && (!['OUTCOME_NARRATIVE_PLAN', 'OUTPUT_SHAPING'].includes(this.stageKey) || this.status !== 'SUCCEEDED')) {
+    return next(shapeError('Native stage witness requires successful Narrative or Shaping.'))
+  }
   const identity = plain(this.executionIdentity)
+  if (identity?.rlTransportReview) {
+    try {
+      const review = assertRlTransportReviewReceipt(identity.rlTransportReview)
+      if (this.stageKey !== 'RENDERED_EXPRESSION_RL'
+        || this.attemptNumber !== (review.contractVersion === 'rl-reasoning-review.v1' ? 27 : review.contractVersion === 'rl-rendering-cue-review.v1' ? 26 : review.contractVersion === 'rl-schema-title-review.v1' ? 23 : review.contractVersion === 'rl-requirement-applicability-review.v1' ? 16 : review.contractVersion === 'rl-approved-meaning-review.v1' ? 13 : review.contractVersion === 'rl-rendered-outline-review.v1' ? 11 : review.contractVersion === 'rl-plain-rendered-review.v1' ? 10 : review.contractVersion === 'rl-render-audit-review.v1' ? 6
+          : review.contractVersion === 'rl-selected-output-contract-review.v1' ? 5 : 2)
+        || this.predecessorStageExecutionId !== review.failedStageExecutionId
+        || this.predecessorAttemptFingerprint !== review.failedAttemptFingerprint
+        || input.sourceStage?.outputFingerprint !== review.sourceOutputFingerprint) throw new TypeError()
+    } catch { return next(shapeError('RL transport review identity is invalid.')) }
+  }
+  if (identity?.reviewedPreviewAdoption) {
+    try {
+      if (!['WORKING_DRAFT', 'ARL_MEANING_REVIEW'].includes(this.stageKey)
+        || this.status !== 'SUCCEEDED' || identity.executionMode !== 'REVIEWED_PREVIEW_ADOPTION') throw new TypeError()
+      const adoption = assertReviewedPreviewAdoptionReceipt(identity.reviewedPreviewAdoption, receipt.projectionHash)
+      const witness = this.stageKey === 'WORKING_DRAFT' ? receipt.nativeSourceOutput : receipt.nativeWorkingDraftBasis?.witness
+      if (witness?.contractVersion !== 'native-working-draft-output.v3'
+        || hash(witness.adoption) !== hash(adoption)) throw new TypeError()
+    } catch { return next(shapeError('Reviewed preview adoption identity is invalid.')) }
+  }
   const providerConfigurationVersion = String(identity?.providerConfigurationVersion || '').trim()
   if (this.stageKey === 'WORKING_DRAFT' && output?.compositionVersion && !isWorkingDraftCompositionIdentity({ version: output.compositionVersion, configurationVersion: providerConfigurationVersion })) return next(shapeError('Working Draft composition identity is invalid.'))
   try {
@@ -854,10 +956,19 @@ schema.pre('validate', function validateShape(next) {
   const ledgerSources = acceptedSections.map((section) => input?.lockedTruth?.acceptedTruthIdentityContractVersion
     === OUTCOME_ACCEPTED_TRUTH_IDENTITY_CONTRACT_VERSION ? section.stateSectionKey : section.sectionKey)
   const ledgerPayload = referenceLedger ? Object.fromEntries(Object.entries(referenceLedger).filter(([key]) => key !== 'fingerprint')) : null
+  const retainedOnly = referenceLedger?.retainedOnly
+  const adoption = receipt?.nativeSourceOutput?.adoption
+  const retainedOnlyValid = Boolean(referenceLedger?.version === 'working-draft-reference-ledger.v2'
+    && receipt?.nativeSourceOutput?.contractVersion === 'native-working-draft-output.v3'
+    && retainedOnly && exactKeys(retainedOnly, ['claimKey', 'decisionKey', 'reviewExecutionId', 'reviewedCandidateSha256'])
+    && retainedOnly.claimKey === adoption?.omittedClaimKey && retainedOnly.decisionKey === adoption?.omittedDecisionKey
+    && retainedOnly.reviewExecutionId === adoption?.reviewExecutionId
+    && retainedOnly.reviewedCandidateSha256 === adoption?.reviewedCandidateSha256)
   const referenceLedgerInvalid = referenceLedger !== undefined && (
     !referenceLedger || this.stageKey !== OUTCOME_QUALITY_STAGES.WORKING_DRAFT
     || input?.evidenceToMeaning?.contractVersion !== 'evidence-to-draft-provider.v2'
-    || referenceLedger.version !== 'working-draft-reference-ledger.v1'
+    || (!retainedOnlyValid && referenceLedger.version !== 'working-draft-reference-ledger.v1')
+    || (referenceLedger.version === 'working-draft-reference-ledger.v1' && retainedOnly !== undefined)
     || ['contractId', 'contractHash', 'projectionHash'].some((key) => referenceLedger[key] !== input.evidenceToMeaning[key])
     || referenceLedger.fingerprint !== hash(ledgerPayload)
     || Buffer.byteLength(JSON.stringify(referenceLedger)) > 120000
@@ -873,7 +984,8 @@ schema.pre('validate', function validateShape(next) {
       return !admitted || !admitted.targetSectionKeys.includes(section.sectionKey)
         || new Set(claim.truthReferences || []).size !== claim.truthReferences?.length
         || !sameSet(claim.truthReferences, admitted.targetSectionKeys)
-    })) || referenceLedger.claims.some((claim) => claim.targetSectionKeys.some((key) =>
+    })) || referenceLedger.claims.some((claim) => !(retainedOnlyValid && claim.claimKey === retainedOnly.claimKey)
+      && claim.targetSectionKeys.some((key) =>
       output?.sections?.filter((section) => section.sectionKey === key)
         .flatMap((section) => section.claims || []).filter((row) => row.claimKey === claim.claimKey).length !== 1))))
   )

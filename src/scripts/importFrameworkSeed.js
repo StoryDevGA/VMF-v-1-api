@@ -1,5 +1,6 @@
 import fs from 'fs'
 import { inspectDiscoveryPolicy } from '../services/discoveryPolicyContract.js'
+import { runtimeSupportAssetOwnerKeys } from '../services/runtimeSupportAssetService.js'
 import crypto from 'node:crypto'
 import path from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
@@ -1394,8 +1395,17 @@ const buildRuntimeSupportAssetImportStep = ({
   const frameworkPackage = packageStep?.records?.[0]
   if (!frameworkPackage) return null
 
+  const declaredOwners = runtimeSupportAssetOwnerKeys(frameworkPackage)
+  // Older draft seed packs have no resolved lock yet. Their validated bundle
+  // declares the owners; active package readers still require a real lock.
+  if (!declaredOwners.size) for (const [model, type] of [
+    [RuntimeSkill, 'RuntimeSkill'], [RuntimeAgent, 'RuntimeAgent'], [WorkflowPolicy, 'WorkflowPolicy'],
+  ]) for (const row of importEntries.find(entry => entry.model === model)?.records || []) {
+    declaredOwners.add(`${type}:${normalizeToken(row.key)}`)
+  }
+
   const records = supportAssetManifest.assetRecords
-    .filter((asset) => String(asset?.targetType || '').trim() === 'RuntimeSkill')
+    .filter((asset) => declaredOwners.has(`${String(asset?.targetType || '').trim()}:${normalizeToken(asset.targetKey)}`))
     .filter((asset) => Boolean(asset.runtimeContent && asset.runtimeContentHash))
     .map((asset) => ({
       stableId: `${normalizeToken(frameworkPackage.packageKey)}@${String(frameworkPackage.version || '').trim()}:${normalizeToken(asset.assetKey)}`,
@@ -1403,7 +1413,7 @@ const buildRuntimeSupportAssetImportStep = ({
       packageKey: frameworkPackage.packageKey,
       packageVersion: frameworkPackage.version,
       assetKey: normalizeToken(asset.assetKey),
-      ownerType: 'RuntimeSkill',
+      ownerType: String(asset.targetType).trim(),
       ownerKey: normalizeToken(asset.targetKey),
       assetType: normalizeEnumToken(asset.assetType) || 'OTHER',
       mimeType: mimeTypeForAssetFile(asset.fileName),

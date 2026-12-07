@@ -30,7 +30,8 @@ import {
 import {
   buildOutcomeStudioProviderSafeRequest,
 } from '../services/outcomeStudioProviderSafeContextService.js'
-import { createOpenAiOutcomeFrameworkGuidanceProviderAdapter } from '../services/openAiOutcomeFrameworkGuidanceProviderAdapter.js'
+import { createOpenAiOutcomeFrameworkGuidanceProviderAdapter, formatFrameworkGuidanceTimeoutReason } from '../services/openAiOutcomeFrameworkGuidanceProviderAdapter.js'
+import logger from '../config/logger.js'
 import { buildGovernedReasoningProviderSelection, buildGovernedReasoningBoundarySelection } from '../services/governedReasoningRuntimeService.js'
 import { executeOutcomeFrameworkGuidance } from '../services/outcomeFrameworkGuidanceExecutionService.js'
 import { executeOutcomeWorkingDraft } from '../services/outcomeWorkingDraftExecutionService.js'
@@ -674,6 +675,8 @@ describe('OpenAI framework/guidance provider profile', () => {
     expect(requestBody.instructions).toContain('explicitly labelled hypothesis')
     expect(requestBody.instructions).toContain('Do not mention ARL, RL, internal quality stages')
     expect(requestBody.instructions).toContain('do not emit newline or other control characters')
+    expect(requestBody.instructions).toContain('never emit credentials or assignment-shaped text')
+    expect(requestBody.instructions).toContain('Keep exact guidance reference tokens in their required reference fields')
     expect(requestBody.instructions).not.toContain('ARL approval is still required downstream')
     expect(result.metadata.configurationVersion)
       .toBe(OUTCOME_FRAMEWORK_GUIDANCE_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V8_SINGLE_LINE_TEXT)
@@ -1216,6 +1219,94 @@ describe('OpenAI framework/guidance provider profile', () => {
     })
     expect(caught.message).not.toContain('secret cancellation transport detail')
     expect(fetchImpl.mock.calls.map(([, options]) => options.method)).toEqual(['POST', 'GET', 'POST'])
+    expect(caught.details.timeoutDiagnostic).toMatchObject({ phase: 'POLL_GET', timeoutBoundary: 'REQUEST_TIMEOUT',
+      responseId: 'resp_framework_qa', remoteStatus: 'queued', cancellation: 'NETWORK_FAILED' })
+  })
+
+  test('identifies an initial POST timeout without inventing a response or exposing transport prose', async () => {
+    const warnings = jest.spyOn(logger, 'warn').mockImplementation(() => {})
+    const fetchImpl = jest.fn().mockRejectedValue(Object.assign(new Error('api_key=private-transport-text'), { name: 'AbortError' }))
+    const caught = await makeAdapter({ fetchImpl, now: () => 0 })({ providerContext: {} }).catch(error => error)
+    expect(caught.details.timeoutDiagnostic).toEqual({ contractVersion: 'framework-guidance-timeout.v1',
+      phase: 'INITIAL_POST', timeoutBoundary: 'REQUEST_TIMEOUT', lastHttpStatus: null,
+      responseId: null, httpRequestId: null, remoteStatus: 'unknown', elapsedMs: 0, cancellation: 'NOT_ATTEMPTED_NO_ID' })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(formatFrameworkGuidanceTimeoutReason(caught)).toContain('phase=INITIAL_POST')
+    expect(JSON.stringify([caught.details, warnings.mock.calls])).not.toContain('private-transport-text')
+  })
+
+  test('records completion deadline while waiting to poll and never claims an expired response was cancelled', async () => {
+    let clock = 0
+    const fetchImpl = jest.fn().mockResolvedValue(response({ body: { ...providerBody(), status: 'in_progress', output: [] } }))
+    const caught = await makeAdapter({ fetchImpl, now: () => clock,
+      sleep: async () => { clock = 60000 } })({ providerContext: {} }).catch(error => error)
+    expect(caught.details.timeoutDiagnostic).toMatchObject({ phase: 'POLL_WAIT', timeoutBoundary: 'COMPLETION_DEADLINE',
+      lastHttpStatus: 200, responseId: 'resp_framework_qa', remoteStatus: 'in_progress', elapsedMs: 60000,
+      cancellation: 'NOT_ATTEMPTED_DEADLINE' })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  test.each(['ACKNOWLEDGED', 'HTTP_FAILED'])('keeps the original poll status and request ID when cancellation is %s', async outcome => {
+    const initial = response({ body: { ...providerBody(), status: 'queued', output: [] } })
+    initial.headers.get = () => 'req_original_poll_basis'
+    const cancellation = response({ body: { id: 'resp_framework_qa', status: 'cancelled' }, status: outcome === 'ACKNOWLEDGED' ? 200 : 500 })
+    cancellation.headers.get = () => 'req_cancellation_only'
+    const fetchImpl = jest.fn().mockResolvedValueOnce(initial)
+      .mockRejectedValueOnce(Object.assign(new Error('private poll error'), { name: 'AbortError' }))
+      .mockResolvedValueOnce(cancellation)
+    const caught = await makeAdapter({ fetchImpl, now: () => 0 })({ providerContext: {} }).catch(error => error)
+    expect(caught.details.timeoutDiagnostic).toMatchObject({ phase: 'POLL_GET', lastHttpStatus: 200,
+      httpRequestId: 'req_original_poll_basis', responseId: 'resp_framework_qa', remoteStatus: 'queued', cancellation: outcome })
+    expect(JSON.stringify(caught.details)).not.toContain('req_cancellation_only')
+    expect(fetchImpl.mock.calls.map(([, call]) => call.method)).toEqual(['POST', 'GET', 'POST'])
+  })
+
+  test.each(['api_key=private-header', 'req_private\nAuthorization: Bearer private', 'req_secret_private', 'req_sk-private',
+    `req_${'a'.repeat(300)}`])('excludes invalid or credential-looking operational header %j', async header => {
+    const warnings = jest.spyOn(logger, 'warn').mockImplementation(() => {})
+    const initial = response({ body: { ...providerBody(), id: 'resp_token_private', status: 'queued', output: [] } })
+    initial.headers.get = () => header
+    const fetchImpl = jest.fn().mockResolvedValueOnce(initial)
+      .mockRejectedValueOnce(Object.assign(new Error('private-poll-body'), { name: 'AbortError' }))
+      .mockRejectedValueOnce(new Error('private-cancel-body'))
+    const caught = await makeAdapter({ fetchImpl, now: () => 0 })({ providerContext: {} }).catch(error => error)
+    expect(caught.details.timeoutDiagnostic).toMatchObject({ responseId: null, httpRequestId: null, cancellation: 'NETWORK_FAILED' })
+    expect(JSON.stringify([caught.details, warnings.mock.calls, formatFrameworkGuidanceTimeoutReason(caught)]))
+      .not.toMatch(/private|Authorization|Bearer/)
+  })
+
+  test.each(['mismatched ID', 'missing ID', 'invalid JSON'])('distinguishes cancellation %s from a network failure', async kind => {
+    const cancellation = response({ body: kind === 'missing ID' ? { status: 'cancelled' }
+      : { id: 'resp_wrong_response', status: 'cancelled' } })
+    if (kind === 'invalid JSON') cancellation.json = async () => { throw new SyntaxError('private JSON body') }
+    const fetchImpl = jest.fn().mockResolvedValueOnce(response({ body: { ...providerBody(), status: 'queued', output: [] } }))
+      .mockRejectedValueOnce(Object.assign(new Error('original private timeout'), { name: 'AbortError' }))
+      .mockResolvedValueOnce(cancellation)
+    const caught = await makeAdapter({ fetchImpl, now: () => 0 })({ providerContext: {} }).catch(error => error)
+    expect(caught.details).toMatchObject({ reason: 'FRAMEWORK_GUIDANCE_PROVIDER_TIMEOUT', timeoutDiagnostic: {
+      phase: 'POLL_GET', timeoutBoundary: 'REQUEST_TIMEOUT', responseId: 'resp_framework_qa',
+      remoteStatus: 'queued', cancellation: 'INVALID_RESPONSE' } })
+    expect(JSON.stringify(caught.details)).not.toContain('private')
+    expect(formatFrameworkGuidanceTimeoutReason(caught)).toContain('cancel=INVALID_RESPONSE')
+    expect(fetchImpl.mock.calls.map(([, call]) => call.method)).toEqual(['POST', 'GET', 'POST'])
+  })
+
+  test('bounds the persisted summary without clipping long identifiers and refuses forged diagnostics', async () => {
+    const responseId = `resp_${'a'.repeat(190)}`, httpRequestId = `req_${'b'.repeat(190)}`
+    const initial = response({ body: { ...providerBody(), id: responseId, status: 'queued', output: [] } })
+    initial.headers.get = () => httpRequestId
+    const fetchImpl = jest.fn().mockResolvedValueOnce(initial)
+      .mockRejectedValueOnce(Object.assign(new Error('request failed'), { name: 'AbortError' }))
+      .mockRejectedValueOnce(new Error('cancel failed'))
+    const caught = await makeAdapter({ fetchImpl, now: () => 0 })({ providerContext: {} }).catch(error => error)
+    expect(caught.details.timeoutDiagnostic).toMatchObject({ responseId, httpRequestId })
+    const summary = formatFrameworkGuidanceTimeoutReason(caught)
+    expect(summary.length).toBeLessThanOrEqual(500)
+    expect(summary).toContain('responseId=PRESENT_SEE_DIAGNOSTIC')
+    expect(summary).toContain('httpId=PRESENT_SEE_DIAGNOSTIC')
+    expect(formatFrameworkGuidanceTimeoutReason({ details: JSON.parse(JSON.stringify(caught.details)) })).toBeNull()
+    expect(formatFrameworkGuidanceTimeoutReason({ details: { reason: 'FRAMEWORK_GUIDANCE_PROVIDER_TIMEOUT',
+      timeoutDiagnostic: { ...caught.details.timeoutDiagnostic, phase: 'api_key=private' } } })).toBeNull()
   })
 
   test.each([
@@ -1229,6 +1320,98 @@ describe('OpenAI framework/guidance provider profile', () => {
 })
 
 describe('framework/guidance orchestration contract', () => {
+  test('admits the actual adapter output before simulated GRR persistence and returns its identical result', async () => {
+    const plan = makePlan()
+    mockPackVersions(plan)
+    const { args } = executeArgs({ plan })
+    const fetchImpl = jest.fn().mockResolvedValue(response())
+    let adapterResult
+    let adapterArgs
+    let adapterCalls = 0
+    args.providerAdapterFactory.mockImplementation(({ outputContract: contract }) => {
+      const adapter = makeAdapter({ fetchImpl, outputContract: contract })
+      return configuredProviderAdapter(async (input) => {
+        adapterCalls += 1
+        adapterArgs = input
+        adapterResult = await adapter(input)
+        return adapterResult
+      })
+    })
+    const simulatedGrrSave = jest.fn()
+    args.deps.createGovernedReasoningExecution.mockImplementation(async call => {
+      const result = await call.deps.providerAdapter({ providerContext: makeContext() })
+      expect(result).toBe(adapterResult)
+      simulatedGrrSave(result)
+      const grr = makeSuccessGrr(plan)
+      grr.artifact.generatedOutput = result.output
+      return grr
+    })
+    const result = await executeOutcomeFrameworkGuidance(args)
+    expect(adapterCalls).toBe(1)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(adapterArgs.providerContext).toEqual(makeContext())
+    expect(simulatedGrrSave).toHaveBeenCalledTimes(1)
+    expect(args.deps.createOutcomeQualityStageExecution.mock.calls[0][0]).toMatchObject({ status: 'SUCCEEDED', output: adapterResult.output })
+    expect(result.stage.status).toBe('SUCCEEDED')
+  })
+
+  test.each([
+    ['unsafe recommendation', output => { output.sections[0].recommendations[0] = 'token: unit-private-value' }],
+    ['unsafe nested implication', output => { output.sections[0].implications[0] = 'person@example.test' }],
+    ['malformed shape', output => { delete output.sections[0].recommendations }],
+    ['oversized candidate', output => { output.sections[0].analysis = 'ordinary words '.repeat(10000) }],
+  ])('rejects %s before simulated GRR success and persists only one nonretryable failure', async (_label, mutate) => {
+    const plan = makePlan()
+    mockPackVersions(plan)
+    const { args } = executeArgs({ plan })
+    const output = makeOutput(plan)
+    mutate(output)
+    const before = structuredClone(output)
+    const adapter = configuredProviderAdapter(jest.fn().mockResolvedValue({ output, provider: descriptor }))
+    args.providerAdapterFactory.mockReturnValue(adapter)
+    const simulatedGrrSave = jest.fn()
+    args.deps.createGovernedReasoningExecution.mockImplementation(async call => {
+      const result = await call.deps.providerAdapter({ providerContext: {} })
+      simulatedGrrSave(result)
+      return makeSuccessGrr(plan)
+    })
+    const result = await executeOutcomeFrameworkGuidance(args)
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(simulatedGrrSave).not.toHaveBeenCalled()
+    expect(args.deps.createOutcomeQualityStageExecution).toHaveBeenCalledTimes(1)
+    const saved = args.deps.createOutcomeQualityStageExecution.mock.calls[0][0]
+    expect(saved).toMatchObject({ status: 'FAILED', failure: {
+      failureCode: 'FRAMEWORK_GUIDANCE_PROVIDER_OUTPUT_INVALID',
+      safeReason: 'Generated Framework Guidance did not pass the Writing handoff checks.', retryable: false,
+    }, executionIdentity: { grrExecutionId: '', grrRuntimeArtifactId: '' } })
+    expect(saved).not.toHaveProperty('output')
+    expect(JSON.stringify(saved.failure)).not.toContain('unit-private-value')
+    expect(result.grr).toBeNull()
+    expect(output).toEqual(before)
+  })
+
+  test('does not relabel an original adapter failure as a Writing handoff rejection', async () => {
+    const plan = makePlan()
+    mockPackVersions(plan)
+    const { args } = executeArgs({ plan })
+    const original = Object.assign(new Error('safe test timeout'), { code: 'OUTCOME_FRAMEWORK_GUIDANCE_PROVIDER_FAILED',
+      details: { reason: 'FRAMEWORK_GUIDANCE_PROVIDER_TIMEOUT' } })
+    const adapter = configuredProviderAdapter(jest.fn().mockRejectedValue(original))
+    args.providerAdapterFactory.mockReturnValue(adapter)
+    args.deps.createGovernedReasoningExecution.mockImplementation(async call => {
+      try { return await call.deps.providerAdapter({ providerContext: {} }) } catch (error) {
+        expect(error).toBe(original)
+        throw error
+      }
+    })
+    await executeOutcomeFrameworkGuidance(args)
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(args.deps.createOutcomeQualityStageExecution.mock.calls[0][0].failure).toEqual({
+      failureCode: 'FRAMEWORK_GUIDANCE_PROVIDER_TIMEOUT',
+      safeReason: 'The governed framework and guidance provider did not complete this attempt.', retryable: true,
+    })
+  })
+
   test('binds exact KCP truth and packs through GRR before persisting one typed stage', async () => {
     const plan = makePlan()
     const runtime = makeRuntime()
@@ -1621,7 +1804,8 @@ describe('framework/guidance orchestration contract', () => {
     args.deps.grrDeps = hostile
     args.deps.createGovernedReasoningExecution.mockImplementation(async (call) => {
       expect(call.deps.executionMode).toBe('LIVE_TEST')
-      expect(call.deps.providerAdapter).toBe(serverProviderAdapter)
+      expect(call.deps.providerAdapter).toEqual(expect.any(Function))
+      expect(call.deps.providerAdapter).not.toBe(hostile.providerAdapter)
       expect(call.deps.providerDescriptor).toBe(descriptor)
       expect(call.deps.providerInput).not.toBe(hostile.providerInput)
       expect(call.deps.providerInput.customerPrompt).not.toBe(hostile.providerInput.customerPrompt)
@@ -1754,6 +1938,28 @@ describe('framework/guidance orchestration contract', () => {
       executionIdentity: expect.objectContaining({ grrExecutionId: '', grrRuntimeArtifactId: '' }),
     }))
     expect(result.grr).toBeNull()
+  })
+
+  test('persists the trusted timeout summary in the existing failed stage and rejects a forged copy', async () => {
+    const fetchImpl = jest.fn().mockRejectedValue(Object.assign(new Error('private-provider-error'), { name: 'AbortError' }))
+    const failure = await makeAdapter({ fetchImpl, now: () => 0 })({ providerContext: {} }).catch(error => error)
+    const { args } = executeArgs()
+    args.deps.createGovernedReasoningExecution.mockRejectedValue(failure)
+    await executeOutcomeFrameworkGuidance(args)
+    const call = args.deps.createOutcomeQualityStageExecution.mock.calls[0][0]
+    expect(call.failure).toEqual({ failureCode: 'FRAMEWORK_GUIDANCE_PROVIDER_TIMEOUT',
+      safeReason: formatFrameworkGuidanceTimeoutReason(failure), retryable: true })
+    expect(call.failure.safeReason).toContain('phase=INITIAL_POST')
+    expect(call.failure.safeReason.length).toBeLessThanOrEqual(500)
+    const model = new OutcomeQualityStageExecution({ ...buildOutcomeQualityStageExecutionCandidate(call),
+      stageExecutionId: 'unit-fg-timeout-diagnostic', createdBy: ids.actor })
+    await expect(model.validate()).resolves.toBeUndefined()
+    const forged = executeArgs().args
+    forged.deps.createGovernedReasoningExecution.mockRejectedValue(Object.assign(new Error('private'), {
+      code: failure.code, details: JSON.parse(JSON.stringify(failure.details)) }))
+    await executeOutcomeFrameworkGuidance(forged)
+    expect(forged.deps.createOutcomeQualityStageExecution.mock.calls[0][0].failure.safeReason)
+      .toBe('The governed framework and guidance provider did not complete this attempt.')
   })
 
   test('persists response-invalid as one non-retryable FAILED stage with empty GRR lineage', async () => {
@@ -2017,6 +2223,8 @@ test('SS-040 Framework input binds exact customer contract separately from Frame
   expect(input.frameworkGuidance).toEqual(makeContext().guidance)
   expect(input).not.toHaveProperty('verifiedBusinessInformation')
   expect(body.instructions).not.toContain('Parlon')
+  expect(body.instructions).toContain('never emit credentials or assignment-shaped text')
+  expect(body.instructions).toContain('Keep exact guidance reference tokens in their required reference fields')
 })
 
 

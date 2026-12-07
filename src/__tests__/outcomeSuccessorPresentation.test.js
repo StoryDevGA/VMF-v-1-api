@@ -315,3 +315,11 @@ test('by-key SUCCEEDED readback uses actual persisted-owner content validation a
   expect(deps.writeCompletionAudit).not.toHaveBeenCalled()
   expect(deps.generateResponse).not.toHaveBeenCalled()
 })
+
+test('successor presentation retains explicit zero heading offset without changing legacy projections', () => {
+  const old = projectOutcomeSuccessorContent({ markdown: '# Title' })
+  expect(old).not.toHaveProperty('markdownHeadingOffset')
+  expect(projectOutcomeSuccessorContent({ markdown: '# Title', markdownHeadingOffset: 0 })).toEqual({ ...old, markdownHeadingOffset: 0 })
+  expect(projectOutcomeSuccessorContent({ markdown: '# Title', markdownHeadingOffset: 3 })).toEqual(old)
+  expect(projectOutcomeSuccessorContent({ markdown: '# Title', sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' })).toEqual({ ...old, sourceQuoteFormat: 'COMMONMARK_LITERAL_V1' })
+})

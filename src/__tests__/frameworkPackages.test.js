@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import mongoose from 'mongoose'
+import { createHash } from 'node:crypto'
+import RuntimeSupportAsset from '../models/RuntimeSupportAsset.js'
 import { describe, test, expect, beforeAll, beforeEach, afterAll, jest } from '@jest/globals'
 import { generateChecksum } from '../services/governanceAudit/checksumService.js'
 import { buildRuntimeReleaseCertificationBinding } from '../services/runtimeReleaseCertificationService.js'
@@ -271,6 +273,7 @@ let frameworkPackageController
 let originalFrameworkPackageSave
 let originalFrameworkPackagePopulate
 let startSessionSpy
+let supportAssetFindSpy, supportAssetInsertSpy
 
 const mockFindOneSelect = (value) => {
   const select = jest.fn().mockResolvedValue(value)
@@ -485,6 +488,8 @@ beforeAll(async () => {
   frameworkPackageController = await import('../controllers/frameworkPackage.controller.js')
 
   startSessionSpy = jest.spyOn(mongoose, 'startSession')
+  supportAssetFindSpy = jest.spyOn(RuntimeSupportAsset, 'find')
+  supportAssetInsertSpy = jest.spyOn(RuntimeSupportAsset, 'insertMany')
   originalFrameworkPackageSave = FrameworkPackage.prototype.save
   originalFrameworkPackagePopulate = FrameworkPackage.prototype.populate
 })
@@ -493,6 +498,7 @@ afterAll(() => {
   FrameworkPackage.prototype.save = originalFrameworkPackageSave
   FrameworkPackage.prototype.populate = originalFrameworkPackagePopulate
   startSessionSpy?.mockRestore()
+  supportAssetFindSpy?.mockRestore(); supportAssetInsertSpy?.mockRestore()
 })
 
 beforeEach(() => {
@@ -616,10 +622,13 @@ beforeEach(() => {
     },
   }))
 
-  AuditLog.createLog = jest.fn(async () => ({}))
+  AuditLog.createLog = jest.fn(async entry => entry.action === 'FRAMEWORK_PACKAGE_CLONED'
+    ? { _id: new mongoose.Types.ObjectId() } : {})
   AuditLog.find = jest.fn().mockReturnValue(buildFrameworkPackageQueryChain([]))
   AuditLog.countDocuments = jest.fn().mockResolvedValue(0)
   startSessionSpy.mockResolvedValue(buildSession())
+  supportAssetFindSpy.mockReturnValue(buildSessionQueryChain([]))
+  supportAssetInsertSpy.mockResolvedValue([])
   mockRedisClient.set.mockResolvedValue('OK')
   mockRedisClient.setex.mockResolvedValue('OK')
   mockRedisClient.get.mockResolvedValue('1')
@@ -1772,6 +1781,14 @@ test('POST /api/v1/super-admin/runtime-control/framework-packages returns 422 fo
       ],
       derivedFromPackageId: 'pkg-source-220',
     })
+    sourcePackage.dependencyLock.references.push({ collectionKey: 'RuntimeSkill', id: 'skill-context', key: 'context', componentVersion: 1 })
+    const sourceAsset = { stableId: 'vmf-2-3-1@2.3.1:context-guidance', frameworkKey: 'VMF', packageKey: 'vmf-2-3-1',
+      packageVersion: '2.3.1', assetKey: 'context-guidance', ownerType: 'RuntimeSkill', ownerKey: 'context',
+      assetType: 'GUIDANCE', mimeType: 'text/markdown', status: 'ACTIVE', runtimeAccessible: true,
+      storageKey: 'context.md', content: 'Unit guidance.', byteLength: 14,
+      contentHash: createHash('sha256').update('Unit guidance.').digest('hex'), createdBy: SUPER_ADMIN_ID }
+    supportAssetFindSpy.mockReturnValue(buildSessionQueryChain([sourceAsset]))
+    const originalAsset = structuredClone(sourceAsset)
     FrameworkPackage.findById.mockResolvedValue(sourcePackage)
     FrameworkPackage.findOne.mockReturnValue({
       select: jest.fn().mockResolvedValue(null),
@@ -1833,6 +1850,12 @@ test('POST /api/v1/super-admin/runtime-control/framework-packages returns 422 fo
     const clonedAudit = AuditLog.createLog.mock.calls.map(([entry]) => entry).find((entry) => entry.action === 'FRAMEWORK_PACKAGE_CLONED')
     expect(clonedAudit.diff.discoveryPolicy).toEqual(unresolvedPolicy())
     expect(clonedAudit.diff).not.toHaveProperty('discoveryPolicySummary')
+    expect(supportAssetInsertSpy).toHaveBeenCalledWith([expect.objectContaining({
+      stableId: 'vmf-2-4-1@2.4.1:context-guidance', packageKey: 'vmf-2-4-1', packageVersion: '2.4.1',
+      content: sourceAsset.content, contentHash: sourceAsset.contentHash, byteLength: 14,
+    })], expect.objectContaining({ session: expect.any(Object), ordered: true }))
+    expect(sourceAsset).toEqual(originalAsset)
+    expect(clonedAudit.diff.supportAssets).toMatchObject({ copiedCount: 1, manifestHash: expect.stringMatching(/^[a-f0-9]{64}$/), excluded: [] })
     expect(res.body.data.sections).toEqual(expect.arrayContaining([
       expect.objectContaining({
         sectionKey: 'customer_problem',
@@ -1864,7 +1887,7 @@ test('POST /api/v1/super-admin/runtime-control/framework-packages returns 422 fo
         status: 'DRAFT',
         derivedFromPackageId: ACTIVE_FRAMEWORK_PACKAGE_ID,
       }),
-    }))
+    }), expect.objectContaining({ session: expect.any(Object) }))
   })
 
   test('POST /api/v1/super-admin/runtime-control/framework-packages/:packageId/clone allows validated sources', async () => {
@@ -1897,6 +1920,37 @@ test('POST /api/v1/super-admin/runtime-control/framework-packages returns 422 fo
     const clonedAudit = AuditLog.createLog.mock.calls.map(([entry]) => entry).find((entry) => entry.action === 'FRAMEWORK_PACKAGE_CLONED')
     expect(clonedAudit.diff).not.toHaveProperty('discoveryPolicy')
   })
+
+  test.each(['corrupt asset', 'asset insertion', 'audit failure', 'missing audit receipt'])(
+    'POST package clone rejects %s without success and ends its transaction session', async kind => {
+      const token = await getAccessTokenForUser(makeFakeUser())
+      const source = makeFrameworkPackageDoc({ _id: ACTIVE_FRAMEWORK_PACKAGE_ID, status: 'VALIDATED', sections: [], uiContractKey: '',
+        packageKey: 'source-package', version: '2.3.1', dependencyLock: { references: [
+          { collectionKey: 'RuntimeSkill', key: 'context', id: 'skill-context', componentVersion: 1 },
+        ] } })
+      const asset = { stableId: 'source-package@2.3.1:context-guide', frameworkKey: 'VMF', packageKey: 'source-package',
+        packageVersion: '2.3.1', assetKey: 'context-guide', ownerType: 'RuntimeSkill', ownerKey: 'context', assetType: 'GUIDANCE',
+        mimeType: 'text/markdown', status: 'ACTIVE', runtimeAccessible: true, storageKey: 'context.md', content: 'Unit guidance.',
+        byteLength: 14, contentHash: createHash('sha256').update('Unit guidance.').digest('hex'), createdBy: SUPER_ADMIN_ID }
+      if (kind === 'corrupt asset') asset.contentHash = 'a'.repeat(64)
+      if (kind === 'asset insertion') supportAssetInsertSpy.mockRejectedValueOnce(new Error('unit asset insertion failure'))
+      if (kind === 'audit failure') AuditLog.createLog.mockRejectedValueOnce(new Error('unit audit failure'))
+      if (kind === 'missing audit receipt') AuditLog.createLog.mockResolvedValueOnce({})
+      supportAssetFindSpy.mockReturnValue(buildSessionQueryChain([asset]))
+      FrameworkPackage.findById.mockResolvedValue(source)
+      FrameworkPackage.findOne.mockReturnValue({ select: jest.fn().mockResolvedValue(null) })
+      const session = buildSession(); startSessionSpy.mockResolvedValueOnce(session)
+      const response = await request.post(`/api/v1/super-admin/runtime-control/framework-packages/${ACTIVE_FRAMEWORK_PACKAGE_ID}/clone`)
+        .set('Authorization', `Bearer ${token}`).send({ version: '2.4.1', packageKey: 'new-target' })
+      expect(response.status).not.toBe(201)
+      expect(response.status).toBeGreaterThanOrEqual(400)
+      expect(response.body.data).toBeUndefined()
+      expect(session.withTransaction).toHaveBeenCalledTimes(1)
+      expect(session.endSession).toHaveBeenCalledTimes(1)
+      if (kind === 'corrupt asset') expect(FrameworkPackage.prototype.save).not.toHaveBeenCalled()
+      if (kind === 'asset insertion') expect(AuditLog.createLog.mock.calls.some(([entry]) => entry.action === 'FRAMEWORK_PACKAGE_CLONED')).toBe(false)
+    },
+  )
 
   test.each(frameworkPackageCloneParity.ineligibleSourceStatuses)(
     'POST /api/v1/super-admin/runtime-control/framework-packages/:packageId/clone rejects %s sources',

@@ -1,3 +1,4 @@
+import { projectOutcomeRlReasoningInvocationProfile, hashOutcomeRlReasoningInvocationProfile } from './outcomeRlReasoningInvocationProfile.js'
 import { OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeDecisionLedCommercialExpressionProfile.js'
 import {
   OUTCOME_QUALITY_STAGE_OUTPUT_TYPES,
@@ -14,6 +15,7 @@ import {
   OUTCOME_STUDIO_PROVIDER_SAFEGUARDS,
   OUTCOME_STUDIO_EXECUTION_EVIDENCE_CONTRACT,
   assertOutcomeMethodDocumentPrivacy,
+  assertOutcomeSelectedDocumentPrivacy,
 } from './outcomeStudioProviderSafeContextService.js'
 import { hashOutcomeQualityStageValue } from './outcomeQualityStageExecutionService.js'
 import { assertOutcomeMethodDocument, projectOutcomeMethodDocumentReceipt } from './outcomeMethodDocumentService.js'
@@ -21,6 +23,20 @@ import { assertCommercialOutputContract } from '../utils/outcomeCommercialExpres
 import { COMMERCIAL_RL_CONTEXT_VERSION, assertCommercialReviewDocuments, commercialReviewDocumentReceipts, buildCommercialStyleValidationReceipt } from './commercialOutputReviewContract.js'
 import { OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeGovernedCommercialExpressionProfile.js'
 import { parseKnowledgePackFrontMatter } from './knowledgePackRelationshipContract.js'
+import { assertEvidenceToMeaningProviderProjection } from './outcomeEvidenceToMeaningProviderService.js'
+import { composeEvidenceBoundWorkingDraftSections, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION } from './outcomeWorkingDraftCompositionService.js'
+import { isNativeSourceAuthoringProjection, assertNativeWorkingDraftBasis, assertNativeSourceBodyHashes,
+  assertNativeStageWitness } from './outcomeNativeSourceAssertionContract.js'
+import { assertNativeExpressionCandidate } from '../utils/outcomeNativeExpressionProfile.js'
+import { projectOutcomeRlRenderAuditContext } from './outcomeRenderedExpressionRlAuditProjection.js'
+import { projectOutcomeRlRenderedSurfaceContext } from './outcomeRenderedExpressionRlSurfaceProjection.js'
+import { projectOutcomeRlVisibleQuotationContext } from './outcomeRlVisibleQuotationView.js'
+import { RL_REQUIREMENT_APPLICABILITY_VERSION, RL_REQUIREMENT_APPLICABILITY_TITLE_VERSION, RL_REQUIREMENT_APPLICABILITY_RENDERING_CUE_VERSION } from './outcomeRlRequirementApplicabilityPolicy.js'
+import { buildOutcomeRlRendererFacts, hashOutcomeRlRendererFacts, outcomeRlRendererFactsVersionForProfile } from './outcomeRenderedExpressionRlRendererFacts.js'
+import { APPROVED_MEANING_RL_CONTEXT_VERSION, assertOutcomeApprovedMeaningBaseline,
+  projectOutcomeApprovedMeaningBaselineReceipt, projectOutcomeRlRequirementApplicabilityReceipt } from './outcomeApprovedMeaningBaselineService.js'
+import { SELECTED_OUTPUT_RL_CONTEXT_VERSION, assertOutcomeSelectedOutputReviewContract,
+  assertOutcomeSelectedOutputReviewDocuments, selectedOutputReviewDocumentReceipts } from './outcomeSelectedOutputReviewContract.js'
 
 const MAX_CANDIDATE_BYTES = 140000
 const CONTEXT_KEYS = Object.freeze([
@@ -75,7 +91,34 @@ const guidance = Object.freeze({
   ]),
 })
 
-const projectCandidate = (sourceStageExecution) => {
+const assertNativeCandidate = (candidate, projection, basis, nativeExpression) => {
+  assertEvidenceToMeaningProviderProjection(projection)
+  if (projection.mode !== 'NATIVE_SOURCE_ASSERTIONS') throw new TypeError('Native rendered review requires its current projection.')
+  const authored = isNativeSourceAuthoringProjection(projection)
+  if (nativeExpression) {
+    if (!authored) throw new TypeError('Native expression requires its authored meaning basis.')
+    assertNativeWorkingDraftBasis({ projection, basis })
+    assertNativeExpressionCandidate({ candidate, projection, basis, expression: nativeExpression })
+    candidate.sections.forEach(section => assertOutcomeSelectedDocumentPrivacy(section.body))
+    assertOutcomeStudioProviderSafeValue({ title: candidate.title, visibleGaps: candidate.visibleGaps,
+      sections: candidate.sections.map(({ body: _body, ...section }) => section) })
+    return
+  }
+  if (authored) {
+    assertNativeWorkingDraftBasis({ projection, basis })
+    assertNativeSourceBodyHashes({ projection, basis, sections: candidate.sections.map((section, index) => ({
+      sectionKey: projection.sectionLedger[index]?.targetSectionKey, content: section.body })) })
+    candidate.sections.forEach(section => assertOutcomeSelectedDocumentPrivacy(section.body))
+  }
+  const expected = authored ? projection.sectionLedger : composeEvidenceBoundWorkingDraftSections(projection, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION)
+  if (candidate.title !== 'Working Draft' || candidate.sections.length !== expected.length
+    || candidate.sections.some((section, index) => section.heading !== projection.sectionLedger[index].heading
+      || (!authored && section.body !== expected[index].content))) throw new TypeError('Native rendered review content changed.')
+  assertOutcomeStudioProviderSafeValue({ title: candidate.title, visibleGaps: candidate.visibleGaps,
+    sections: candidate.sections.map(({ body: _body, ...section }) => section) })
+}
+
+export const projectOutcomeRenderedExpressionRlCandidate = (sourceStageExecution, projection = null) => {
   const source = plain(sourceStageExecution)
   const output = plain(source?.outputSnapshot)
   if (!source
@@ -128,16 +171,60 @@ const projectCandidate = (sourceStageExecution) => {
   if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > MAX_CANDIDATE_BYTES) {
     throw new TypeError('Rendered-expression RL source candidate is too large.')
   }
-  assertOutcomeStudioProviderSafeValue(Object.fromEntries(Object.entries(candidate).filter(([key]) => key !== 'outputContract')))
+  if (projection?.mode === 'NATIVE_SOURCE_ASSERTIONS') {
+    if (isNativeSourceAuthoringProjection(projection)) {
+      const receipt = source.inputSnapshot?.evidenceToMeaning
+      if (receipt?.contractId !== projection.contractId || receipt.contractHash !== projection.contractHash
+        || receipt.projectionHash !== projection.projectionHash) throw new TypeError('Native rendered source receipt changed.')
+      assertNativeStageWitness(receipt, output)
+    }
+    assertNativeCandidate(candidate, projection, source.inputSnapshot?.evidenceToMeaning?.nativeWorkingDraftBasis,
+      source.inputSnapshot?.evidenceToMeaning?.nativeStageOutput?.expression)
+  }
+  else assertOutcomeStudioProviderSafeValue(Object.fromEntries(Object.entries(candidate).filter(([key]) => key !== 'outputContract')))
   return candidate
+}
+
+export const assertSelectedOutputReviewHeadings = (value) => {
+  if (value.selectedOutputContract.sections.length !== value.candidate.sections.length
+    || value.selectedOutputContract.sections.some((section, index) => {
+      if (!value.nativeExpression) return section.sectionKey !== value.evidenceToMeaning.sectionLedger[index]?.targetSectionKey
+        || section.heading !== value.evidenceToMeaning.sectionLedger[index]?.heading
+        || section.heading !== value.candidate.sections[index].heading
+      const expression = value.nativeExpression.sections[index]
+      return section.sectionKey !== expression?.sectionKey || section.heading !== expression.sourceHeading
+        || value.candidate.sections[index].heading !== expression.heading
+    })) throw new TypeError('Selected schema headings do not match the candidate.')
 }
 
 export const assertOutcomeRenderedExpressionRlProviderSafeContext = (value) => {
   const commercial = value?.candidate?.candidateType === 'COMMERCIAL_STRATEGY_AND_DECISION_PAPER'
   assertOutcomeMethodDocument(value?.methodDocument, { role: 'RL', boundary: 'POST_GENERATION_VALIDATION' })
   assertOutcomeMethodDocumentPrivacy(value.methodDocument)
-  if (!exactKeys(value, commercial ? [...CONTEXT_KEYS, 'outputContractDocuments'] : CONTEXT_KEYS)
-    || value.contractVersion !== (commercial ? COMMERCIAL_RL_CONTEXT_VERSION : OUTCOME_RENDERED_EXPRESSION_RL_PROVIDER_SAFE_CONTEXT_VERSION)
+  const native = value?.evidenceToMeaning?.mode === 'NATIVE_SOURCE_ASSERTIONS'
+  const authored = isNativeSourceAuthoringProjection(value?.evidenceToMeaning)
+  const baseline = value?.contractVersion === APPROVED_MEANING_RL_CONTEXT_VERSION
+  const selected = baseline || value?.contractVersion === SELECTED_OUTPUT_RL_CONTEXT_VERSION
+  const expectedKeys = commercial ? [...CONTEXT_KEYS, 'outputContractDocuments'] : native ? [...CONTEXT_KEYS, 'evidenceToMeaning'] : [...CONTEXT_KEYS]
+  if (selected) {
+    if (!authored || commercial) throw new TypeError('Selected output review context is out of scope.')
+    expectedKeys.push('selectedOutputContract', 'selectedOutputDocuments')
+    assertOutcomeSelectedOutputReviewContract(value.selectedOutputContract)
+    assertOutcomeSelectedOutputReviewDocuments(value.selectedOutputDocuments, value.selectedOutputContract)
+    assertSelectedOutputReviewHeadings(value)
+  }
+  if (baseline) {
+    expectedKeys.push('approvedMeaningBaseline')
+    assertOutcomeApprovedMeaningBaseline(value.approvedMeaningBaseline, { projection: value.evidenceToMeaning,
+      nativeWorkingDraftBasis: value.nativeWorkingDraftBasis, nativeExpression: value.nativeExpression })
+  }
+  if (authored) expectedKeys.push('nativeWorkingDraftBasis')
+  if (Object.hasOwn(value || {}, 'nativeExpression')) {
+    if (!authored) throw new TypeError('Native expression context is out of scope.')
+    expectedKeys.push('nativeExpression')
+  }
+  if (!exactKeys(value, expectedKeys)
+    || value.contractVersion !== (baseline ? APPROVED_MEANING_RL_CONTEXT_VERSION : selected ? SELECTED_OUTPUT_RL_CONTEXT_VERSION : commercial ? COMMERCIAL_RL_CONTEXT_VERSION : OUTCOME_RENDERED_EXPRESSION_RL_PROVIDER_SAFE_CONTEXT_VERSION)
     || value.targetStage !== OUTCOME_QUALITY_STAGES.RENDERED_EXPRESSION_RL
     || !exactKeys(value.candidate, commercial ? [...CANDIDATE_KEYS, 'outputContract', 'diagramApplicability'] : CANDIDATE_KEYS)
     || !['EXECUTIVE_BRIEF', 'COMMERCIAL_STRATEGY_AND_DECISION_PAPER'].includes(value.candidate.candidateType)
@@ -169,7 +256,8 @@ export const assertOutcomeRenderedExpressionRlProviderSafeContext = (value) => {
     guidance: value.guidance,
     safeguards: value.safeguards,
   })
-  assertOutcomeStudioProviderSafeValue(Object.fromEntries(Object.entries(value.candidate).filter(([key]) => key !== 'outputContract')))
+  if (native) assertNativeCandidate(value.candidate, value.evidenceToMeaning, value.nativeWorkingDraftBasis, value.nativeExpression)
+  else assertOutcomeStudioProviderSafeValue(Object.fromEntries(Object.entries(value.candidate).filter(([key]) => key !== 'outputContract')))
   return value
 }
 
@@ -182,7 +270,20 @@ export const buildOutcomeRenderedExpressionRlProviderSafeContext = ({
   sourceStageExecution,
   targetStageKey,
   outputContractDocuments,
+  selectedOutputContract,
+  selectedOutputDocuments,
+  renderAuditProjection = false,
+  renderedSurface = false,
+  renderedOutline = false,
+  applicabilityReview = false,
+  applicabilityPolicyVersion = RL_REQUIREMENT_APPLICABILITY_VERSION,
+  visibleQuotations = false,
+  reasoningReview = false,
+  approvedMeaningBaseline,
+  evidenceToMeaning = null,
 } = {}) => {
+  if (Boolean(selectedOutputContract) !== Boolean(selectedOutputDocuments)) throw new TypeError('Selected output review binding is incomplete.')
+  if (approvedMeaningBaseline && !selectedOutputContract) throw new TypeError('Approved meaning requires its selected output requirements.')
   if (providerDescriptor?.safeContextPolicyKey !== OUTCOME_STUDIO_PROVIDER_SAFE_CONTEXT_POLICY
     || targetStageKey !== OUTCOME_QUALITY_STAGES.RENDERED_EXPRESSION_RL
     || !Array.isArray(knowledgeSelection)
@@ -209,6 +310,12 @@ export const buildOutcomeRenderedExpressionRlProviderSafeContext = ({
     }
   }
   const selectedGuidance = Object.fromEntries(Object.entries(guidance).map(([key, values]) => [key, [...values]]))
+  if (selectedOutputContract) {
+    assertOutcomeSelectedOutputReviewDocuments(selectedOutputDocuments, selectedOutputContract)
+    selectedGuidance.businessInstructions = [`Review the selected ${selectedOutputContract.outputTypeKey} rendered expression against its supplied Output Type, Output Schema and Audience requirements. Do not rewrite it or change meaning.`]
+    selectedGuidance.reasoningGuidance.push('EXECUTIVE_BRIEF is a technical candidate carrier, not the selected output contract. The exact selected schema headings are requirements, not merged draft alternatives. Assess actual readability and all seven RL dimensions; contract compliance alone is not a pass. No Style, Brand, Visual, Language or Channel pack is selected for this review. Do not invent their requirements. Requirements are method criteria, not customer evidence or verified truth.')
+  }
+  if (approvedMeaningBaseline) selectedGuidance.reasoningGuidance.push('The approvedMeaningBaseline contains the exact saved Working Draft meaning and its actual completed ARL review. It is the upstream comparison target, not newly verified customer evidence, a rendering pass, or permission to waive any RL dimension. Preserve its meaning, claim boundaries, classifications, qualifications, gaps and unknowns while reviewing only expression differences in the candidate.')
   if (commercial) {
     selectedGuidance.businessInstructions = ['Review the selected Commercial Strategy and Decision Paper as rendered expression only. Do not rewrite it or change meaning.']
     selectedGuidance.reasoningGuidance.push('Apply the supplied selected output contract documents for schema, style and visual requirements. These are requirements, not evidence or candidate assertions. Executive Brief is a separate output and supplies no criteria for this candidate.')
@@ -227,21 +334,75 @@ export const buildOutcomeRenderedExpressionRlProviderSafeContext = ({
     safeguards: [...OUTCOME_STUDIO_PROVIDER_SAFEGUARDS],
   })
   const context = assertOutcomeRenderedExpressionRlProviderSafeContext({
-    contractVersion: commercial ? COMMERCIAL_RL_CONTEXT_VERSION : OUTCOME_RENDERED_EXPRESSION_RL_PROVIDER_SAFE_CONTEXT_VERSION,
+    contractVersion: approvedMeaningBaseline ? APPROVED_MEANING_RL_CONTEXT_VERSION : selectedOutputContract ? SELECTED_OUTPUT_RL_CONTEXT_VERSION : commercial ? COMMERCIAL_RL_CONTEXT_VERSION : OUTCOME_RENDERED_EXPRESSION_RL_PROVIDER_SAFE_CONTEXT_VERSION,
     businessRequest: base.businessRequest,
     draftContext: base.draftContext,
     guidance: base.guidance,
     safeguards: base.safeguards,
     targetStage: OUTCOME_QUALITY_STAGES.RENDERED_EXPRESSION_RL,
-    candidate: projectCandidate(sourceStageExecution),
+    candidate: projectOutcomeRenderedExpressionRlCandidate(sourceStageExecution, evidenceToMeaning),
     methodDocument,
     ...(commercial ? { outputContractDocuments } : {}),
+    ...(selectedOutputContract ? { selectedOutputContract, selectedOutputDocuments } : {}),
+    ...(approvedMeaningBaseline ? { approvedMeaningBaseline } : {}),
+    ...(evidenceToMeaning?.mode === 'NATIVE_SOURCE_ASSERTIONS' ? { evidenceToMeaning } : {}),
+    ...(isNativeSourceAuthoringProjection(evidenceToMeaning) ? {
+      nativeWorkingDraftBasis: assertNativeWorkingDraftBasis({ projection: evidenceToMeaning,
+        basis: sourceStageExecution?.inputSnapshot?.evidenceToMeaning?.nativeWorkingDraftBasis }),
+    } : {}),
+    ...(sourceStageExecution?.inputSnapshot?.evidenceToMeaning?.nativeStageOutput?.expression
+      ? { nativeExpression: sourceStageExecution.inputSnapshot.evidenceToMeaning.nativeStageOutput.expression } : {}),
   })
+  let auditCapture
+  let surfaceCapture
+  let outlineCapture
+  let visibleQuotationCapture
+  if (renderedOutline && !renderedSurface) throw new TypeError('Renderer facts require the customer surface.')
+  if (applicabilityReview && (!approvedMeaningBaseline || !renderedOutline || !renderedSurface || !renderAuditProjection)) {
+    throw new TypeError('Requirement applicability requires the complete approved native rendering context.')
+  }
+  if (visibleQuotations && (!applicabilityReview || !['native-readable-expression.v11', 'native-readable-expression.v12', 'native-readable-expression.v13', 'native-readable-expression.v14', 'native-readable-expression.v15', 'native-readable-expression.v16', 'native-readable-expression.v17'].includes(sourceStageExecution?.outputSnapshot?.expressionProfileVersion))) {
+    throw new TypeError('Visible quotation review requires its exact source presentation and policy.')
+  }
+  if (applicabilityPolicyVersion === RL_REQUIREMENT_APPLICABILITY_TITLE_VERSION
+    && (!applicabilityReview || !visibleQuotations || !['native-readable-expression.v14', 'native-readable-expression.v15', 'native-readable-expression.v16', 'native-readable-expression.v17'].includes(sourceStageExecution?.outputSnapshot?.expressionProfileVersion))) {
+    throw new TypeError('Schema-title review requires the fixed visible-quotation presentation.')
+  }
+  if (applicabilityPolicyVersion === RL_REQUIREMENT_APPLICABILITY_RENDERING_CUE_VERSION
+    && (!applicabilityReview || !visibleQuotations || !['native-readable-expression.v16', 'native-readable-expression.v17'].includes(sourceStageExecution?.outputSnapshot?.expressionProfileVersion))) {
+    throw new TypeError('Rendering-cue review requires its fixed contextual-citation presentation.')
+  }
+  if (renderAuditProjection || renderedSurface) {
+    if (![SELECTED_OUTPUT_RL_CONTEXT_VERSION, APPROVED_MEANING_RL_CONTEXT_VERSION].includes(context.contractVersion)) throw new TypeError('Rendering audit capture requires selected native output context.')
+    const surface = renderedSurface ? projectOutcomeRlRenderedSurfaceContext(context) : null
+    const projectionReceipt = surface?.auditProjectionReceipt || projectOutcomeRlRenderAuditContext(context).projectionReceipt
+    surfaceCapture = surface?.projectionReceipt
+    if (renderedOutline) {
+      const facts = buildOutcomeRlRendererFacts(surface.context.candidate, {
+        version: outcomeRlRendererFactsVersionForProfile(sourceStageExecution?.outputSnapshot?.expressionProfileVersion),
+      })
+      outlineCapture = { contractVersion: facts.contractVersion, rendererFactsHash: hashOutcomeRlRendererFacts(facts) }
+      if (visibleQuotations) visibleQuotationCapture = projectOutcomeRlVisibleQuotationContext(surface.context, facts).receipt
+    }
+    auditCapture = { contractVersion: projectionReceipt.contractVersion,
+      originalContextHash: projectionReceipt.originalContextHash, reviewContextHash: projectionReceipt.reviewContextHash,
+      auditProjectionReceiptHash: hashOutcomeQualityStageValue({ contractVersion: projectionReceipt.contractVersion, omissions: projectionReceipt.omissions }) }
+  }
+  if (reasoningReview && (!visibleQuotations || applicabilityPolicyVersion !== RL_REQUIREMENT_APPLICABILITY_RENDERING_CUE_VERSION
+    || !['native-readable-expression.v16', 'native-readable-expression.v17'].includes(sourceStageExecution?.outputSnapshot?.expressionProfileVersion))) throw new TypeError('Low reasoning requires its fixed source16/V3 review context.')
   if (typeof captureExecutionEvidence === 'function') captureExecutionEvidence({
     contractVersion: OUTCOME_STUDIO_EXECUTION_EVIDENCE_CONTRACT,
-    providerContextContractVersion: commercial ? COMMERCIAL_RL_CONTEXT_VERSION : OUTCOME_RENDERED_EXPRESSION_RL_PROVIDER_SAFE_CONTEXT_VERSION,
+    providerContextContractVersion: context.contractVersion,
+    ...(auditCapture ? { renderAuditProjection: auditCapture } : {}),
+    ...(surfaceCapture ? { renderedSurfaceProjection: surfaceCapture } : {}),
+    ...(outlineCapture ? { renderedOutline: outlineCapture } : {}),
+    ...(reasoningReview ? { reasoningInvocation: { invocationProfile: projectOutcomeRlReasoningInvocationProfile(), invocationProfileHash: hashOutcomeRlReasoningInvocationProfile(projectOutcomeRlReasoningInvocationProfile()) } } : {}),
+    ...(visibleQuotationCapture ? { visibleQuotationReview: visibleQuotationCapture } : {}),
+    ...(approvedMeaningBaseline ? { approvedMeaningBaseline: projectOutcomeApprovedMeaningBaselineReceipt(approvedMeaningBaseline) } : {}),
+    ...(applicabilityReview ? { requirementApplicabilityReview: projectOutcomeRlRequirementApplicabilityReceipt(approvedMeaningBaseline, { version: applicabilityPolicyVersion }) } : {}),
     methodDocumentReceipts: [projectOutcomeMethodDocumentReceipt(methodDocument)],
     ...(commercial ? { selectedOutputContractReceipts: commercialReviewDocumentReceipts(outputContractDocuments, context.candidate.outputContract) } : {}),
+    ...(selectedOutputContract ? { selectedOutputContractReceipts: selectedOutputReviewDocumentReceipts(selectedOutputDocuments, selectedOutputContract) } : {}),
     ...(styleValidationReceipt ? { styleValidationReceipt } : {}),
     packs: [{
       ...projectOutcomeMethodDocumentReceipt(methodDocument),

@@ -1,9 +1,15 @@
 import { buildDecisionLedCommercialExpressionSection, OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION } from '../utils/outcomeDecisionLedCommercialExpressionProfile.js'
 import { assertAuthorisedArlReceipt, isAuthorisedArlRetry, verifyNativeAuthorisedArlReview } from './outcomeArlTransportRecoveryService.js'
 import { assertOutcomeArlTransportReceipt, isOutcomeArlTransportRecovery } from './outcomeArlTransportRecoveryService.js'
-import { WORKING_DRAFT_COMPOSITION_VERSIONS, isWorkingDraftCompositionIdentity, isWorkingDraftCompositionRevision, isFreshArlAfterCompositionRevision } from './outcomeWorkingDraftCompositionService.js'
+import { WORKING_DRAFT_COMPOSITION_VERSIONS, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION, composeEvidenceBoundWorkingDraftSections, isWorkingDraftCompositionIdentity, isWorkingDraftCompositionRevision, isFreshArlAfterCompositionRevision } from './outcomeWorkingDraftCompositionService.js'
 import { assertRuntimeEvidenceToMeaningReady, readRuntimeEvidenceToMeaningProviderProjection } from './outcomeRuntimeEvidenceToMeaningService.js'
 import { assertEvidenceToMeaningBoundedProviderOutput } from './outcomeEvidenceToMeaningProviderService.js'
+import { projectOutcomeArlWorkingDraftCandidate } from './outcomeArlMeaningReviewProviderSafeContextService.js'
+import { assertRlTransportReviewReceipt, isRlTransportReviewLineage, verifyRlTransportReviewRecords, verifyOutcomeRlRenderAuditSubmission } from './outcomeRlTransportReviewContract.js'
+import { NATIVE_EXPRESSION_PROFILE_VERSIONS, buildNativeExpressionSection, buildNativeExpressionTitle } from '../utils/outcomeNativeExpressionProfile.js'
+import { nativeWorkingDraftRole, buildNativeWorkingDraftWitness, buildNativeStageWitness, assertNativeStageWitness,
+  isNativeSourceAuthoringProjection, buildNativeWorkingDraftBasis, assertNativeWorkingDraftBasis,
+  assertNativeSourceBodyHashes, assertNativeWorkingDraftWitness, assertReviewedPreviewAdoptionReceipt } from './outcomeNativeSourceAssertionContract.js'
 import { createHash, randomUUID } from 'node:crypto'
 import mongoose from 'mongoose'
 
@@ -32,6 +38,8 @@ import {
   OutcomeKnowledgeCompositionPlan,
   OutcomeQualityStageExecution,
   RuntimeInstance,
+  GovernedReasoningExecution,
+  GovernedRuntimeArtifact,
 } from '../models/index.js'
 import { containsOutcomeWorkingDraftProhibitedStageClaim } from '../utils/outcomeWorkingDraftStageClaims.js'
 import auditService from './auditService.js'
@@ -274,18 +282,18 @@ const assertNoForbiddenKeys = (value, path = 'value') => {
   }
 }
 
-const boundedText = (value, { allowLineBreaks = false, field, min = 0, max }) => {
+const boundedText = (value, { allowLineBreaks = false, preserveExact = false, field, min = 0, max }) => {
   if (typeof value !== 'string'
-    || value !== value.trim()
+    || (!preserveExact && value !== value.trim())
     || value.length < min
-    || value.length > max
+    || (preserveExact ? Buffer.byteLength(value, 'utf8') : value.length) > max
     || (allowLineBreaks ? MULTILINE_CONTROL_PATTERN : CONTROL_PATTERN).test(value)) {
     throw invalid('Outcome quality stage text field is invalid.', { field, min, max })
   }
   return value
 }
 
-const boundedStringArray = (value, { field, min = 0, max, itemMax }) => {
+const boundedStringArray = (value, { field, min = 0, max, itemMax, preserveExact = false }) => {
   if (!Array.isArray(value) || value.length < min || value.length > max) {
     throw invalid('Outcome quality stage array field is invalid.', { field, min, max })
   }
@@ -293,6 +301,7 @@ const boundedStringArray = (value, { field, min = 0, max, itemMax }) => {
     field: `${field}[${index}]`,
     min: 1,
     max: itemMax,
+    preserveExact, allowLineBreaks: preserveExact,
   }))
 }
 
@@ -307,11 +316,16 @@ const sameOrderedValues = (left, right) => JSON.stringify(left) === JSON.stringi
 const sameSet = (left, right) => sameOrderedValues([...new Set(left)].sort(), [...new Set(right)].sort())
 
 const normalizeExecutionIdentity = (value, { succeeded, stageKey }) => {
-  if (!hasExactKeys(value, [...EXECUTION_IDENTITY_KEYS, ...(Object.hasOwn(value || {}, 'transportReceipt') ? ['transportReceipt'] : []), ...(Object.hasOwn(value || {}, 'authorisedReview') ? ['authorisedReview'] : [])])) throw invalid('Outcome quality stage execution identity is invalid.')
+  if (!hasExactKeys(value, [...EXECUTION_IDENTITY_KEYS, ...(Object.hasOwn(value || {}, 'transportReceipt') ? ['transportReceipt'] : []), ...(Object.hasOwn(value || {}, 'authorisedReview') ? ['authorisedReview'] : []), ...(Object.hasOwn(value || {}, 'reviewedPreviewAdoption') ? ['reviewedPreviewAdoption'] : []), ...(Object.hasOwn(value || {}, 'rlTransportReview') ? ['rlTransportReview'] : [])])) throw invalid('Outcome quality stage execution identity is invalid.')
+  if (value.rlTransportReview && stageKey !== 'RENDERED_EXPRESSION_RL') throw invalid('RL transport review is out of scope.')
+  if (value.reviewedPreviewAdoption && (!['WORKING_DRAFT', 'ARL_MEANING_REVIEW'].includes(stageKey)
+    || value.executionMode !== 'REVIEWED_PREVIEW_ADOPTION' || !succeeded)) throw invalid('Reviewed preview adoption identity is invalid.')
   if (Object.hasOwn(value, 'transportReceipt') && (stageKey !== 'ARL_MEANING_REVIEW' || !value.providerConfigurationVersion?.endsWith('_V7_EXACT_TRANSPORT'))) throw invalid('ARL transport receipt scope is invalid.')
   if (Object.hasOwn(value, 'authorisedReview') && (stageKey !== 'ARL_MEANING_REVIEW' || (succeeded && value.authorisedReview.responseState !== 'FRESH'))) throw invalid('Authorised ARL scope is invalid.')
   const generatedStageSucceeded = succeeded && PROVIDER_REQUIRED_STAGES.has(stageKey)
   const result = {
+    ...(value.rlTransportReview ? { rlTransportReview: assertRlTransportReviewReceipt(value.rlTransportReview) } : {}),
+    ...(value.reviewedPreviewAdoption ? { reviewedPreviewAdoption: assertReviewedPreviewAdoptionReceipt(value.reviewedPreviewAdoption, value.reviewedPreviewAdoption.projectionHash) } : {}),
     ...(Object.hasOwn(value, 'transportReceipt') ? { transportReceipt: assertOutcomeArlTransportReceipt(value.transportReceipt, { succeeded }) } : {}),
     ...(Object.hasOwn(value, 'authorisedReview') ? { authorisedReview: assertAuthorisedArlReceipt(value.authorisedReview, { terminal: true }) } : {}),
     executionMode: boundedText(value.executionMode, { field: 'executionIdentity.executionMode', min: 1, max: 80 }).toUpperCase(),
@@ -458,7 +472,7 @@ const normalizeRequestBinding = (value) => {
   return normalized
 }
 
-const buildStageInputSnapshot = (plan, stage, sourceStageExecution, requestBinding) => {
+const buildStageInputSnapshot = (plan, stage, sourceStageExecution, requestBinding, output, adoption) => {
   const evidenceProjection = plan.payload.evidenceToMeaning ? readRuntimeEvidenceToMeaningProviderProjection(plan) : null
   const selectedPacks = Array.isArray(plan.payload?.resolution?.selectedPacks)
     ? plan.payload.resolution.selectedPacks
@@ -509,6 +523,64 @@ const buildStageInputSnapshot = (plan, stage, sourceStageExecution, requestBindi
     || text(sourceStageExecution.draftIterationId) !== requestBinding.draftIterationId
   )) throw predecessorInvalid({ field: 'requestBinding' })
   let workingDraftReferenceLedger
+  let nativeSourceOutput
+  let nativeStageOutput
+  let nativeWorkingDraftBasis
+  const authored = isNativeSourceAuthoringProjection(evidenceProjection)
+  if (authored && sourceStageExecution && ['ARL_MEANING_REVIEW', 'OUTCOME_NARRATIVE_PLAN', 'OUTPUT_SHAPING', 'RENDERED_EXPRESSION_RL'].includes(stage.stageKey)) {
+    if (stage.stageKey === 'ARL_MEANING_REVIEW') {
+      nativeWorkingDraftBasis = buildNativeWorkingDraftBasis({ projection: evidenceProjection, sourceStageExecution })
+    } else {
+      nativeWorkingDraftBasis = canonicalize(assertNativeWorkingDraftBasis({ projection: evidenceProjection,
+        basis: sourceStageExecution.inputSnapshot?.evidenceToMeaning?.nativeWorkingDraftBasis }))
+      if (stage.stageKey === 'OUTCOME_NARRATIVE_PLAN') {
+        const meaning = sourceStageExecution.outputSnapshot?.approvedMeaning
+        if (sourceStageExecution.status !== 'SUCCEEDED'
+          || meaning?.workingDraftStageExecutionId !== nativeWorkingDraftBasis.stageExecutionId
+          || meaning?.workingDraftOutputFingerprint !== nativeWorkingDraftBasis.outputFingerprint) {
+          throw stageBindingInvalid({ field: 'nativeStage.approvedWorkingDraft' })
+        }
+      } else {
+        assertNativeStageWitness(sourceStageExecution.inputSnapshot.evidenceToMeaning, sourceStageExecution.outputSnapshot)
+      }
+    }
+  }
+  if (stage.stageKey === OUTCOME_QUALITY_STAGES.WORKING_DRAFT && output
+    && evidenceProjection?.mode === 'NATIVE_SOURCE_ASSERTIONS') {
+    assertEvidenceToMeaningBoundedProviderOutput({ projection: evidenceProjection, output, adoption })
+    nativeSourceOutput = buildNativeWorkingDraftWitness(evidenceProjection, output, adoption)
+  }
+  if (output && evidenceProjection?.mode === 'NATIVE_SOURCE_ASSERTIONS'
+    && [OUTCOME_QUALITY_STAGES.OUTCOME_NARRATIVE_PLAN, OUTCOME_QUALITY_STAGES.OUTPUT_SHAPING].includes(stage.stageKey)) {
+    const rendered = authored ? null : composeEvidenceBoundWorkingDraftSections(evidenceProjection, WORKING_DRAFT_DESCRIPTIVE_COMPOSITION_VERSION)
+    const rows = evidenceProjection.sectionLedger
+    const nativeExpression = NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(output.expressionProfileVersion)
+    if (output.sections?.length !== rows.length || output.title !== undefined
+      && output.title !== (nativeExpression ? buildNativeExpressionTitle(evidenceProjection, {
+        profileVersion: output.expressionProfileVersion,
+      }) : 'Working Draft')) {
+      throw stageBindingInvalid({ field: 'nativeStage.sections' })
+    }
+    output.sections.forEach((section, index) => {
+      const row = rows[index]
+      const expectedReferences = [...new Set(row.claimKeys.flatMap(key => {
+        const claim = evidenceProjection.customerClaims.find(item => item.claimKey === key)
+        return claim.sourceSectionKeys.map(sourceKey => {
+          const source = acceptedSections.find(item => (markedIdentity ? item.stateSectionKey : item.sectionKey) === sourceKey)
+          if (!source) throw stageBindingInvalid({ field: 'nativeStage.source' })
+          return source.sectionKey
+        })
+      }))]
+      const contentMatches = authored ? true : stage.stageKey === OUTCOME_QUALITY_STAGES.OUTCOME_NARRATIVE_PLAN
+        ? sameOrderedValues(section.keyMessages, [rendered[index].content]) : section.body === rendered[index].content
+      if (section.sectionKey !== row.targetSectionKey || (!nativeExpression && section.heading !== row.heading) || !contentMatches
+        || !sameSet(section.truthReferences, expectedReferences)) throw stageBindingInvalid({ field: 'nativeStage.contentOrReferences' })
+    })
+    if (authored && !nativeExpression) assertNativeSourceBodyHashes({ projection: evidenceProjection, basis: nativeWorkingDraftBasis,
+      sections: output.sections.map(section => ({ sectionKey: section.sectionKey,
+        content: stage.stageKey === 'OUTCOME_NARRATIVE_PLAN' ? section.keyMessages?.length === 1 ? section.keyMessages[0] : null : section.body })) })
+    nativeStageOutput = buildNativeStageWitness(evidenceProjection, output, nativeWorkingDraftBasis, nativeExpression ? sourceStageExecution : undefined)
+  }
   if (stage.stageKey === OUTCOME_QUALITY_STAGES.WORKING_DRAFT
     && evidenceProjection?.contractVersion === 'evidence-to-draft-provider.v2') {
     const admittedSources = acceptedSections.map((section) => markedIdentity ? section.stateSectionKey : section.sectionKey)
@@ -524,13 +596,21 @@ const buildStageInputSnapshot = (plan, stage, sourceStageExecution, requestBindi
       contractId: evidenceProjection.contractId, contractHash: evidenceProjection.contractHash,
       projectionHash: evidenceProjection.projectionHash, claims,
       targetSectionKeys: [...new Set(claims.flatMap((claim) => claim.targetSectionKeys))].sort() }
+    if (adoption) {
+      ledger.version = 'working-draft-reference-ledger.v2'
+      ledger.retainedOnly = { claimKey: adoption.omittedClaimKey, decisionKey: adoption.omittedDecisionKey,
+        reviewExecutionId: adoption.reviewExecutionId, reviewedCandidateSha256: adoption.reviewedCandidateSha256 }
+    }
     workingDraftReferenceLedger = { ...ledger, fingerprint: hashOutcomeQualityStageValue(ledger) }
   }
   return {
     ...(workingDraftReferenceLedger ? { workingDraftReferenceLedger } : {}),
     ...(evidenceProjection ? { evidenceToMeaning: { contractVersion: evidenceProjection.contractVersion,
       contractId: evidenceProjection.contractId, contractHash: evidenceProjection.contractHash,
-      projectionHash: evidenceProjection.projectionHash } } : {}),
+      projectionHash: evidenceProjection.projectionHash, ...(nativeSourceOutput ? { nativeSourceOutput } : {}),
+      ...(authored ? { nativeDraftAuthoring: evidenceProjection.nativeDraftAuthoring } : {}),
+      ...(nativeWorkingDraftBasis ? { nativeWorkingDraftBasis } : {}),
+      ...(nativeStageOutput ? { nativeStageOutput } : {}) } } : {}),
     ...(requestBinding ? {
       requestBindingFingerprint: hashOutcomeQualityStageValue(requestBinding),
     } : {}),
@@ -675,6 +755,9 @@ const normalizeFrameworkGuidanceOutput = (value, inputSnapshot) => {
 }
 
 const normalizeWorkingDraftOutput = (value, inputSnapshot, sourceStageExecution, evidenceProjection = null) => {
+  const native = Boolean(evidenceProjection?.mode === 'NATIVE_SOURCE_ASSERTIONS')
+  if (native) assertEvidenceToMeaningBoundedProviderOutput({ projection: evidenceProjection, output: value,
+    adoption: inputSnapshot.evidenceToMeaning?.nativeSourceOutput?.adoption })
   if (!hasExactKeys(value, [...WORKING_DRAFT_OUTPUT_KEYS, ...(Object.hasOwn(value || {}, 'compositionVersion') ? ['compositionVersion'] : []), ...(Object.hasOwn(value || {}, 'compositionRevision') ? ['compositionRevision'] : [])])) throw invalid('Working Draft output shape is invalid.')
   assertNoForbiddenKeys(value, 'output')
   if (upper(value.outputType) !== OUTCOME_QUALITY_STAGE_OUTPUT_TYPES.WORKING_DRAFT
@@ -700,17 +783,18 @@ const normalizeWorkingDraftOutput = (value, inputSnapshot, sourceStageExecution,
     throw invalid('Working Draft sections are invalid.')
   }
   const sections = value.sections.map((section, index) => {
+    const nativeContext = ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWorkingDraftRole(evidenceProjection, section.sectionKey))
     if (!hasExactKeys(section, WORKING_DRAFT_SECTION_KEYS)
       || section.order !== index + 1
       || !Array.isArray(section.claims)
-      || section.claims.length < 1
+      || section.claims.length < (nativeContext ? 0 : 1)
       || section.claims.length > 50) {
       throw invalid('Working Draft section shape is invalid.', { index })
     }
     const sectionKey = lower(section.sectionKey)
     if (!STABLE_KEY_PATTERN.test(sectionKey)) throw invalid('Working Draft section key is invalid.', { index })
     const truthReferences = boundedStringArray(section.truthReferences, {
-      field: `output.sections[${index}].truthReferences`, min: 1, max: 50, itemMax: 140,
+      field: `output.sections[${index}].truthReferences`, min: nativeContext ? 0 : 1, max: 50, itemMax: 140,
     }).map(lower)
     const contributingActivationIds = boundedStringArray(section.contributingActivationIds, {
       field: `output.sections[${index}].contributingActivationIds`, min: 1, max: 50, itemMax: 180,
@@ -737,11 +821,12 @@ const normalizeWorkingDraftOutput = (value, inputSnapshot, sourceStageExecution,
       return {
         claimKey,
         statement: boundedText(claim.statement, {
-          field: `output.sections[${index}].claims[${claimIndex}].statement`, min: 1, max: 4000,
+          field: `output.sections[${index}].claims[${claimIndex}].statement`, min: 1, max: native ? 4096 : 4000,
+          preserveExact: native, allowLineBreaks: native,
         }),
         truthReferences: claimTruth,
         evidence: boundedStringArray(claim.evidence, {
-          field: `output.sections[${index}].claims[${claimIndex}].evidence`, min: 1, max: 20, itemMax: 2000,
+          field: `output.sections[${index}].claims[${claimIndex}].evidence`, min: 1, max: 20, itemMax: native ? 4096 : 2000, preserveExact: native,
         }),
         meaningClass: (() => {
           const value = boundedText(claim.meaningClass, {
@@ -782,7 +867,8 @@ const normalizeWorkingDraftOutput = (value, inputSnapshot, sourceStageExecution,
           return value
         })(),
         whatCanBeSaidNow: boundedText(claim.whatCanBeSaidNow, {
-          field: `output.sections[${index}].claims[${claimIndex}].whatCanBeSaidNow`, min: 1, max: 2000,
+          field: `output.sections[${index}].claims[${claimIndex}].whatCanBeSaidNow`, min: 1, max: native ? 4096 : 2000,
+          preserveExact: native, allowLineBreaks: native,
         }),
         blockedStrongerClaim: boundedText(claim.blockedStrongerClaim, {
             allowLineBreaks: evidenceProjection?.contractVersion === 'evidence-to-draft-provider.v2',
@@ -838,7 +924,8 @@ const normalizeWorkingDraftOutput = (value, inputSnapshot, sourceStageExecution,
     }
     return {
       decisionKey,
-      rationale: boundedText(decision.rationale, { field: `output.decisionLogic[${index}].rationale`, min: 1, max: 4000 }),
+      rationale: boundedText(decision.rationale, { field: `output.decisionLogic[${index}].rationale`, min: 1, max: native ? 4096 : 4000,
+        preserveExact: native, allowLineBreaks: native }),
       priority: boundedText(decision.priority, { field: `output.decisionLogic[${index}].priority`, min: 1, max: 100 }).toUpperCase(),
       priorityBasis: boundedText(decision.priorityBasis, { field: `output.decisionLogic[${index}].priorityBasis`, min: 1, max: 40 }).toUpperCase(),
       closureState: boundedText(decision.closureState, { field: `output.decisionLogic[${index}].closureState`, min: 1, max: 40 }).toUpperCase(),
@@ -900,7 +987,8 @@ const normalizeWorkingDraftOutput = (value, inputSnapshot, sourceStageExecution,
     visibleGaps,
   }
   try {
-    if (evidenceProjection) assertEvidenceToMeaningBoundedProviderOutput({ projection: evidenceProjection, output: normalized })
+    if (evidenceProjection) assertEvidenceToMeaningBoundedProviderOutput({ projection: evidenceProjection, output: normalized,
+      adoption: inputSnapshot.evidenceToMeaning?.nativeSourceOutput?.adoption })
     else assertOutcomeWorkingDraftMeaningBoundary({
       output: normalized,
       evidence: {
@@ -1014,6 +1102,8 @@ const normalizeArlMeaningReviewOutput = (value, inputSnapshot, sourceStageExecut
 }
 
 const normalizeNarrativePlanOutput = (value, inputSnapshot, sourceStageExecution) => {
+  const nativeWitness = inputSnapshot.evidenceToMeaning?.nativeStageOutput
+    ? assertNativeStageWitness(inputSnapshot.evidenceToMeaning, value) : null
   if (!hasExactKeys(value, NARRATIVE_PLAN_OUTPUT_KEYS)) throw invalid('Outcome Narrative Plan shape is invalid.')
   assertNoForbiddenKeys(value, 'output')
   const source = toPlain(sourceStageExecution)
@@ -1026,11 +1116,12 @@ const normalizeNarrativePlanOutput = (value, inputSnapshot, sourceStageExecution
   const allowedTruth = inputSnapshot.lockedTruth.acceptedSections.map((section) => section.sectionKey)
   const sections = boundedArray(value.sections, { field: 'output.sections', min: 1, max: 20 })
     .map((section, index) => {
+      const nativeContext = nativeWitness && ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWitness.sections[index]?.role)
       if (!hasExactKeys(section, NARRATIVE_PLAN_SECTION_KEYS)
         || section.order !== index + 1
         || !STABLE_KEY_PATTERN.test(lower(section.sectionKey))) throw invalid('Narrative Plan section is invalid.', { index })
       const truthReferences = boundedStringArray(section.truthReferences, {
-        field: `output.sections[${index}].truthReferences`, min: 1, max: 50, itemMax: 140,
+        field: `output.sections[${index}].truthReferences`, min: nativeContext ? 0 : 1, max: 50, itemMax: 140,
       }).map(lower)
       if (truthReferences.some((reference) => !allowedTruth.includes(reference))) {
         throw stageBindingInvalid({ field: `output.sections[${index}].truthReferences` })
@@ -1041,7 +1132,7 @@ const normalizeNarrativePlanOutput = (value, inputSnapshot, sourceStageExecution
         heading: boundedText(section.heading, { field: `output.sections[${index}].heading`, min: 1, max: 255 }),
         purpose: boundedText(section.purpose, { field: `output.sections[${index}].purpose`, min: 1, max: 2000 }),
         keyMessages: boundedStringArray(section.keyMessages, {
-          field: `output.sections[${index}].keyMessages`, min: 1, max: 30, itemMax: 4000,
+          field: `output.sections[${index}].keyMessages`, min: 1, max: 30, itemMax: nativeWitness ? 16000 : 4000, preserveExact: Boolean(nativeWitness),
         }),
         truthReferences,
         qualification: boundedText(section.qualification, { field: `output.sections[${index}].qualification`, max: 2000 }),
@@ -1074,11 +1165,15 @@ const normalizeNarrativePlanOutput = (value, inputSnapshot, sourceStageExecution
 }
 
 const normalizeRenderedExpressionOutput = (value, inputSnapshot, sourceStageExecution, plan, styleSource) => {
+  const nativeWitness = inputSnapshot.evidenceToMeaning?.nativeStageOutput
+    ? assertNativeStageWitness(inputSnapshot.evidenceToMeaning, value) : null
   const governedStyle = [OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION, OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION].includes(value?.expressionProfileVersion)
   const commercial = hasExactKeys(value, [...RENDERED_EXPRESSION_REVISION_OUTPUT_KEYS, 'expressionProfileVersion', 'outputContract', 'diagramApplicability', ...(governedStyle ? ['styleValidationReceipt'] : [])])
     && [OUTCOME_COMMERCIAL_EXPRESSION_PROFILE_VERSION, OUTCOME_COMMERCIAL_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION, OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION].includes(value.expressionProfileVersion)
   const readableRevision = hasExactKeys(value, [...RENDERED_EXPRESSION_REVISION_OUTPUT_KEYS, 'expressionProfileVersion'])
-    && [OUTCOME_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_PRESENTATION_EXPRESSION_PROFILE_VERSION, OUTCOME_STRUCTURED_EXPRESSION_PROFILE_VERSION].includes(value.expressionProfileVersion)
+    && [OUTCOME_READABLE_EXPRESSION_PROFILE_VERSION, OUTCOME_PRESENTATION_EXPRESSION_PROFILE_VERSION, OUTCOME_STRUCTURED_EXPRESSION_PROFILE_VERSION, ...NATIVE_EXPRESSION_PROFILE_VERSIONS].includes(value.expressionProfileVersion)
+  const nativeExpression = NATIVE_EXPRESSION_PROFILE_VERSIONS.includes(value.expressionProfileVersion)
+  const nativeProjection = nativeExpression ? readRuntimeEvidenceToMeaningProviderProjection(plan) : null
   const revision = commercial || readableRevision || hasExactKeys(value, RENDERED_EXPRESSION_REVISION_OUTPUT_KEYS)
   if (!revision && !hasExactKeys(value, RENDERED_EXPRESSION_OUTPUT_KEYS)) throw invalid('Rendered-expression candidate shape is invalid.')
   assertNoForbiddenKeys(value, 'output')
@@ -1103,7 +1198,9 @@ const normalizeRenderedExpressionOutput = (value, inputSnapshot, sourceStageExec
         || !STABLE_KEY_PATTERN.test(lower(section.elementId))
         || !hasExactKeys(section.diagram, RENDERED_DIAGRAM_KEYS)
         || typeof section.diagram.present !== 'boolean') throw invalid('Rendered-expression section is invalid.', { index })
-      const expectedExpression = commercial
+      const expectedExpression = nativeExpression ? buildNativeExpressionSection(planned, {
+        projection: nativeProjection, profileVersion: value.expressionProfileVersion,
+      }) : commercial
         ? (value.expressionProfileVersion === OUTCOME_COMMERCIAL_DECISION_LED_EXPRESSION_PROFILE_VERSION
           ? buildDecisionLedCommercialExpressionSection(planned, { sections: planSections })
           : value.expressionProfileVersion === OUTCOME_COMMERCIAL_GOVERNED_EXPRESSION_PROFILE_VERSION
@@ -1135,7 +1232,8 @@ const normalizeRenderedExpressionOutput = (value, inputSnapshot, sourceStageExec
         throw stageBindingInvalid({ field: `output.sections[${index}].approvedMeaning` })
       }
       const truthReferences = boundedStringArray(section.truthReferences, {
-        field: `output.sections[${index}].truthReferences`, min: 1, max: 50, itemMax: 140,
+        field: `output.sections[${index}].truthReferences`,
+        min: nativeWitness && ['REQUEST_CONTEXT', 'RECORDED_LIMITATIONS'].includes(nativeWitness.sections[index]?.role) ? 0 : 1, max: 50, itemMax: 140,
       }).map(lower)
       if (!sameSet(truthReferences, planned.truthReferences)) throw stageBindingInvalid({ field: `output.sections[${index}].truthReferences` })
       if (section.diagram.present !== expectedExpression.diagram.present
@@ -1365,7 +1463,8 @@ export const buildOutcomeQualityStageExecutionCandidate = ({
   if (!Number.isFinite(durationMs) || durationMs > 86_400_000) {
     throw invalid('Outcome quality stage duration is invalid.')
   }
-  const inputSnapshot = buildStageInputSnapshot(validatedPlan, stage, sourceStageExecution, normalizedRequestBinding)
+  const inputSnapshot = buildStageInputSnapshot(validatedPlan, stage, sourceStageExecution, normalizedRequestBinding, output,
+    executionIdentity?.reviewedPreviewAdoption)
   assertNoForbiddenKeys(inputSnapshot, 'input')
   const inputFingerprint = hashOutcomeQualityStageValue(inputSnapshot)
   let normalizedOutput
@@ -1750,6 +1849,25 @@ const isFreshRlReviewAfterExpressionRevision = ({ candidate, latest, source }) =
   && source?.outputFingerprint !== latest.inputSnapshot?.sourceStage?.outputFingerprint
 )
 
+const nativeAuthoredRetryBasisMatches = (candidate, latest) => {
+  const receipt = candidate.inputSnapshot?.evidenceToMeaning
+  if (latest.stageKey !== OUTCOME_QUALITY_STAGES.WORKING_DRAFT
+    || latest.status !== OUTCOME_QUALITY_STAGE_STATUSES.FAILED || latest.failure?.retryable !== true
+    || receipt?.nativeSourceOutput?.contractVersion !== 'native-working-draft-output.v2'
+    || Object.hasOwn(latest.inputSnapshot?.evidenceToMeaning || {}, 'nativeSourceOutput')
+    || candidate.executionIdentity?.providerConfigurationVersion !== OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V52_NATIVE_SOURCE_AUTHORING
+    || latest.executionIdentity?.providerConfigurationVersion !== OUTCOME_WORKING_DRAFT_PROVIDER_CONFIG_VERSIONS.OPENAI_RESPONSES_V52_NATIVE_SOURCE_AUTHORING) return false
+  try {
+    if (hashOutcomeQualityStageValue(candidate.inputSnapshot) !== candidate.inputFingerprint
+      || hashOutcomeQualityStageValue(latest.inputSnapshot) !== latest.inputFingerprint
+      || hashOutcomeQualityStageValue(candidate.outputSnapshot) !== candidate.outputFingerprint) return false
+    assertNativeWorkingDraftWitness(receipt, candidate.outputSnapshot)
+    const comparison = { ...candidate.inputSnapshot, evidenceToMeaning: { ...receipt } }
+    delete comparison.evidenceToMeaning.nativeSourceOutput
+    return hashOutcomeQualityStageValue(comparison) === latest.inputFingerprint
+  } catch { return false }
+}
+
 // Shared persisted-history validation uses exactly the writer's retry eligibility.
 export const assertOutcomeQualityStageRetryLineage = ({ candidate, latest, source, remediation }) => {
   if (Number(latest?.attemptNumber || 0) === 0) {
@@ -1762,6 +1880,28 @@ export const assertOutcomeQualityStageRetryLineage = ({ candidate, latest, sourc
       throw predecessorInvalid({ expectedLatestAttemptNumber: 0 })
     }
   } else {
+    const adoption = candidate.executionIdentity?.reviewedPreviewAdoption
+    const adoptedWorkingDraft = candidate.stageKey === 'WORKING_DRAFT' && adoption
+      && candidate.executionIdentity.executionMode === 'REVIEWED_PREVIEW_ADOPTION'
+      && candidate.status === 'SUCCEEDED' && latest.status === 'SUCCEEDED'
+      && adoption.sourceStageExecutionId === latest.stageExecutionId
+      && adoption.sourceOutputFingerprint === latest.outputFingerprint
+      && remediation?.stageKey === 'ARL_MEANING_REVIEW' && remediation.status === 'FAILED'
+      && remediation.failure?.failureCode === 'ARL_MEANING_REVIEW_REQUIRED_CHANGE'
+      && remediation.inputSnapshot?.sourceStage?.stageExecutionId === latest.stageExecutionId
+      && remediation.inputSnapshot.sourceStage.outputFingerprint === latest.outputFingerprint
+      && candidate.inputSnapshot.sourceStage?.stageExecutionId === latest.inputSnapshot?.sourceStage?.stageExecutionId
+      && candidate.inputSnapshot.sourceStage?.outputFingerprint === latest.inputSnapshot?.sourceStage?.outputFingerprint
+    const adoptedArl = candidate.stageKey === 'ARL_MEANING_REVIEW' && adoption
+      && candidate.executionIdentity.executionMode === 'REVIEWED_PREVIEW_ADOPTION'
+      && candidate.status === 'SUCCEEDED' && latest.status === 'FAILED'
+      && latest.failure?.failureCode === 'ARL_MEANING_REVIEW_REQUIRED_CHANGE'
+      && source?.executionIdentity?.reviewedPreviewAdoption
+      && hashOutcomeQualityStageValue(source.executionIdentity.reviewedPreviewAdoption) === hashOutcomeQualityStageValue(adoption)
+      && latest.inputSnapshot?.sourceStage?.stageExecutionId === adoption.sourceStageExecutionId
+      && latest.inputSnapshot.sourceStage.outputFingerprint === adoption.sourceOutputFingerprint
+    const transportRlReview = candidate.stageKey === 'RENDERED_EXPRESSION_RL'
+      && isRlTransportReviewLineage({ receipt: candidate.executionIdentity?.rlTransportReview, latest, source })
     const expressionRevision = isExpressionOnlyShapingRevision({
       candidate,
       latest,
@@ -1780,22 +1920,77 @@ export const assertOutcomeQualityStageRetryLineage = ({ candidate, latest, sourc
       && candidate.inputSnapshot.sourceStage?.outputFingerprint === latest.inputSnapshot?.sourceStage?.outputFingerprint
     const freshArl = candidate.stageKey === 'ARL_MEANING_REVIEW' && (isFreshArlAfterCompositionRevision({ latest, source })
       || isOutcomeArlTransportRecovery({ latest, source, configurationVersion: candidate.executionIdentity?.providerConfigurationVersion }) || isAuthorisedArlRetry({ candidate, latest, source }))
-    if (latest.status === OUTCOME_QUALITY_STAGE_STATUSES.SUCCEEDED && !expressionRevision && !compositionRevision) {
+    if (latest.status === OUTCOME_QUALITY_STAGE_STATUSES.SUCCEEDED && !expressionRevision && !compositionRevision && !adoptedWorkingDraft) {
       throw retryNotAllowed({ stageExecutionId: latest.stageExecutionId })
     }
-    if ((!expressionRevision && !freshRlReview && !compositionRevision && !freshArl
+    const authoredWorkingDraft = candidate.stageKey === OUTCOME_QUALITY_STAGES.WORKING_DRAFT
+      && candidate.status === OUTCOME_QUALITY_STAGE_STATUSES.SUCCEEDED
+      && (Object.hasOwn(candidate.inputSnapshot?.evidenceToMeaning || {}, 'nativeDraftAuthoring')
+        || candidate.inputSnapshot?.evidenceToMeaning?.nativeSourceOutput?.contractVersion === 'native-working-draft-output.v2')
+    const matchingInput = authoredWorkingDraft ? nativeAuthoredRetryBasisMatches(candidate, latest)
+      : latest.inputFingerprint === candidate.inputFingerprint
+    if ((!expressionRevision && !freshRlReview && !compositionRevision && !freshArl && !adoptedWorkingDraft && !adoptedArl && !transportRlReview
         && !latest.failure?.retryable
         && !isProviderOutputContractRecovery({ latest, candidate }))
       || (!expressionRevision && !freshRlReview
         && latest.stageExecutionId !== candidate.predecessorStageExecutionId)
       || latest.attemptFingerprint !== candidate.predecessorAttemptFingerprint
       || latest.qualityRunId !== candidate.qualityRunId
-      || (!expressionRevision && !freshRlReview && !freshArl && latest.inputFingerprint !== candidate.inputFingerprint)
+      || (!expressionRevision && !freshRlReview && !freshArl && !adoptedWorkingDraft && !adoptedArl && !matchingInput)
       || latest.planFingerprint !== candidate.planFingerprint) {
       throw predecessorInvalid({ stageExecutionId: latest.stageExecutionId })
     }
   }
 
+}
+
+const verifiedAdoptionSessions = new WeakMap()
+
+export const assertReviewedPreviewAdoptedStage = async ({
+  stage, workingDraftStage = stage, plan, runtimeInstanceId, models = {}, session,
+}) => {
+  const adoption = stage?.executionIdentity?.reviewedPreviewAdoption
+  const receipt = assertReviewedPreviewAdoptionReceipt(adoption, workingDraftStage?.inputSnapshot?.evidenceToMeaning?.projectionHash)
+  const assignedArl = plan.payload?.stagePlan?.find(entry => entry.stageKey === 'ARL_MEANING_REVIEW')?.assignedActivationIds || []
+  const methods = (plan.payload?.resolution?.selectedPacks || []).filter(pack => assignedArl.includes(pack.activationId))
+  if (stage.status !== 'SUCCEEDED' || workingDraftStage.status !== 'SUCCEEDED'
+    || workingDraftStage.stageKey !== 'WORKING_DRAFT'
+    || stage.planFingerprint !== plan.planFingerprint || receipt.requestPlanFingerprint !== plan.planFingerprint
+    || stage.runtimeInstanceId.toString() !== runtimeInstanceId.toString()
+    || ['tenantId', 'customerId', 'runtimeInstanceId', 'planId', 'planFingerprint', 'qualityRunId', 'requestId', 'draftId', 'draftIterationId']
+      .some(key => String(stage[key] || '') !== String(workingDraftStage[key] || ''))
+    || String(stage.tenantId) !== String(plan.tenantId) || String(stage.customerId) !== String(plan.customerId)
+    || hashOutcomeQualityStageValue(stage.outputSnapshot) !== stage.outputFingerprint
+    || hashOutcomeQualityStageValue(workingDraftStage.outputSnapshot) !== workingDraftStage.outputFingerprint
+    || hashOutcomeQualityStageValue(workingDraftStage.executionIdentity.reviewedPreviewAdoption) !== hashOutcomeQualityStageValue(receipt)
+    || methods.length !== 1 || String(methods[0].contentHash).replace(/^sha256:/, '') !== receipt.methodContentHash) {
+    throw invalid('Adopted stage binding is invalid.')
+  }
+  assertNativeWorkingDraftWitness(workingDraftStage.inputSnapshot.evidenceToMeaning, workingDraftStage.outputSnapshot)
+  const projected = projectOutcomeArlWorkingDraftCandidate(workingDraftStage.outputSnapshot)
+  if (createHash('sha256').update(JSON.stringify(projected)).digest('hex') !== receipt.reviewedCandidateSha256) {
+    throw invalid('Adopted stage candidate is invalid.')
+  }
+  const scope = { tenantId: plan.tenantId, customerId: plan.customerId, runtimeInstanceId }
+  const read = query => {
+    const scoped = session && typeof query.session === 'function' ? query.session(session) : query
+    return typeof scoped.lean === 'function' ? scoped.lean() : scoped
+  }
+  const [execution, artifact] = await Promise.all([
+    read((models.GovernedReasoningExecution || GovernedReasoningExecution).findOne({ ...scope, executionId: receipt.reviewExecutionId, status: 'COMPLETED' })),
+    read((models.GovernedRuntimeArtifact || GovernedRuntimeArtifact).findOne({ ...scope, executionId: receipt.reviewExecutionId,
+      runtimeArtifactId: receipt.reviewArtifactId, status: 'GENERATED' })),
+  ])
+  const review = artifact?.generatedOutput
+  const dimensions = ['ANALYTICAL_STRENGTH', 'COHERENCE', 'PRIORITISATION', 'EVIDENCE_USE', 'DECISION_USEFULNESS']
+  if (!execution || !artifact || hashOutcomeQualityStageValue(review) !== receipt.reviewHash
+    || review.overallStatus !== 'PASS' || review.findings?.length !== dimensions.length
+    || !dimensions.every(dimension => review.findings.filter(finding => finding.dimension === dimension
+      && finding.status === 'PASS' && finding.requiredChange === false).length === 1)
+    || artifact.safeJson?.metadata?.requestIdentity !== receipt.payloadSha256) {
+    throw invalid('Adopted stage saved review is invalid.')
+  }
+  return stage
 }
 
 export const createOutcomeQualityStageExecution = async ({
@@ -1817,9 +2012,14 @@ export const createOutcomeQualityStageExecution = async ({
   scopes,
   remediationSourceStageExecutionId = '',
   requestBinding,
+  transactionSession,
   deps = {},
 } = {}) => {
   const normalizedRequestBinding = normalizeRequestBinding(requestBinding)
+  if (executionIdentity?.reviewedPreviewAdoption && (!transactionSession
+    || verifiedAdoptionSessions.get(transactionSession) !== hashOutcomeQualityStageValue(executionIdentity.reviewedPreviewAdoption))) {
+    throw invalid('Reviewed preview adoption requires its verified transaction.')
+  }
   if (!mongoose.isValidObjectId(planRecordId)
     || !mongoose.isValidObjectId(runtimeInstanceId)
     || !mongoose.isValidObjectId(actorUserId)
@@ -1839,9 +2039,9 @@ export const createOutcomeQualityStageExecution = async ({
   let initialSourceStage
   try {
     [initialPlan, initialLatestPlan, initialRuntime] = await Promise.all([
-      readPlan({ model: planModel, planRecordId, runtimeInstanceId, requestBinding: normalizedRequestBinding }),
-      readLatestPlan({ model: planModel, runtimeInstanceId, requestBinding: normalizedRequestBinding }),
-      readRuntime({ model: runtimeModel, runtimeInstanceId }),
+      readPlan({ model: planModel, planRecordId, runtimeInstanceId, requestBinding: normalizedRequestBinding, session: transactionSession }),
+      readLatestPlan({ model: planModel, runtimeInstanceId, requestBinding: normalizedRequestBinding, session: transactionSession }),
+      readRuntime({ model: runtimeModel, runtimeInstanceId, session: transactionSession }),
     ])
   } catch {
     throw persistenceFailed()
@@ -1862,6 +2062,7 @@ export const createOutcomeQualityStageExecution = async ({
       planId: initialCurrentPlan.planId,
       stageKey,
       requestBinding: normalizedRequestBinding,
+      session: transactionSession,
     }))
   } catch {
     throw persistenceFailed()
@@ -1897,11 +2098,11 @@ export const createOutcomeQualityStageExecution = async ({
   let created = null
   let idempotentExecution = null
   try {
-    session = await mongooseClient.startSession()
+    session = transactionSession || await mongooseClient.startSession()
     if (!session || typeof session.withTransaction !== 'function' || typeof session.endSession !== 'function') {
       throw transactionRequired()
     }
-    await session.withTransaction(async () => {
+    const persist = async () => {
       const [persistedPlan, latestPlan, lockedRuntime] = await Promise.all([
         readPlan({ model: planModel, planRecordId, runtimeInstanceId, requestBinding: normalizedRequestBinding, session }),
         readLatestPlan({ model: planModel, runtimeInstanceId, requestBinding: normalizedRequestBinding, session }),
@@ -1989,6 +2190,25 @@ export const createOutcomeQualityStageExecution = async ({
           actorUserId, runtimeInstanceId, plan: currentPlan, source: transactionSourceStage, latest, session,
           readBudget: deps.readBudget, deps, terminalReceipt: r, artifactId: candidate.executionIdentity.grrRuntimeArtifactId })
       }
+      if (candidate.executionIdentity.rlTransportReview) {
+        await verifyRlTransportReviewRecords({
+          receipt: candidate.executionIdentity.rlTransportReview, latest, source: transactionSourceStage,
+          plan: currentPlan, identity: candidate.executionIdentity.grrExecutionId ? candidate.executionIdentity : undefined,
+          models: { GovernedReasoningExecution: deps.GovernedReasoningExecution || GovernedReasoningExecution,
+            GovernedRuntimeArtifact: deps.GovernedRuntimeArtifact || GovernedRuntimeArtifact,
+            OutcomeQualityStageExecution: stageModel }, session,
+        })
+      }
+      if (candidate.stageKey === 'RENDERED_EXPRESSION_RL' && candidate.executionIdentity.grrExecutionId
+        && transactionSourceStage?.inputSnapshot?.evidenceToMeaning?.nativeDraftAuthoring) {
+        await verifyOutcomeRlRenderAuditSubmission({ source: transactionSourceStage, plan: currentPlan,
+          identity: candidate.executionIdentity, models: {
+            GovernedReasoningExecution: deps.GovernedReasoningExecution || GovernedReasoningExecution,
+            GovernedRuntimeArtifact: deps.GovernedRuntimeArtifact || GovernedRuntimeArtifact,
+            OutcomeQualityStageExecution: stageModel,
+          }, session, ...(['rl-plain-rendered-review.v1', 'rl-rendered-outline-review.v1', 'rl-approved-meaning-review.v1', 'rl-requirement-applicability-review.v1', 'rl-schema-title-review.v1', 'rl-rendering-cue-review.v1', 'rl-reasoning-review.v1'].includes(candidate.executionIdentity.rlTransportReview?.contractVersion)
+            ? { plainSurfaceReviewReceipt: candidate.executionIdentity.rlTransportReview } : {}) })
+      }
       assertOutcomeQualityStageRetryLineage({
         candidate, latest, source: transactionSourceStage, remediation: remediationStage,
       })
@@ -1999,16 +2219,54 @@ export const createOutcomeQualityStageExecution = async ({
       })
       await created.save({ session })
       await auditStageExecution({ audit, session, execution: created, actorUserId })
-    })
+    }
+    if (transactionSession) await persist()
+    else await session.withTransaction(persist)
   } catch (error) {
     if (error?.code === 'EVIDENCE_TO_MEANING_CLARIFICATION_REQUIRED') throw error
     if (Object.values(OUTCOME_QUALITY_STAGE_ERROR_CODES).includes(error?.code)) throw error
     if (isWriteConflict(error)) throw versionConflict({ conflict: true })
     throw persistenceFailed()
   } finally {
-    if (session && typeof session.endSession === 'function') await session.endSession()
+    if (!transactionSession && session && typeof session.endSession === 'function') await session.endSession()
   }
   const execution = idempotentExecution || created
   if (!execution) throw persistenceFailed()
   return { idempotent: Boolean(idempotentExecution), execution: serializeOutcomeQualityStageExecution(execution) }
+}
+
+export const createOutcomeReviewedPreviewAdoption = async ({
+  workingDraft, buildArlArgs, verifyAdoption, finalizeAdoption, adoption, deps = {}, ...common
+} = {}) => {
+  if (typeof verifyAdoption !== 'function' || typeof buildArlArgs !== 'function'
+    || (finalizeAdoption !== undefined && typeof finalizeAdoption !== 'function')
+    || !adoption || hashOutcomeQualityStageValue(workingDraft?.executionIdentity?.reviewedPreviewAdoption)
+      !== hashOutcomeQualityStageValue(adoption)) throw invalid('Reviewed preview adoption operation is invalid.')
+  const mongooseClient = deps.mongoose || mongoose
+  const assertSupport = deps.assertTransactionSupport || assertOutcomeQualityStageTransactionSupport
+  assertSupport(mongooseClient)
+  const session = await mongooseClient.startSession()
+  let result
+  try {
+    await session.withTransaction(async () => {
+      await verifyAdoption(session)
+      verifiedAdoptionSessions.set(session, hashOutcomeQualityStageValue(adoption))
+      const persistedWorkingDraft = await createOutcomeQualityStageExecution({
+        ...common, ...workingDraft, transactionSession: session, deps,
+      })
+      const arl = await buildArlArgs(persistedWorkingDraft.execution)
+      if (hashOutcomeQualityStageValue(arl?.executionIdentity?.reviewedPreviewAdoption)
+        !== hashOutcomeQualityStageValue(adoption)) throw invalid('Adopted ARL identity changed.')
+      const persistedArl = await createOutcomeQualityStageExecution({
+        ...common, ...arl, transactionSession: session, deps,
+      })
+      result = { workingDraft: persistedWorkingDraft.execution, arlReview: persistedArl.execution,
+        idempotent: persistedWorkingDraft.idempotent && persistedArl.idempotent }
+      await finalizeAdoption?.(session, result)
+    })
+  } finally {
+    verifiedAdoptionSessions.delete(session)
+    await session.endSession()
+  }
+  return result
 }

@@ -1,4 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto'
+import { observeOutcomeDevelopmentCheckpoint } from './outcomeDevelopmentTraceService.js'
 import mongoose from 'mongoose'
 import { assertNormalOutcomeRuntime, isControlledSyntheticOutcomeRuntime } from './syntheticOutcomeIsolationService.js'
 import {
@@ -851,7 +852,7 @@ const assertSafeRequestSelectorIdentity = ({ errorIdentity, payload, safeRequest
 
 const assertSafeRequestResult = (value, errorIdentity) => {
   try {
-    return assertOutcomeStudioProviderSafeRequest(value)
+    return observeOutcomeDevelopmentCheckpoint('GRR_SAFE_REQUEST_ASSERT', () => assertOutcomeStudioProviderSafeRequest(value))
   } catch {
     throw providerSafeContextBlocked(errorIdentity)
   }
@@ -863,12 +864,14 @@ const assertProviderContextResult = (value, safeRequest, {
   expectedContractVersion,
 }) => {
   try {
-    const result = assertProviderSafeContext(value)
-    if (result?.contractVersion !== expectedContractVersion
-      || JSON.stringify(result.businessRequest) !== JSON.stringify(safeRequest.businessRequest)
-      || JSON.stringify(result.draftContext) !== JSON.stringify(safeRequest.draftContext)) {
-      throw providerSafeContextBlocked(errorIdentity)
-    }
+    const result = observeOutcomeDevelopmentCheckpoint('GRR_SAFE_CONTEXT_ASSERT', () => assertProviderSafeContext(value))
+    observeOutcomeDevelopmentCheckpoint('GRR_SAFE_CONTEXT_BINDING', () => {
+      if (result?.contractVersion !== expectedContractVersion
+        || JSON.stringify(result.businessRequest) !== JSON.stringify(safeRequest.businessRequest)
+        || JSON.stringify(result.draftContext) !== JSON.stringify(safeRequest.draftContext)) {
+        throw providerSafeContextBlocked(errorIdentity)
+      }
+    })
     return result
   } catch {
     throw providerSafeContextBlocked(errorIdentity)
@@ -1837,15 +1840,16 @@ export const createGovernedReasoningExecution = async ({
       providerInput: deps.providerInput,
     })
     try {
-      safeRequest = assertSafeRequestResult(await liveTest.buildProviderSafeRequest({
+      const builtSafeRequest = await observeOutcomeDevelopmentCheckpoint('GRR_SAFE_REQUEST_BUILD', () => liveTest.buildProviderSafeRequest({
         providerDescriptor: liveTest.providerDescriptor,
         providerInput: deps.providerInput,
-      }), providerContextErrorIdentity)
-      assertSafeRequestSelectorIdentity({
+      }))
+      safeRequest = assertSafeRequestResult(builtSafeRequest, providerContextErrorIdentity)
+      observeOutcomeDevelopmentCheckpoint('GRR_SAFE_REQUEST_SELECTOR', () => assertSafeRequestSelectorIdentity({
         errorIdentity: providerContextErrorIdentity,
         payload,
         safeRequest,
-      })
+      }))
     } catch (error) {
       if (error?.code === 'GRR_PROVIDER_SAFE_CONTEXT_BLOCKED') throw error
       throw providerSafeContextBlocked(providerContextErrorIdentity)
@@ -1890,14 +1894,14 @@ export const createGovernedReasoningExecution = async ({
     }))
     assertKnowledgeBindingReady({ manifest, binding })
     try {
-      validatedGenerationContextConsumption = assertOutcomeStudioGenerationContextConsumption({
+      validatedGenerationContextConsumption = observeOutcomeDevelopmentCheckpoint('GRR_GENERATION_CONSUMPTION', () => assertOutcomeStudioGenerationContextConsumption({
         compositionPackage: deps.evidenceComposition,
         executionBindings: buildKnowledgeExecutionBindings(binding),
         generationContextConsumption: deps.generationContextConsumption,
         generationContextConsumptionFingerprint: deps.generationContextConsumptionFingerprint,
         knowledgeSelection: buildGovernedReasoningProviderSelection(binding),
         methodGuidance: deps.methodGuidance,
-      })
+      }))
     } catch (error) {
       if (error?.code === 'GRR_PROVIDER_SAFE_CONTEXT_BLOCKED') throw error
       throw providerSafeContextBlocked(providerContextErrorIdentity)
@@ -1948,7 +1952,7 @@ export const createGovernedReasoningExecution = async ({
   let executionEvidence = null
   if (liveTest.executionMode === 'LIVE_TEST') {
     try {
-      providerContext = assertProviderContextResult(await liveTest.buildProviderSafeContext({
+      const builtProviderContext = await observeOutcomeDevelopmentCheckpoint('GRR_SAFE_CONTEXT_BUILD', () => liveTest.buildProviderSafeContext({
         providerDescriptor: liveTest.providerDescriptor,
         safeRequest,
         truthSource: buildTruthSource(truthContext),
@@ -1966,7 +1970,8 @@ export const createGovernedReasoningExecution = async ({
         captureExecutionEvidence: (receipt) => {
           executionEvidence = receipt
         },
-      }), safeRequest, {
+      }))
+      providerContext = assertProviderContextResult(builtProviderContext, safeRequest, {
         assertProviderSafeContext: liveTest.assertProviderSafeContext,
         errorIdentity: providerContextErrorIdentity,
         expectedContractVersion: liveTest.providerContextContractVersion,

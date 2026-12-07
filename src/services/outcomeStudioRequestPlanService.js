@@ -1,4 +1,7 @@
-import { projectRuntimeEvidenceToMeaningReadiness, readCurrentRuntimeEvidenceSnapshotReadiness } from './outcomeRuntimeEvidenceToMeaningService.js'
+import { projectRuntimeEvidenceToMeaningReadiness, readCurrentRuntimeEvidenceSnapshotReadiness,
+  getSourceAssertionProposalContext, projectSourceAssertionProposal,
+  readRuntimeEvidenceToMeaningContract } from './outcomeRuntimeEvidenceToMeaningService.js'
+import { buildOutcomeStudioProviderRuntime } from '../config/outcomeStudioProvider.js'
 import { createHmac, randomUUID } from 'node:crypto'
 import mongoose from 'mongoose'
 import { assertNormalOutcomeRuntime } from './syntheticOutcomeIsolationService.js'
@@ -46,8 +49,10 @@ const key = (deps) => {
 }
 const seal = (state, deps) => {
   const issuedAt = now(deps)
-  return encryption.encrypt(JSON.stringify({ ...state, purpose: PURPOSE, version: VERSION,
+  const receipt = encryption.encrypt(JSON.stringify({ ...state, purpose: PURPOSE, version: VERSION,
     issuedAt, expiresAt: issuedAt + TTL_MS }), key(deps))
+  if (receipt.length > 32768) throw failure('OUTCOME_PLANNING_RECEIPT_UNAVAILABLE', 503)
+  return receipt
 }
 const open = (receipt, deps) => {
   try {
@@ -69,8 +74,9 @@ const assertInitialRequest = (state, deps) => {
 }
 const controlReader = ({ runtimeInstanceId, scopes }) => getRuntimeInstance({ runtimeInstanceId, scopes,
   projection: `${RUNTIME_STATE_V2_CONTROL_PROJECTION} revision.rootRuntimeId revision.parentRuntimeId`, maxTimeMS: 2000 })
-const scopedDeps = (deps, planningEvidenceVersion = OUTCOME_PLANNING_EVIDENCE_VERSIONS.V1) => ({
+const scopedDeps = (deps, planningEvidenceVersion = OUTCOME_PLANNING_EVIDENCE_VERSIONS.V1, sourceAssertionProposal) => ({
   ...deps, readRuntimeControl: deps.readRuntimeControl || controlReader,
+  sourceAssertionProposal,
   readKcpRuntimeEvidence: (args) => (deps.readKcpRuntimeEvidence || getRuntimeOutcomePlanningEvidence)({ ...args, planningEvidenceVersion }),
 })
 const authorize = async ({ actorUserId, runtimeInstanceId, scopes, sessionId = '', state, deps, write = true }) => {
@@ -109,6 +115,7 @@ const receiptProjection = (plan = {}) => {
 const planProjection = (result) => {
   const evidenceToMeaning = projectRuntimeEvidenceToMeaningReadiness(result.plan)
   const clarificationReceipt = receiptProjection(result.plan)
+  const nativeSourceProposal = projectSourceAssertionProposal(result.plan, { confirmed: true })
   return {
     planId: result.plan.planId, requestId: result.plan.requestId, planVersion: result.plan.planVersion,
     status: result.plan.status, outputTypeKey: result.plan.requestedOutputTypeKey,
@@ -125,6 +132,7 @@ const planProjection = (result) => {
     runtimeIntegrity: result.plan.payload.planningEvidence || null,
     currentness: { current: false, evidenceStatus: 'NOT_REVALIDATED', latestInRequest: result.currentness.latestInRequest === true },
     evidenceToMeaning,
+    ...(nativeSourceProposal ? { nativeSourceProposal } : {}),
     execution: clarificationReceipt && evidenceToMeaning.canExecute
       ? readyExecution : execution, idempotent: result.idempotent === true,
   }
@@ -223,8 +231,9 @@ export const planOutcomeStudioRequest = async ({ actorUserId, runtimeInstanceId,
       state = { ...previous, phase: 'CLARIFICATION_REQUIRED', field: 'requestedOutputTypeKey', intent: {}, execution,
         operation: 'RE_RESOLUTION', expectedCurrentPlanVersion: previous.planVersion,
         sourcePlanId: previous.planId, sourcePlanFingerprint: previous.planFingerprint, reResolutionReason: prompt }
-      return respond(state, deps)
     }
+    delete state.sourceAssertionProposal
+    if (previous.phase === 'SAVED') return respond(state, deps)
   }
   if (state.phase === 'SAVED') throw failure('OUTCOME_PLANNING_EXPLICIT_RERESOLUTION_REQUIRED')
   if (state.field === 'requestedOutputTypeKey') {
@@ -280,9 +289,32 @@ export const planOutcomeStudioRequest = async ({ actorUserId, runtimeInstanceId,
   state.intent.runtimeIntegrity = evidence.planningEvidence || null
   const requestScope = { ...auth.scope, requestId: state.requestId }
   const requestAssociation = { ...(deps.requestAssociation || {}), sessionId: state.sessionId || '' }
-  const candidate = await (deps.buildKcpCandidate || buildOutcomeKnowledgeCompositionPlanForRuntime)({ actorUserId, scopes,
+  const buildCandidate = proposal => (deps.buildKcpCandidate || buildOutcomeKnowledgeCompositionPlanForRuntime)({ actorUserId, scopes,
     runtimeInstanceId: auth.scope.runtimeInstanceId, requestScope, requestAssociation,
-    consumerIntent: state.intent, expectedRuntimeUpdatedAt: evidence.updatedAt, deps: scopedDeps(deps, state.planningEvidenceVersion) })
+    consumerIntent: state.intent, expectedRuntimeUpdatedAt: evidence.updatedAt,
+    deps: scopedDeps(deps, state.planningEvidenceVersion, proposal) })
+  let candidate = await buildCandidate(state.sourceAssertionProposal)
+  if (candidate.status !== 'BLOCKED' && !state.sourceAssertionProposal) {
+    const context = (deps.getSourceAssertionProposalContext || getSourceAssertionProposalContext)(candidate,
+      { version: 'native-source-assertion-draft-proposal.v2' })
+    if (context) {
+      const factory = buildOutcomeStudioProviderRuntime().deps.sourceAssertionProposalProviderAdapterFactory
+      const provider = deps.sourceAssertionProposalProviderAdapter || factory?.()
+      if (!provider) throw failure('OUTCOME_SOURCE_ASSERTION_PROPOSAL_UNAVAILABLE', 503)
+      const selection = await provider({ proposalContext: context })
+      state.sourceAssertionProposal = { contractVersion: context.contractVersion || 'native-source-assertion-draft-proposal.v1',
+        contextHash: context.contextHash, sourceSnapshotHash: context.sourceSnapshotHash,
+        targetReceiptFingerprint: context.targetReceiptFingerprint, requestHash: context.requestHash,
+        assignments: selection.assignments, omissions: selection.omissions, providerReceipt: selection.providerReceipt }
+      const proposalBytes = Buffer.byteLength(JSON.stringify(state.sourceAssertionProposal))
+      if (proposalBytes > 4000) {
+        const error = failure('OUTCOME_SOURCE_ASSERTION_PROPOSAL_UNAVAILABLE', 503)
+        error.details = { reason: 'DESCRIPTOR_BUDGET', field: 'proposal', observedBytes: proposalBytes, maxBytes: 4000 }
+        throw error
+      }
+      candidate = await buildCandidate(state.sourceAssertionProposal)
+    }
+  }
   const audienceResolution = projectOutcomeAudienceResolution(state.intent, candidate.payload?.resolution)
   const compositionResolution = projectOutcomeCompositionResolution(state.intent, candidate.payload?.resolution)
   if (candidate.status === 'BLOCKED') return respond({ ...state, phase: 'BLOCKED' }, deps, {
@@ -302,7 +334,9 @@ export const planOutcomeStudioRequest = async ({ actorUserId, runtimeInstanceId,
   }))
   state = { ...state, phase: 'CONFIRMATION_REQUIRED', expectedPlanFingerprint: candidate.planFingerprint,
     expectedRuntimeUpdatedAt: new Date(evidence.updatedAt).toISOString() }
+  const nativeSourceProposal = projectSourceAssertionProposal(candidate, { confirmed: false })
   return respond(state, deps, { planStatus: candidate.status,
+    ...(nativeSourceProposal ? { nativeSourceProposal } : {}),
     ...(audienceResolution ? { audienceResolution,
       selectedByLayer: projectOutcomeRequestSelectedLayers(candidate.payload?.resolution?.selectedPacks),
       clarificationReceipt: candidate.payload?.clarificationReceipt } : {}),
@@ -322,7 +356,8 @@ export const confirmOutcomeStudioRequestPlan = async ({ actorUserId, runtimeInst
     requestScope: { ...auth.scope, requestId }, requestAssociation: { ...(deps.requestAssociation || {}), sessionId: state.sessionId || '' },
     consumerIntent: state.intent, expectedRuntimeUpdatedAt: state.expectedRuntimeUpdatedAt, expectedPlanFingerprint: state.expectedPlanFingerprint,
     operation: state.operation, expectedCurrentPlanVersion: state.expectedCurrentPlanVersion,
-    sourcePlanId: state.sourcePlanId || '', sourcePlanFingerprint: state.sourcePlanFingerprint || '', reResolutionReason: state.reResolutionReason || '', deps: scopedDeps(deps, state.planningEvidenceVersion) })
+    sourcePlanId: state.sourcePlanId || '', sourcePlanFingerprint: state.sourcePlanFingerprint || '', reResolutionReason: state.reResolutionReason || '',
+    deps: scopedDeps(deps, state.planningEvidenceVersion, state.sourceAssertionProposal) })
   const projectedPlan = planProjection(result)
   return respond({ ...state, phase: 'SAVED', planId: result.plan.planId, planVersion: result.plan.planVersion,
     planFingerprint: result.plan.planFingerprint, execution: projectedPlan.execution }, deps, { plan: projectedPlan })
@@ -335,10 +370,19 @@ export const retrieveOutcomeStudioRequestPlan = async ({ actorUserId, runtimeIns
     requestScope: { ...auth.scope, requestId }, planId, deps: scopedDeps(deps) })
   const sessionId = result.plan.payload.requestAssociation?.sessionId || ''
   await authorize({ actorUserId, runtimeInstanceId, scopes, sessionId, deps, write: false })
+  const planningEvidenceVersion = result.plan.payload.planningEvidence?.contractVersion
+  if (planningEvidenceVersion !== undefined
+    && !Object.values(OUTCOME_PLANNING_EVIDENCE_VERSIONS).includes(planningEvidenceVersion)) {
+    throw failure('OUTCOME_PLANNING_EVIDENCE_VERSION_UNSUPPORTED')
+  }
   const projectedPlan = planProjection(result)
+  const sourceAssertionProposal = readRuntimeEvidenceToMeaningContract(result.plan, { required: false })
+    ?.inputs?.composition?.sourceAssertionProposal
   projectedPlan.currentSnapshotReadiness = await readCurrentRuntimeEvidenceSnapshotReadiness({
     runtimeInstanceId: auth.scope.runtimeInstanceId, scopes, deps })
   return respond({ actorUserId: id(actorUserId), scope: auth.scope, sessionId, requestId,
+    ...(planningEvidenceVersion === undefined ? {} : { planningEvidenceVersion }),
+    ...(sourceAssertionProposal ? { sourceAssertionProposal } : {}),
     intent: result.plan.payload.consumerIntent, phase: 'SAVED', field: '', planId, planVersion: result.plan.planVersion,
     planFingerprint: result.plan.planFingerprint, execution: projectedPlan.execution }, deps, { plan: projectedPlan })
 }

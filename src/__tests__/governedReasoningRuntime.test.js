@@ -1,5 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals'
 import mongoose from 'mongoose'
+import env from '../config/env.js'
+import { runOutcomeDevelopmentTrace, readOutcomeDevelopmentTrace } from '../services/outcomeDevelopmentTraceService.js'
 import GovernedReasoningExecution from '../models/GovernedReasoningExecution.js'
 import GovernedRuntimeArtifact from '../models/GovernedRuntimeArtifact.js'
 import KnowledgePackVersion from '../models/KnowledgePackVersion.js'
@@ -444,6 +446,18 @@ const makeLiveDeps = (overrides = {}) => {
     resolveKnowledgeBinding: jest.fn().mockResolvedValue(knowledge),
     ...overrides,
   })
+}
+
+const withProjectionTrace = async (label, task) => {
+  const previous = { nodeEnv: env.nodeEnv, appEnv: env.appEnv }
+  const scope = { tenantId: TENANT_ID, customerId: CUSTOMER_ID, runtimeInstanceId: RUNTIME_INSTANCE_ID,
+    sessionId: `unit-grr-${label}`, requestId: '11111111-1111-4111-8111-111111111111', planId: `unit-plan-${label}`, planFingerprint: 'a'.repeat(64) }
+  env.nodeEnv = 'development'; env.appEnv = 'development'
+  try {
+    let result, cause
+    try { result = await runOutcomeDevelopmentTrace(scope, null, task) } catch (error) { cause = error }
+    return { result, cause, trace: readOutcomeDevelopmentTrace(scope) }
+  } finally { Object.assign(env, previous) }
 }
 
 describe('Governed Reasoning Runtime models and service', () => {
@@ -1362,7 +1376,7 @@ describe('Governed Reasoning Runtime models and service', () => {
 
   test('executes LIVE_TEST through two readiness checks and one exact provider-safe adapter envelope', async () => {
     const deps = makeLiveDeps()
-    const result = await createGovernedReasoningExecution({
+    const { result, cause, trace } = await withProjectionTrace('success', () => createGovernedReasoningExecution({
       actorUserId: ACTOR_ID,
       auditRequest: { requestId: 'req-live-test' },
       deps,
@@ -1376,7 +1390,13 @@ describe('Governed Reasoning Runtime models and service', () => {
       },
       runtimeInstanceId: RUNTIME_INSTANCE_ID,
       scopes: {},
-    })
+    }))
+    expect(cause).toBeUndefined()
+    expect(trace.events.filter(event => event.phase === 'ERROR')).toEqual([])
+    expect(trace.events.filter(event => event.phase === 'COMPLETION' && event.checkpointKey.startsWith('GRR_')).map(event => event.checkpointKey)).toEqual([
+      'GRR_SAFE_REQUEST_BUILD', 'GRR_SAFE_REQUEST_ASSERT', 'GRR_SAFE_REQUEST_SELECTOR',
+      'GRR_SAFE_CONTEXT_BUILD', 'GRR_SAFE_CONTEXT_ASSERT', 'GRR_SAFE_CONTEXT_BINDING',
+    ])
 
     expect(deps.authorizeLiveTest.mock.calls.map(([call]) => call.stage)).toEqual(['PRE_IDEMPOTENCY', 'PRE_ADAPTER'])
     expect(deps.buildProviderSafeRequest).toHaveBeenCalledWith({
@@ -1619,13 +1639,15 @@ describe('Governed Reasoning Runtime models and service', () => {
     })
     GovernedReasoningExecution.findOne = jest.fn()
 
-    await expect(createGovernedReasoningExecution({
+    const { cause, trace } = await withProjectionTrace('stale-consumption', () => createGovernedReasoningExecution({
       actorUserId: ACTOR_ID,
       deps,
       payload: makeLivePayload({ idempotencyKey: 'stale-consumption-before-idempotency' }),
       runtimeInstanceId: RUNTIME_INSTANCE_ID,
       scopes: {},
-    })).rejects.toMatchObject({ code: 'GRR_PROVIDER_SAFE_CONTEXT_BLOCKED' })
+    }))
+    expect(cause).toMatchObject({ code: 'GRR_PROVIDER_SAFE_CONTEXT_BLOCKED' })
+    expect(trace.events.find(event => event.phase === 'ERROR').checkpointKey).toBe('GRR_GENERATION_CONSUMPTION')
     expect(GovernedReasoningExecution.findOne).not.toHaveBeenCalled()
     expect(deps.buildProviderSafeContext).not.toHaveBeenCalled()
     expect(deps.providerAdapter).not.toHaveBeenCalled()
@@ -2386,6 +2408,31 @@ describe('Governed Reasoning Runtime models and service', () => {
     expect(deps.logAudit).not.toHaveBeenCalled()
   })
 
+  test.each(['GRR_SAFE_REQUEST_BUILD', 'GRR_SAFE_CONTEXT_BUILD', 'GRR_SAFE_CONTEXT_ASSERT'])(
+    'records original TypeError at %s before unchanged public catch translation', async checkpoint => {
+      const original = Object.assign(new TypeError("Cannot read properties of undefined (reading 'sections')"), { code: 'UNIT_PROJECTION_SHAPE' })
+      const overrides = checkpoint === 'GRR_SAFE_REQUEST_BUILD'
+        ? { buildProviderSafeRequest: jest.fn().mockRejectedValue(original) }
+        : checkpoint === 'GRR_SAFE_CONTEXT_BUILD'
+          ? { buildProviderSafeContext: jest.fn().mockRejectedValue(original) }
+          : { assertProviderSafeContext: jest.fn(() => { throw original }) }
+      const deps = makeLiveDeps(overrides)
+      const { cause, trace } = await withProjectionTrace(checkpoint.toLowerCase(), () => createGovernedReasoningExecution({
+        actorUserId: ACTOR_ID, deps, payload: makeLivePayload(), runtimeInstanceId: RUNTIME_INSTANCE_ID, scopes: {},
+      }))
+      expect(cause).toMatchObject({ status: 422, code: 'GRR_PROVIDER_SAFE_CONTEXT_BLOCKED', details: { reason: 'PROVIDER_SAFE_CONTEXT_BLOCKED' } })
+      expect(cause).not.toBe(original)
+      const first = trace.events.find(event => event.phase === 'ERROR')
+      expect(first.checkpointKey).toBe(checkpoint)
+      expect(first.safeError).toMatchObject({ name: 'TypeError', code: 'UNIT_PROJECTION_SHAPE', message: original.message, unavailableFields: [] })
+      expect(first.errorSource.module).toBe('src/__tests__/governedReasoningRuntime.test.js')
+      expect(first.source.module).toBe('src/services/governedReasoningRuntimeService.js')
+      expect(deps.providerAdapter).not.toHaveBeenCalled()
+      expect(GovernedReasoningExecution.prototype.save).not.toHaveBeenCalled()
+      expect(GovernedRuntimeArtifact.prototype.save).not.toHaveBeenCalled()
+      expect(deps.logAudit).not.toHaveBeenCalled()
+    })
+
   test.each([
     ['provider adapter', { providerAdapter: null }],
     ['authorization function', { authorizeLiveTest: null }],
@@ -2562,40 +2609,42 @@ describe('Governed Reasoning Runtime models and service', () => {
   })
 
   test.each([
-    ['an extra nested safe-request field', () => {
+    ['an extra nested safe-request field', 'GRR_SAFE_REQUEST_ASSERT', () => {
       const value = makeLiveSafeRequest()
       value.businessRequest.extra = true
       return { buildProviderSafeRequest: jest.fn().mockResolvedValue(value) }
     }],
-    ['safe-request selector drift', () => {
+    ['safe-request selector drift', 'GRR_SAFE_REQUEST_SELECTOR', () => {
       const value = makeLiveSafeRequest()
       value.businessRequest.outputTypeKey = 'BOARD_REVIEW'
       return { buildProviderSafeRequest: jest.fn().mockResolvedValue(value) }
     }],
-    ['missing required context guidance', () => {
+    ['missing required context guidance', 'GRR_SAFE_CONTEXT_ASSERT', () => {
       const value = makeLiveProviderContext()
       value.guidance.outputSchema = []
       return { buildProviderSafeContext: jest.fn().mockResolvedValue(value) }
     }],
-    ['unsafe provider context text', () => {
+    ['unsafe provider context text', 'GRR_SAFE_CONTEXT_ASSERT', () => {
       const value = makeLiveProviderContext()
       value.guidance.styleGuidance = ['Use the provider context directly.']
       return { buildProviderSafeContext: jest.fn().mockResolvedValue(value) }
     }],
-    ['provider context request drift', () => {
+    ['provider context request drift', 'GRR_SAFE_CONTEXT_BINDING', () => {
       const value = makeLiveProviderContext()
       value.businessRequest.instruction = 'Create a different deliverable.'
       return { buildProviderSafeContext: jest.fn().mockResolvedValue(value) }
     }],
-  ])('blocks %s without provider execution or persistence', async (_label, buildOverride) => {
+  ])('blocks %s without provider execution or persistence', async (_label, checkpoint, buildOverride) => {
     const deps = makeLiveDeps(buildOverride())
-    await expect(createGovernedReasoningExecution({
+    const { cause, trace } = await withProjectionTrace(checkpoint.toLowerCase(), () => createGovernedReasoningExecution({
       actorUserId: ACTOR_ID,
       deps,
       payload: makeLivePayload(),
       runtimeInstanceId: RUNTIME_INSTANCE_ID,
       scopes: {},
-    })).rejects.toMatchObject({ status: 422, code: 'GRR_PROVIDER_SAFE_CONTEXT_BLOCKED' })
+    }))
+    expect(cause).toMatchObject({ status: 422, code: 'GRR_PROVIDER_SAFE_CONTEXT_BLOCKED' })
+    expect(trace.events.find(event => event.phase === 'ERROR').checkpointKey).toBe(checkpoint)
     expect(deps.providerAdapter).not.toHaveBeenCalled()
     expect(GovernedReasoningExecution.prototype.save).not.toHaveBeenCalled()
     expect(deps.logAudit).not.toHaveBeenCalled()

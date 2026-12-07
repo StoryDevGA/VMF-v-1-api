@@ -267,19 +267,49 @@ const objectEvidenceRefs = (output) => [
 // Discovery owns these canonical identifiers. A source ID with an added
 // evidence_ prefix is not an evidence reference, even when it looks like one.
 // URL contents remain source data; prose and Markdown labels remain citations.
-const inlineNativeEvidenceRefs = (value) => {
+const inlineNativeEvidenceRefs = (value, includeMalformed = false) => {
   if (typeof value === 'string') {
     const urls = [...value.matchAll(/\bhttps?:\/\/[^\s<>"'`()[\]]+/gi)]
       .map(match => ({ start: match.index, end: match.index + match[0].length }))
-    return [...value.matchAll(/(?<![A-Za-z0-9_-])evidence_(?:document|website|companyWebsite|companyName|marketRegion|targetOffer|notes)_[a-f0-9]{12}(?![A-Za-z0-9_-])/g)]
+    const pattern = includeMalformed
+      ? /(?<![A-Za-z0-9_-])evidence_(?:document|website|companyWebsite|companyName|marketRegion|targetOffer|notes)_[A-Za-z0-9_-]*(?![A-Za-z0-9_-])/g
+      : /(?<![A-Za-z0-9_-])evidence_(?:document|website|companyWebsite|companyName|marketRegion|targetOffer|notes)_[a-f0-9]{12}(?![A-Za-z0-9_-])/g
+    return [...value.matchAll(pattern)]
       .filter(match => !urls.some(url => match.index >= url.start && match.index + match[0].length <= url.end))
       .map(match => match[0])
   }
-  if (Array.isArray(value)) return value.flatMap(inlineNativeEvidenceRefs)
+  if (Array.isArray(value)) return value.flatMap(item => inlineNativeEvidenceRefs(item, includeMalformed))
   return value && typeof value === 'object'
     ? Object.entries(value).filter(([key]) => !['evidenceRefs', 'sourceTraceability'].includes(key))
-      .flatMap(([, item]) => inlineNativeEvidenceRefs(item))
+      .flatMap(([, item]) => inlineNativeEvidenceRefs(item, includeMalformed))
     : []
+}
+
+const declaredEvidenceRefs = value => {
+  if (Array.isArray(value)) return value.flatMap(declaredEvidenceRefs)
+  if (!value || typeof value !== 'object') return []
+  return Object.entries(value).flatMap(([key, item]) => {
+    if (!['evidenceRefs', 'sourceTraceability'].includes(key)) return declaredEvidenceRefs(item)
+    if (!Array.isArray(item) || item.some(ref => typeof ref !== 'string' || !ref.trim()))
+      throw createProviderError('PROVIDER_OUTPUT_TRACEABILITY_INVALID')
+    return item
+  })
+}
+
+// Shared by transport and publication preparation: an injected adapter cannot
+// make undeclared content or an unknown citation into a grounded section.
+export const validatePackageReasoningEvidence = ({ candidate, declarations, allowedEvidenceIds, requireCitations = true }) => {
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)
+    || Object.keys(candidate).some(key => !declarations.some(declaration => declaration.artefactKey === key)))
+    throw createProviderError('PROVIDER_OUTPUT_SCHEMA_INVALID')
+  validateReasoningArtefactCandidate({ candidate, declarations })
+  const output = Object.fromEntries(declarations.filter(declaration => Object.hasOwn(candidate, declaration.artefactKey))
+    .map(declaration => [declaration.artefactKey, candidate[declaration.artefactKey]]))
+  const evidenceRefs = [...new Set([...inlineNativeEvidenceRefs(output, true), ...declaredEvidenceRefs(output)])]
+  const allowed = new Set(allowedEvidenceIds)
+  if ((requireCitations && !evidenceRefs.length) || evidenceRefs.some(ref => !allowed.has(ref)))
+    throw createProviderError('PROVIDER_OUTPUT_TRACEABILITY_INVALID')
+  return { output, evidenceRefs }
 }
 
 export const validateRuntimeSectionIntelligence = (candidate, {

@@ -98,6 +98,45 @@ export const assertOutcomeSupplementalFinding = snapshot => {
     || pair.evidencePairHash !== finding.evidencePairHash || snapshotHash(pair.evidence) !== snapshotHash(finding.evidence)) fail('SUPPLEMENTAL_FINDING_INVALID', receipt)
   return finding
 }
+export const assertOutcomeNativeReviewMembership = snapshot => {
+  const proof = snapshot?.nativeReviewMembership
+  if (!proof) return null
+  const receipt = snapshot.inventoryReceipt, frozen = receipt?.frozenMembership
+  const manifest = proof.manifest, decision = proof.receipt
+  const same = (left, right) => snapshotHash(left) === snapshotHash(right)
+  if (!frozen || proof.contractVersion !== 'native-outcome-review-membership.v1'
+    || !same(proof.scope, receipt.scope) || membershipHash(frozen.body) !== frozen.membershipHash
+    || !manifest || manifest.refreshNeeded !== false || decision?.currency !== 'CURRENT'
+    || decision.populationHash !== snapshotHash(manifest) || decision.populationPolicy !== manifest.policy
+    || decision.authority !== 'VMF_UPDATE' || !decision.receiptId
+    || !/^[a-f0-9]{24}$/.test(decision.actorUserId || '') || !/^[a-f0-9]{24}$/.test(decision.auditId || '')
+    || !Number.isSafeInteger(decision.auditSignatureVersion) || decision.auditSignatureVersion < 1
+    || !Number.isFinite(Date.parse(decision.completedAt))
+    || ['customerId', 'tenantId', 'runtimeInstanceId', 'runtimeInstanceKey'].some(key => manifest.binding?.[key] !== receipt.scope[key])
+    || !same((manifest.evidence || []).map(row => row.id).sort(), receipt.collections.evidence.orderedIds.slice().sort())
+    || !same((manifest.sources || []).map(row => row.id).sort(), receipt.collections.sources.orderedIds.slice().sort())
+    || manifest.evidence.some(row => !['ACCEPTED', 'REJECTED'].includes(row.status))
+    || manifest.contradictions.some(row => row.status !== 'NOT_CONTRADICTORY')) fail('NATIVE_REVIEW_MEMBERSHIP_INVALID', receipt)
+  for (const row of snapshot.evidenceObjects) {
+    const member = manifest.evidence.find(item => item.id === row.evidenceObjectId)
+    const { exactExcerpt: _excerpt, ...support } = row.evidenceSupport || {}
+    const accepted = row.reviewStatus === 'ACCEPTED'
+    if (!member || member.sourceId !== row.sourceId || member.status !== row.reviewStatus
+      || !same(member.support ?? null, row.evidenceSupport ? support : null)
+      || member.decision?.status !== row.reviewStatus
+      || member.decision.reviewerId !== (accepted ? row.acceptedBy : row.rejectedBy)
+      || member.decision.reviewedAt !== (accepted ? row.acceptanceTimestamp : row.rejectionTimestamp)
+      || member.decision.rationale !== (row.reviewRationale ?? null)) fail('NATIVE_REVIEW_MEMBERSHIP_INVALID', receipt)
+  }
+  for (const row of snapshot.sourceRegistry) {
+    const member = manifest.sources.find(item => item.id === row.sourceId)
+    if (!member || member.contentHash !== (row.contentHash ?? null)
+      || member.sourceRef !== (row.sourceRef ?? null)
+      || !same(member.capture ?? null, row.sourceCapture ?? null)
+      || !same(member.originalContentRef ?? null, row.originalContentRef ?? null)) fail('NATIVE_REVIEW_MEMBERSHIP_INVALID', receipt)
+  }
+  return proof
+}
 export const deriveSnapshotSelection = (receipt) => {
   const records = receipt.collections.evidence.records
   const selected = new Set(receipt.sectionCoverage.flatMap((section) => section.references
@@ -256,4 +295,5 @@ export const assertOutcomeEvidenceInventory = (snapshot) => {
   }
   assertOutcomeSupplementalFinding(snapshot)
   assertOutcomeRecordedFinding(snapshot)
+  assertOutcomeNativeReviewMembership(snapshot)
 }

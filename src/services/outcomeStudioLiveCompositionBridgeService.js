@@ -448,6 +448,47 @@ const resolveOutputTypeGovernance = ({ content, selection }) => {
   return values
 }
 
+const resolveSemanticOutputType = ({ content, selection }) => {
+  const fail = (field, reason) => block(OUTCOME_STUDIO_LIVE_COMPOSITION_BLOCKERS.KNOWLEDGE_CONTENT_SHAPE_INVALID, {
+    packKey: selection.packKey, field, reason,
+  })
+  if (normalizeToken(selection.knowledgeLayer) !== 'OUTPUT_TYPE' || normalizeToken(selection.executionMode) !== 'PROVIDER_CONTEXT')
+    fail('Semantic Obligations', 'OUTPUT_INTENT_METADATA_REQUIRED')
+  const lines = String(content).split(/\r?\n/).map(line => line.trim())
+  const headings = lines.map(line => line.match(/^##\s+(.+)$/)?.[1]).filter(Boolean).map(heading => safeText(heading).toLowerCase())
+  const narrativeHeadings = ['Description', 'Scope', 'Runtime Behaviour', 'Success Conditions', 'Governance and Validation']
+  const allowed = new Set(['purpose', 'semantic obligations', 'source lineage', ...narrativeHeadings.map(heading => heading.toLowerCase())])
+  if (headings.some(heading => !allowed.has(heading)) || new Set(headings).size !== headings.length
+    || lines.some(line => /^#{3,}\s/.test(line))) fail('Semantic Obligations', 'UNKNOWN_OR_DUPLICATE_CONTAINER')
+  if (!headings.includes('purpose') || !headings.includes('semantic obligations')) fail('Purpose', 'MISSING_CONTAINER')
+  const purpose = safeText(extractMarkdownSection(content, 'Purpose').join(' '))
+  const obligations = []
+  for (const line of extractMarkdownSection(content, 'Semantic Obligations').map(value => value.trim()).filter(Boolean)) {
+    const bullet = line.match(/^[-*]\s+(.+)$/)
+    if (bullet) obligations.push(safeText(bullet[1]))
+    else if (obligations.length && !/^(?:#|[-*]|\d+[.)])/.test(line)) obligations[obligations.length - 1] += ` ${safeText(line)}`
+    else fail('Semantic Obligations', 'MALFORMED_LIST')
+  }
+  const outputStructure = [purpose, ...obligations]
+  if (!purpose || !obligations.length || outputStructure.length > 24 || outputStructure.some(value => !value || value.length > 240)
+    || new Set(outputStructure.map(normalizeDuplicateIdentity)).size !== outputStructure.length)
+    fail('Semantic Obligations', 'EMPTY_DUPLICATE_OR_UNBOUNDED_GUIDANCE')
+  // These are intent and governing clauses, not schema headings. Preserve the
+  // complete normative body while leaving frontmatter/source-lineage metadata
+  // in its authenticated source receipt rather than provider instructions.
+  const narrative = narrativeHeadings.flatMap(heading => extractMarkdownSection(content, heading).join('\n')
+    .split(/\n\s*\n/).map(safeText).filter(Boolean))
+  return { outputStructure, outputGovernance: [...outputStructure, ...narrative] }
+}
+
+const resolveOutputTypeContent = args => {
+  // Never rescue malformed legacy structure with the semantic branch.
+  const legacy = /^##\s*(?:Required\s+Structure|Required\s+outcome)\b/im.test(args.content)
+  if (normalizeToken(args.selection.contentFormat) === 'MARKDOWN' && !legacy && /^##\s+Semantic Obligations\s*$/im.test(args.content))
+    return resolveSemanticOutputType(args)
+  return { outputStructure: resolveOutputStructure(args), outputGovernance: resolveOutputTypeGovernance(args) }
+}
+
 const resolveSchemaProjection = ({ content, selection, schemaKey }) => {
   if (normalizeToken(selection.contentFormat) === 'MARKDOWN') {
     if (/^##\s+Required structure\s*$/im.test(content)) {
@@ -944,14 +985,10 @@ export const resolveOutcomeStudioCompositionInputs = async ({
     audienceKeys: binding.resolution?.request?.audienceKeys || [], format: requestedFormat,
     loaded: { ...style.selection, available: true, status: 'ACTIVE', content: style.content },
   }) : null
-  const outputStructure = resolveOutputStructure({
+  const { outputStructure, outputGovernance } = resolveOutputTypeContent({
     content: outputType.content,
     selection: outputType.selection,
     requestedOutputTypeKey,
-  })
-  const outputGovernance = resolveOutputTypeGovernance({
-    content: outputType.content,
-    selection: outputType.selection,
   })
   const schemaProjection = resolveSchemaProjection({
     content: schema.content,

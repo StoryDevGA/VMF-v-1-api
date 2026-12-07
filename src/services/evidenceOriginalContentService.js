@@ -69,6 +69,10 @@ const policyFor = async (args, ref, action, session = null) => {
       scopes: args.scopes, source, permission: action === 'read' ? 'VMF_VIEW' : 'VMF_UPDATE', session })
     return policy
   }
+  if (ref.policy?.webResearch || args.webResearchOriginal) {
+    const { resolveWebResearchOriginalPolicy } = await import('./webResearchOriginalService.js')
+    return resolveWebResearchOriginalPolicy({ args, ref, action, session })
+  }
   if (ref.policy?.nativeResearch || args.nativePublicResearch) {
     const { resolveNativeOriginalPolicy } = await import('./publicResearchOriginalRetentionService.js')
     return resolveNativeOriginalPolicy({ args, ref, action, session })
@@ -393,14 +397,14 @@ const performOriginalRead = async args => {
         controlVersion: record.controlVersion, readFence: record.readVersion + 1, observedStateVersion: runtime.stateVersion }, session)
     requireOriginal((await policyFor(args, ref, 'read', session)).generation === generation, 'POLICY_CHANGED')
     let capturedText
-    if (ref.policy.nativeResearch && !args.includeBytes) {
-      const capture = ref.policy.nativeResearch.capture, html = new TextDecoder().decode(buffer)
+    if ((ref.policy.nativeResearch || ref.policy.webResearch) && !args.includeBytes) {
+      const capture = (ref.policy.nativeResearch || ref.policy.webResearch).capture, html = new TextDecoder().decode(buffer)
       requireOriginal(originalByteHash(Buffer.from(html)) === capture.originalContentHash, 'DECODED_CONTENT_INVALID', 503)
       capturedText = ordinaryWebsiteCaptureText(html)
       requireOriginal(capturedText.length === capture.textLength && capturedText.length <= 80000
         && originalByteHash(Buffer.from(capturedText)) === capture.captureTextHash, 'CAPTURE_TEXT_INVALID', 503)
     }
-    return { originalContentRef: ref, availability: ref.policy.nativeResearch || ref.policy.customerSuppliedResearch
+    return { originalContentRef: ref, availability: ref.policy.nativeResearch || ref.policy.customerSuppliedResearch || ref.policy.webResearch
       ? 'AVAILABLE_DEV_TEST' : 'AVAILABLE_DEV_TEST_FIXTURE',
       observedStateVersion: runtime.stateVersion, ...(capturedText === undefined ? {} : { capturedText }), auditId: String(audit._id),
       ...(args.includeBytes ? { buffer } : {}) }

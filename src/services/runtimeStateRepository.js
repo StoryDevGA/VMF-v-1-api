@@ -5,7 +5,7 @@ import { projectOriginalContentReference } from './evidenceOriginalContentContra
 import { createHash } from 'node:crypto'
 import { serializeRuntimeStateLegacyDomains } from './runtimeStateCanonicalSerializer.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
-import { readContradictionReviewBasis } from './contradictionReviewBasis.js'
+import { readContradictionReviewBasis, reconcileContradictionReviewBasis } from './contradictionReviewBasis.js'
 import FrameworkPackage from '../models/FrameworkPackage.js'
 import AuditLog from '../models/AuditLog.js'
 import { readPostLockEvidenceIntakeCapability } from './postLockEvidenceIntakeCapabilityService.js'
@@ -2453,6 +2453,18 @@ const readRuntimeStateOutcomeHandoff = async ({
       requireSourceStateVersion: true,
     })
   }
+  const storedContradictions = control.handoffFrameworkState?.evidence_pack || {}
+  const contradictionReviewBasis = contradictionEvidenceObjectIds.length > 0
+    ? await readContradictionReviewBasis({ control, candidates: storedContradictions.discoveryHealth.contradictionCandidates,
+      reviews: storedContradictions.contradictionReviews, reviewEpoch: storedContradictions.contradictionReviewEpoch,
+      evidenceRows: contradictionEvidenceRows, session })
+    : null
+  const originalContradictionRows = contradictionReviewBasis ? reconcileContradictionReviewBasis({
+    control, candidates: storedContradictions.discoveryHealth.contradictionCandidates,
+    reviews: storedContradictions.contradictionReviews, reviewEpoch: storedContradictions.contradictionReviewEpoch,
+    evidenceRows: contradictionEvidenceRows, basis: contradictionReviewBasis,
+  }) : []
+  const originalContradictionById = new Map(originalContradictionRows.map(row => [row.evidenceObjectId, row]))
   const runtimeInstance = {
     ...control,
     _id: control.id,
@@ -2466,19 +2478,7 @@ const readRuntimeStateOutcomeHandoff = async ({
           sourceId: normalizeText(row.sourceId),
           lineageRef: normalizeText(row.lineageRef),
           reviewStatus: normalizeText(row.reviewStatus || row.acceptanceState),
-          ...(contradictionEvidenceRows.find((contradictionRow) =>
-            normalizeText(contradictionRow.evidenceObjectId) === normalizeText(row.evidenceObjectId),
-          )
-            ? (() => {
-                const contradictionRow = contradictionEvidenceRows.find((candidateRow) =>
-                  normalizeText(candidateRow.evidenceObjectId) === normalizeText(row.evidenceObjectId))
-                return {
-                  sourceType: normalizeText(contradictionRow.sourceType),
-                  extractedFact: normalizeText(contradictionRow.extractedFact),
-                  validationStatus: normalizeText(contradictionRow.validationStatus),
-                }
-              })()
-            : {}),
+          ...originalContradictionById.get(normalizeText(row.evidenceObjectId)),
         })),
       },
     },
@@ -2749,6 +2749,13 @@ export const getRuntimeOutcomeEvidenceContractSnapshot = async ({ scopes, runtim
     ...(contradictionReviewBasis ? { contradictionReviewBasis } : {}),
     snapshotVersion: 'outcome-evidence-source-snapshot.v1', stateVersion: control.stateVersion,
     inventoryReceipt: assembled.receipt, evidenceObjects, sourceRegistry }
+  if (control.id !== parentId && !controlledChild && frozenMembership
+    && evidenceObjects.some(row => row.evidenceSupport?.epistemicType === 'SOURCE_ASSERTION')) {
+    const { readNativeOutcomeReviewMembership } = await import('./reviewCompletionService.js')
+    const nativeReviewMembership = await readNativeOutcomeReviewMembership({ runtimeInstanceId: control.id,
+      scopes, session, readBudget })
+    if (nativeReviewMembership) snapshot.nativeReviewMembership = nativeReviewMembership
+  }
   try {
     assertSerializedPayloadSize(snapshot)
   } catch {

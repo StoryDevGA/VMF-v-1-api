@@ -30,7 +30,7 @@ const runtimeSupportAssetSchema = new mongoose.Schema({
   assetKey: immutableString({ maxlength: 200, lowercase: true, match: tokenPattern }),
   ownerType: {
     ...immutableString({ maxlength: 80 }),
-    enum: ['RuntimeSkill'],
+    enum: ['RuntimeSkill', 'RuntimeAgent', 'WorkflowPolicy'],
   },
   ownerKey: immutableString({ maxlength: 200, lowercase: true, match: tokenPattern }),
   assetType: immutableString({ maxlength: 60, uppercase: true }),

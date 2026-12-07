@@ -78,6 +78,7 @@ describe('native section action provider-context preparation', () => {
     runtimeInstance: { _id: 'synthetic-id', runtimeInstanceKey: 'synthetic', framework_state: { evidence_pack: { accepted: true }, sections: { customer_context: {
       input, generated: { inputHash: hashInput(input), evidenceHash: 'e', sectionEvidenceHash: 's', dependencyHash: 'd',
         generator: { mode, provider: previous(), packageKey: 'pack', packageVersion: '1.0.0',
+          projectionContractVersion: 'provider-section-projection.v1',
           evidenceQualificationHash: qualificationHash, evidenceQualificationContractVersion: 'qualification-test-v1' } },
     } } } },
   })
@@ -140,6 +141,46 @@ describe('native section action provider-context preparation', () => {
   test('actual unchanged context rejects before writer', async () => {
     allocation = runtime()
     await expect(apply(fixture())).rejects.toMatchObject({ status: 409, code: 'CONFLICT' })
+    expect(writer).not.toHaveBeenCalled()
+  })
+
+  test.each(['VMF', 'PACKAGE'])('actual %s historical projection permits only explicit regeneration and preserves its archive', async selectedBranch => {
+    branch = selectedBranch
+    allocation = runtime()
+    const args = fixture(branch === 'PACKAGE' ? 'GOVERNED_PACKAGE_REASONING' : undefined)
+    const old = args.runtimeInstance.framework_state.sections.customer_context.generated
+    delete old.generator.projectionContractVersion
+    const before = structuredClone(args.runtimeInstance)
+    const result = await apply(args)
+    expect(writer).toHaveBeenCalledTimes(1)
+    expect(result.generationResult.regeneration.reasons).toEqual(['SECTION_PROJECTION_CONTEXT_CHANGED'])
+    expect(result.generationResult.regeneration.previousProjectionContractVersion).toBeNull()
+    expect(result.generationResult.regeneration.currentProjectionContractVersion).toBe('provider-section-projection.v1')
+    expect(result.generationResult.regeneration.currentInputHash).toBe(old.inputHash)
+    expect(result.generationResult.regeneration.currentEvidenceHash).toBe(old.evidenceHash)
+    expect(result.generationResult.regeneration.currentDependencyHash).toBe(old.dependencyHash)
+    expect(result.nextFrameworkState.sections.customer_context.revisions[0].generated).toEqual(old)
+    expect(result.nextFrameworkState.sections.customer_context.accepted).toBeNull()
+    expect(result.nextFrameworkState.sections.customer_context.review.status).toBe('PENDING_REVIEW')
+    expect(args.runtimeInstance).toEqual(before)
+  })
+
+  test.each([null, '', {}, 'provider-section-projection.v2'])('actual malformed or unsupported projection %j rejects before writer', async projectionContractVersion => {
+    allocation = runtime()
+    const args = fixture()
+    args.runtimeInstance.framework_state.sections.customer_context.generated.generator.projectionContractVersion = projectionContractVersion
+    const before = structuredClone(args.runtimeInstance)
+    await expect(apply(args)).rejects.toMatchObject({ status: 409, code: 'SECTION_PROJECTION_RECEIPT_INVALID' })
+    expect(writer).not.toHaveBeenCalled()
+    expect(args.runtimeInstance).toEqual(before)
+  })
+
+  test('a nonmatching generator mode does not gain a projection-only regeneration reason', async () => {
+    allocation = runtime()
+    const args = fixture('DETERMINISTIC')
+    delete args.runtimeInstance.framework_state.sections.customer_context.generated.generator.projectionContractVersion
+    await expect(apply(args)).rejects.toMatchObject({ status: 409, code: 'CONFLICT' })
+    expect(resolver).not.toHaveBeenCalled()
     expect(writer).not.toHaveBeenCalled()
   })
 

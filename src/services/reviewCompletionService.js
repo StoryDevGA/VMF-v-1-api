@@ -264,6 +264,23 @@ const recordedMembership = async (runtime, preview, session, deadline, readBudge
     evidence: stored.manifest.evidence, sources: stored.manifest.sources, contradictions: stored.manifest.contradictions,
   } }
 }
+// Internal, read-only Outcome bridge. Reuse the ordinary complete population
+// and signed receipt verifier within the caller's session and read allowance.
+export const readNativeOutcomeReviewMembership = async ({ runtimeInstanceId, scopes, session = null,
+  readBudget, deadline = Date.now() + 5500, deps = {} } = {}) => {
+  const runtime = await (deps.loadRuntime || load)({ runtimeInstanceId, scopes }, session, deadline, readBudget)
+  const population = await (deps.compileReviewPopulation || compile)(runtime, session, deadline, readBudget)
+  if (!population.summary.complete || population.summary.confirmedReadinessBlockers) return null
+  const latest = await RuntimeReviewCompletion.findOne(scopeFor(runtime)).select('-manifest -payloadHash -requestKey')
+    .sort({ completedAt: -1, _id: -1 }).session(session).setOptions(readOptions(deadline, readBudget)).lean()
+  if (!latest || latest.populationHash !== population.populationHash) return null
+  const recorded = await recordedMembership(runtime, latest, session, deadline, readBudget)
+  if (recorded.membershipStatus !== 'VERIFIED') return null
+  return { contractVersion: 'native-outcome-review-membership.v1',
+    scope: { ...Object.fromEntries(Object.entries(scopeFor(runtime)).map(([name, value]) => [name, key(value)])),
+      runtimeInstanceKey: runtime.runtimeInstanceKey, stateVersion: requireCanonicalRuntimeStateVersion(runtime) },
+    receipt: publicReceipt(latest, population.populationHash), manifest: population.manifest }
+}
 const response = async (runtime, population, session, deadline, { replay = false, receipt = null, canComplete = false, readBudget } = {}) => {
   const history = await RuntimeReviewCompletion.find(scopeFor(runtime)).select('-manifest -payloadHash -requestKey')
     .sort({ completedAt: -1, _id: -1 }).limit(26).session(session).setOptions(readOptions(deadline, readBudget)).lean()

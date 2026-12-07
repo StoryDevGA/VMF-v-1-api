@@ -5,6 +5,7 @@ import { projectPublicResearchSource } from './publicResearchSourceContract.js'
 export const SOURCE_CAPTURE_VERSION = 'source-capture.v1'
 export const EVIDENCE_SUPPORT_VERSION = 'evidence-support.v1'
 export const SOURCE_CAPTURE_RECEIPT_VERSION = 'source-capture-receipt.v1'
+const STATEMENT_ORIGINS = ['DETERMINISTIC_EXTRACTOR_NORMALIZATION', 'MODEL_SELECTED_EXACT_SOURCE_PASSAGE']
 const HASH = /^sha256:[a-f0-9]{64}$/
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 const RESTRICTIONS = ['EXTRACTED_TEXT_COORDINATES_ONLY', 'SOURCE_ASSERTION_NOT_INDEPENDENTLY_VERIFIED']
@@ -102,7 +103,7 @@ export const validateSourceCapture = (value, options = {}) => {
 export const validateEvidenceSupport = (value, { sourceId, sourceCapture } = {}) => {
   exact(value, supportKeys, 8192)
   if (value.contractVersion !== EVIDENCE_SUPPORT_VERSION || value.coordinateSystem !== 'UTF16_CODE_UNIT'
-    || value.statementOrigin !== 'DETERMINISTIC_EXTRACTOR_NORMALIZATION' || value.epistemicType !== 'SOURCE_ASSERTION'
+    || !STATEMENT_ORIGINS.includes(value.statementOrigin) || value.epistemicType !== 'SOURCE_ASSERTION'
     || value.supportStatus !== 'EXACT_CAPTURE_SPAN_VERIFIED'
     || JSON.stringify(value.restrictions) !== JSON.stringify(RESTRICTIONS)) fail()
   text(value.sourceId, 240); hash(value.originalContentHash); hash(value.captureTextHash); hash(value.excerptHash)
@@ -127,7 +128,8 @@ export const buildSourceCapture = ({ sourceId, originalContentHash, captureText,
     operation, status: 'SUCCEEDED', runId, attemptId, inputIndex } })
 
 // Ambiguous or transformed segments cannot acquire an invented original location.
-export const buildEvidenceSupport = ({ captureText, exactSegment, sourceCapture }) => {
+export const buildEvidenceSupport = ({ captureText, exactSegment, sourceCapture,
+  statementOrigin = 'DETERMINISTIC_EXTRACTOR_NORMALIZATION' }) => {
   const capture = validateSourceCapture(sourceCapture)
   if (sourceEvidenceHash(captureText) !== capture.captureTextHash || captureText.length !== capture.textLength) fail()
   if (typeof exactSegment !== 'string' || !exactSegment.trim()) return undefined
@@ -136,7 +138,7 @@ export const buildEvidenceSupport = ({ captureText, exactSegment, sourceCapture 
   const value = { contractVersion: EVIDENCE_SUPPORT_VERSION, sourceId: capture.sourceId,
     originalContentHash: capture.originalContentHash, captureTextHash: capture.captureTextHash,
     coordinateSystem: 'UTF16_CODE_UNIT', start, end: start + exactSegment.length, exactExcerpt: exactSegment,
-    excerptHash: sourceEvidenceHash(exactSegment), statementOrigin: 'DETERMINISTIC_EXTRACTOR_NORMALIZATION',
+    excerptHash: sourceEvidenceHash(exactSegment), statementOrigin,
     epistemicType: 'SOURCE_ASSERTION', supportStatus: 'EXACT_CAPTURE_SPAN_VERIFIED', restrictions: [...RESTRICTIONS] }
   if (captureText.slice(value.start, value.end) !== value.exactExcerpt) fail()
   return validateEvidenceSupport(value, { sourceCapture: capture })

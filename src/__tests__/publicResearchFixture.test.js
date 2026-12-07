@@ -1,5 +1,4 @@
 import { afterEach, expect, jest, test } from '@jest/globals'
-import { performance } from 'node:perf_hooks'
 import { createHash } from 'node:crypto'
 const registration = await import('../constants/publicResearchFixtureBindings.js')
 const bindings = [], categoryBindings = []
@@ -8,8 +7,6 @@ jest.unstable_mockModule('../constants/publicResearchFixtureBindings.js', () => 
 const env = await import('../config/env.js')
 jest.unstable_mockModule('../config/env.js', () => ({ default: { ...env.default, nodeEnv: 'test', appEnv: 'development' } }))
 const { loadCoverageFixture, verifyCoverageFixtureScope, buildCoverageFixturePlan } = await import('../services/publicResearchFixtureService.js')
-const { executePublicResearchOperations } = await import('../services/publicResearchOrchestrationService.js')
-const { readAcquiredWebsiteOriginal } = await import('../services/discoveryIntelligenceService.js')
 const { validatePublicResearchPlan, publicResearchSelectorSchema, publicResearchHash, publicResearchInputDescriptors,
   initialPublicResearchState, publicResearchLedgerHash, validatePublicResearchState, buildPublicResearchPlan,
   publicResearchOperatingPolicySchema, buildPublicResearchOutcomes } = await import('../services/publicResearchContract.js')
@@ -23,7 +20,6 @@ const configuration = { configurationVersion: '22222222-2222-4222-8222-222222222
   settings: { startingUrls: [asset.pages[0].url], sources: ['WEBSITE'] } }
 const execution = () => ({ asset, configuration, plan: buildCoverageFixturePlan({ asset, configuration, runtimeInstance: runtime,
   actorUserId, requestKey: '33333333-3333-4333-8333-333333333333' }) })
-const context = () => ({ runId: '44444444-4444-4444-8444-444444444444', executionAttemptId: '55555555-5555-4555-8555-555555555555' })
 // Unit-only historical row constructor, not an executable application plan factory.
 const historicalCategoryPlan = () => {
   const { planHash: _old, ...body } = execution().plan
@@ -76,50 +72,6 @@ test.each(['version', 'mode', 'fixture', 'categories', 'url', 'budget'])('a forg
   if (field === 'budget') plan.limits.maxTotalBytes++
   const { planHash: _hash, ...body } = plan; plan.planHash = publicResearchHash(body)
   expect(() => validatePublicResearchPlan(plan)).toThrow()
-})
-test('the native worker reserves and confirms each distinct original serially without DNS or fetch', async () => {
-  const fetch = jest.spyOn(globalThis, 'fetch').mockImplementation(() => { throw Error('No network') })
-  globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ = jest.fn(() => { throw Error('No DNS') })
-  const events = [], run = context(), complete = jest.fn(async (index, patch) => {
-    events.push(`record:${index}`); expect(patch.outcome).toBe('SUCCEEDED'); expect(patch.receipt.bodyComplete).toBe(true)
-  })
-  try {
-    const result = await executePublicResearchOperations({ context: run, execution: execution(),
-      reserve: async input => { events.push(`reserve:${input.inputIndex}`); expect(input.requestDescriptor.url).toBe(asset.pages[input.inputIndex].url) },
-      complete, assertActive: async () => {} })
-    expect(events).toEqual(['reserve:0', 'record:0', 'reserve:1', 'record:1'])
-    expect(result.captures.size).toBe(2)
-    for (const [index, material] of [...result.captures.values()].entries()) {
-      expect(readAcquiredWebsiteOriginal(material).bytes.toString()).toBe(asset.pages[index].html)
-      expect(material.source.sourceCapture.captureReceipt).toMatchObject({ runId: run.runId, attemptId: run.executionAttemptId, inputIndex: index })
-    }
-    expect(publicResearchInputDescriptors(execution().plan).map(row => row.kind)).toEqual(['WEBSITE', 'WEBSITE'])
-    expect(fetch).not.toHaveBeenCalled(); expect(globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__).not.toHaveBeenCalled()
-  } finally { delete globalThis.__STORYLINEOS_DISCOVERY_DNS_LOOKUP__ }
-})
-test.each(['reserve', 'record'])('a failed %s cannot dispatch the next page', async stage => {
-  const reserve = jest.fn(async () => { if (stage === 'reserve') throw Error('reserve failed') })
-  const complete = jest.fn(async () => { throw Error('record failed') })
-  await expect(executePublicResearchOperations({ context: context(), execution: execution(), reserve, complete, assertActive: async () => {} })).rejects.toThrow()
-  expect(reserve).toHaveBeenCalledTimes(1); expect(complete).toHaveBeenCalledTimes(stage === 'reserve' ? 0 : 1)
-})
-test('page receipts record distinct elapsed durations instead of cumulative worker time', async () => {
-  let clock = 0
-  jest.spyOn(performance, 'now').mockImplementation(() => clock)
-  const elapsed = []
-  await executePublicResearchOperations({ context: context(), execution: execution(), assertActive: async () => {},
-    reserve: async input => { clock += input.inputIndex === 0 ? 20 : 30 },
-    complete: async (_index, patch) => { elapsed.push(patch.receipt.elapsedMs) } })
-  expect(elapsed).toEqual([20, 30])
-})
-test('deadline expiry after reservation records not-attempted without capture or sibling reservation', async () => {
-  let clock = 0
-  jest.spyOn(performance, 'now').mockImplementation(() => clock)
-  const reserve = jest.fn(async () => { clock = 18001 }), complete = jest.fn()
-  await expect(executePublicResearchOperations({ context: context(), execution: execution(), reserve, complete,
-    assertActive: async () => {} })).rejects.toThrow()
-  expect(reserve).toHaveBeenCalledTimes(1)
-  expect(complete).toHaveBeenCalledWith(0, { outcome: 'FAILED', failureReason: 'PUBLIC_RESEARCH_NOT_ATTEMPTED', receipt: null })
 })
 test.each(['FAILED', 'EMPTY', 'zero-bytes'])('v2 refuses a forged %s capture without weakening failed-transfer observations', kind => {
   const state = initialPublicResearchState(execution().plan), html = asset.pages[0].html
@@ -183,14 +135,10 @@ test('v3 has its own four-slot contract and never inherits the v2 registration',
   const { planHash: _old, ...body } = { ...plan, contractVersion: 'public-research-planner.v2' }
   expect(() => validatePublicResearchPlan({ ...body, planHash: publicResearchHash(body) })).toThrow()
 })
-test('retired v3 cannot be planned or executed, even through the exported worker directly', async () => {
+test('retired v3 cannot be planned; historical receipt readers remain separate', () => {
   expect(() => buildCoverageFixturePlan({ asset: categoryAsset, configuration, runtimeInstance: runtime,
     actorUserId, requestKey: '66666666-6666-4666-8666-666666666666' })).toThrow(expect.objectContaining({
     details: { reason: 'PUBLIC_RESEARCH_FIXTURE_RETIRED' } }))
-  const reserve = jest.fn(), complete = jest.fn(), assertActive = jest.fn()
-  await expect(executePublicResearchOperations({ context: context(), execution: { plan: historicalCategoryPlan() },
-    reserve, complete, assertActive })).rejects.toMatchObject({ details: { reason: 'PUBLIC_RESEARCH_FIXTURE_RETIRED' } })
-  expect(reserve).not.toHaveBeenCalled(); expect(complete).not.toHaveBeenCalled(); expect(assertActive).not.toHaveBeenCalled()
 })
 test.each(['slot', 'category', 'body', 'mapping', 'bytes'])('historical v3 reader rejects forged %s receipt data without execution', kind => {
   const state = historicalCategoryState(), operations = state.operations
