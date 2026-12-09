@@ -724,6 +724,39 @@ describe('Runtime Validation API', () => {
     }))
   })
 
+  test.each(['ss060-am02-customer-website-story', '607f1f77bcf86cd799439022'])(
+    'refuses package-level Runtime validation of the restricted preview package by identifier %s', async packageId => {
+      const previewPackage = makeFrameworkPackage({
+        packageKey: 'ss060-am02-customer-website-story',
+        am02Registration: { manifest: { contractVersion: '1.0.2' } },
+      })
+      FrameworkPackage.findById.mockReturnValue(buildLeanQuery(previewPackage))
+      FrameworkPackage.findOne.mockReturnValue(buildLeanQuery(previewPackage))
+      const token = await getAccessTokenForUser(makeFakeUser())
+
+      const res = await request
+        .post('/api/v1/super-admin/runtime-control/runtime-validation/validate')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          operationType: 'STATE_WRITE',
+          packageId,
+          frameworkKey: 'VMF',
+          runtimePath: 'framework_state.sections.executive_summary',
+          skillRoleKey: 'VALIDATOR',
+          isPackageLevelValidation: true,
+        })
+
+      expect(res.status).toBe(409)
+      expect(res.body.error).toMatchObject({
+        code: 'CONFLICT',
+        message: 'This restricted Framework Package does not support Runtime release validation.',
+      })
+      expect(RuntimeValidationAudit.create).not.toHaveBeenCalled()
+      expect(FrameworkPackage.updateOne).not.toHaveBeenCalled()
+      expect(AuditLog.createLog).not.toHaveBeenCalled()
+    },
+  )
+
   test('updates package activation verdict only for package-level runtime validation and resolves package keys', async () => {
     const token = await getAccessTokenForUser(makeFakeUser())
 

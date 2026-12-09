@@ -23,6 +23,65 @@ const NON_ADMIN_ID = '507f1f77bcf86cd799439012'
 const FRAMEWORK_PACKAGE_ID = '607f1f77bcf86cd799439022'
 const ACTIVE_FRAMEWORK_PACKAGE_ID = '607f1f77bcf86cd799439023'
 
+test.each([
+  ['other', 'mongodb://127.0.0.1/test'],
+  ['test', 'mongodb://127.0.0.1/test'],
+  ['test', 'not a MongoDB URI'],
+  ['test', ''],
+])('the archived preview database guard refuses an unverified database or host (%s, %s)', async (name, uri) => {
+  const { matchesArchivedEvidencePreviewDatabase } = await import('../services/archivedEvidencePreviewContract.js')
+  expect(matchesArchivedEvidencePreviewDatabase(name, uri)).toBe(false)
+})
+
+test('AM02 registration hashes its archive requirements and pending preview restrictions', async () => {
+  const { buildAM02Registration } = await import('../services/archivedEvidencePreviewContract.js')
+  const { default: KnowledgePackVersion } = await import('../models/KnowledgePackVersion.js')
+  // The query only selects these exact immutable revisions.
+  const rows = [
+    { knowledgeAssetId: 'OT-025', versionId: 'kpv-output-type-definition-customer-website-story-1-0-3-global', semanticVersion: '1.0.3', contentHash: 'sha256:82ee5f7335c618c8bda662429fa98d4b0b4fa75aba71c12fe982d35bff70da1c', status: 'VALIDATED' },
+    { knowledgeAssetId: 'OSC-026', versionId: 'kpv-output-schema-customer-website-story-schema-1-0-3-global', semanticVersion: '1.0.3', contentHash: 'sha256:755a1191d4c96a315bde499c7eb7e0e3fc752f58288f7d0640cf6c478017255c', status: 'VALIDATED' },
+    { knowledgeAssetId: 'STY-005', versionId: 'kpv-style-research-and-evidence-style-1-0-0-global', semanticVersion: '1.0.0', contentHash: 'sha256:16d9c7801fd3780f3717e99900ef1451d43135235a7ed4f60fd3945a89edd4ed', status: 'ACTIVE' },
+  ].map(row => ({ ...row, scopeKey: 'GLOBAL' }))
+  const session = {}
+  const inSession = jest.fn(() => ({ lean: async () => rows }))
+  const find = jest.spyOn(KnowledgePackVersion, 'find').mockReturnValue({ session: inSession })
+
+  try {
+    const { manifest, manifestHash } = await buildAM02Registration(session, FRAMEWORK_PACKAGE_ID)
+    expect(inSession).toHaveBeenCalledWith(session)
+    expect(manifest.workspaceReservationKey).toBe(`ss060-am02-${FRAMEWORK_PACKAGE_ID}`)
+    expect(manifest.workspaceId).toBeNull()
+    expect(manifest.runtimeInstanceId).toBeNull()
+    expect(manifest.archiveRequirements).toEqual({
+      review: { receiptId: '725fabbb-e3b9-4f23-b4fd-d729a15d6701', origin: 'REVIEW', currency: 'STALE' },
+      freeze: { receiptId: 'e14d0c1e-0eb1-40d6-b29a-7ebc6ce771ca', origin: 'SS057_FREEZE', membershipAssignment: 'UNASSIGNED' },
+      handback: { receiptId: 'b6e738e8-43a8-454b-966c-06e7f436e17a', origin: 'SS057_HANDBACK', route: 'ESCALATE' },
+    })
+    expect(manifest.savePolicy).toEqual({
+      providerCallsAllowed: false,
+      unexecutedProviderStageStatus: 'NOT_RUN',
+      stageReason: 'PROVIDER_FREE_DETERMINISTIC_COMPOSITION',
+      draftStatus: 'PENDING_HUMAN_REVIEW',
+      truthCertificationStatus: 'NOT_CERTIFIED',
+      approvalAllowed: false,
+      finalisationAllowed: false,
+      publicationAllowed: false,
+    })
+    expect(manifestHash).toBe('sha256:' + generateChecksum(manifest))
+    await expect(buildAM02Registration(session, FRAMEWORK_PACKAGE_ID))
+      .resolves.toEqual({ manifest, manifestHash })
+    const other = await buildAM02Registration(session, ACTIVE_FRAMEWORK_PACKAGE_ID)
+    expect(other.manifest.workspaceReservationKey).not.toBe(manifest.workspaceReservationKey)
+    expect(other.manifestHash).not.toBe(manifestHash)
+    await expect(buildAM02Registration(session, 'invalid')).rejects.toThrow('ObjectId')
+    rows[0].status = 'DRAFT'
+    await expect(buildAM02Registration(session, FRAMEWORK_PACKAGE_ID))
+      .rejects.toMatchObject({ code: 'VALIDATION_FAILED' })
+  } finally {
+    find.mockRestore()
+  }
+})
+
 const testDirname = path.dirname(fileURLToPath(import.meta.url))
 const runtimeControlParityContracts = JSON.parse(
   fs.readFileSync(
@@ -637,6 +696,46 @@ beforeEach(() => {
 
 describe('Framework Package Routes', () => {
   const unresolvedPolicy = () => ({ contractVersion: 'framework-package-discovery-policy-v1', policyKey: 'policy-test', policyVersion: '1.0.0', sectionMapping: { mode: 'proposal', algorithm: 'proposal', requireMappingReceipt: true, rules: [] } })
+
+  test('AM02 preview provisioning is mounted but disabled before package reads or audit writes', async () => {
+    const token = await getAccessTokenForUser(makeFakeUser())
+    const res = await request
+      .post(`/api/v1/super-admin/runtime-control/framework-packages/${FRAMEWORK_PACKAGE_ID}/am02-preview-runtime`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({})
+
+    expect(res.status).toBe(409)
+    expect(res.body.error.details.reason).toBe('AM02_PREVIEW_PROVISIONING_DISABLED')
+    expect(FrameworkPackage.findById).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    { body: { workspaceId: 'replacement' } },
+    { body: { runProvider: true, approved: true } },
+    { body: [] },
+    { body: 'unsupported plain text override' },
+    { body: {}, query: { tenantId: 'replacement' } },
+  ])('AM02 preview provisioning rejects overrides before reading the package: %j', async value => {
+    const token = await getAccessTokenForUser(makeFakeUser())
+    const res = await request.post(`/api/v1/super-admin/runtime-control/framework-packages/${FRAMEWORK_PACKAGE_ID}/am02-preview-runtime`)
+      .query(value.query || {}).set('Authorization', `Bearer ${token}`).send(value.body)
+    expect(res.status).toBe(422)
+    expect(res.body.error.code).toBe('VALIDATION_FAILED')
+    expect(FrameworkPackage.findById).not.toHaveBeenCalled()
+    expect(FrameworkPackage.findOne).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
+  })
+
+  test('AM02 preview provisioning refuses unauthenticated and customer requests before package reads', async () => {
+    const url = `/api/v1/super-admin/runtime-control/framework-packages/${FRAMEWORK_PACKAGE_ID}/am02-preview-runtime`
+    expect((await request.post(url).send({})).status).toBe(401)
+    const token = await getAccessTokenForUser(makeFakeUser({ _id: NON_ADMIN_ID, id: NON_ADMIN_ID, role: 'USER' }))
+    expect((await request.post(url).set('Authorization', `Bearer ${token}`).send({})).status).toBe(403)
+    expect(FrameworkPackage.findById).not.toHaveBeenCalled()
+    expect(FrameworkPackage.findOne).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
+  })
 
   test.each(['checkpoint', 'validate'])('%s exposes unresolved policy without promoting the draft', async (action) => {
     const token = await getAccessTokenForUser(makeFakeUser())

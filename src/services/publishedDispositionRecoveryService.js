@@ -37,7 +37,8 @@ const rawRuntime = async (args, session) => {
   await assertRuntimePermission({ actorUserId: args.actorUserId, scopes: args.scopes,
     customerId: selected.customerId, tenantId: selected.tenantId, permission: 'VMF_UPDATE', session })
   const runtime = await RuntimeInstance.collection.findOne({ _id: new mongoose.Types.ObjectId(policy.scope.runtimeInstanceId),
-    customerId: new mongoose.Types.ObjectId(policy.scope.customerId), tenantId: new mongoose.Types.ObjectId(policy.scope.tenantId) }, options(session))
+    customerId: new mongoose.Types.ObjectId(policy.scope.customerId), tenantId: new mongoose.Types.ObjectId(policy.scope.tenantId),
+    am02PreviewBinding: { $exists: false } }, options(session))
   if (!runtime || !isPublishedDispositionRecoveryRuntime(runtime)) fail('PUBLISHED_RECOVERY_SCOPE', 'The controlled runtime is unavailable.', 403)
   return runtime
 }
@@ -187,6 +188,7 @@ export const recordPublishedDispositionRecovery = async args => {
   }
   const createdAt = new Date(Math.max(Date.now(), new Date(runtime.updatedAt).getTime() + 1)).toISOString()
   const guarded = await RuntimeInstance.collection.updateOne({ _id: runtime._id, customerId: runtime.customerId,
+    am02PreviewBinding: { $exists: false },
     tenantId: runtime.tenantId, stateVersion: policy.stateVersion, updatedAt: runtime.updatedAt, updatedBy: runtime.updatedBy,
     'framework_state.lifecycle.stage': 'PUBLISHED', 'framework_state.lock.locked': { $ne: true } },
   { $set: { updatedAt: new Date(createdAt), updatedBy: new mongoose.Types.ObjectId(args.actorUserId) } }, options(session))
@@ -223,7 +225,8 @@ export const verifyPublishedDispositionForLock = async (runtime, session) => {
     .findOne(scope(), options(session)))
     fail('SYNTHETIC_PIPELINE_HELD', 'Test-only receipt persistence does not release completion, lock or ARL.')
   const current = await RuntimeInstance.collection.findOne({ _id: new mongoose.Types.ObjectId(policy.scope.runtimeInstanceId),
-    customerId: new mongoose.Types.ObjectId(policy.scope.customerId), tenantId: new mongoose.Types.ObjectId(policy.scope.tenantId) }, options(session))
+    customerId: new mongoose.Types.ObjectId(policy.scope.customerId), tenantId: new mongoose.Types.ObjectId(policy.scope.tenantId),
+    am02PreviewBinding: { $exists: false } }, options(session))
   const basis = await inspectBasis(current, session)
   const record = await verifyRecord(await readRecord(session), session, basis.findingReview)
   assertRecordBasis(record, basis)

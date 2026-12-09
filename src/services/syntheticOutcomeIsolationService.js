@@ -1,6 +1,7 @@
 import { PUBLISHED_DISPOSITION_POLICY as policy } from '../constants/publishedDispositionRecoveryPolicy.js'
 import { SNAPSHOT_RECOVERY_POLICY as parent } from '../models/RuntimeEvidenceSnapshotRecovery.js'
 import { membershipHash, membershipJson } from './runtimeEvidenceSnapshotContract.js'
+import { AM02_PACKAGE_KEY } from './archivedEvidencePreviewContract.js'
 
 export const SYNTHETIC_DIRECT_REVISION_VERSION = 'isolated-synthetic-direct-revision.v1'
 const exact = (value, keys) => value && Object.keys(value).sort().join(',') === [...keys].sort().join(',')
@@ -151,6 +152,12 @@ export const assertNormalOutcomeRuntime = runtime => {
     throw Object.assign(new Error('This controlled synthetic runtime is isolated from normal output access.'), {
       status: 409, code: 'SYNTHETIC_OUTCOME_ISOLATED',
       details: { reason: 'SYNTHETIC_OUTCOME_ISOLATED' },
+    })
+  }
+  if (runtime?.packageKey === AM02_PACKAGE_KEY) {
+    throw Object.assign(new Error('AM02 requires the dedicated provider-free Outcome Studio path.'), {
+      status: 409, code: 'AM02_PREVIEW_PATH_REQUIRED',
+      details: { reason: 'AM02_PREVIEW_PATH_REQUIRED' },
     })
   }
   return runtime

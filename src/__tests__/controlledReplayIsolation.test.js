@@ -8,6 +8,51 @@ import { deriveControlledReplayIsolation, validateControlledReplayIsolation, con
   controlledReplayIsolationCas, controlledReplayIsolationAudit, controlledReplayIsolationRollback,
   attachNativeControlledReplayIsolation, copyControlledReplayIsolationWitness, assertNoControlledReplayIsolation } from '../services/controlledReplayIsolationService.js'
 import { assertNormalOutcomeRuntime, isControlledSyntheticOutcomeRuntime } from '../services/syntheticOutcomeIsolationService.js'
+import { AM02_PREVIEW_RUNTIME_CONTRACT, hashAM02PreviewRuntime } from '../services/archivedEvidencePreviewContract.js'
+
+test('AM02 can validate a bound preview Runtime without standard release evidence', async () => {
+  const packageId = '6b1963219892d9eed39df54c'
+  const createPreview = (patch = {}) => {
+    const value = new RuntimeInstance({
+      runtimeInstanceKey: 'ss060-am02-preview',
+      workspaceId: `ss060-am02-${packageId}`,
+      name: 'AM02 preview',
+      packageId,
+      packageKey: 'ss060-am02-customer-website-story',
+      packageVersion: '1.0.0',
+      frameworkKey: 'VMF',
+      customerId: '6a6c75f2cace7a21bd41ef98',
+      tenantId: '6a6c76e3cace7a21bd41eff9',
+      createdBy: '1'.repeat(24),
+      status: 'DRAFT',
+      executionStatus: 'BLOCKED',
+      stateVersion: 'rsv2:11111111-1111-4111-8111-111111111111',
+      am02PreviewBinding: {
+        contractVersion: AM02_PREVIEW_RUNTIME_CONTRACT,
+        manifestHash: 'sha256:' + 'a'.repeat(64),
+      },
+      ...patch,
+    })
+    value.am02PreviewBinding.stateHash = hashAM02PreviewRuntime(value)
+    return value
+  }
+
+  await expect(createPreview().validate()).resolves.toBeUndefined()
+  for (const patch of [{ status: 'ACTIVE' }, { tenantId: '2'.repeat(24) }, { activationId: 'release' }]) {
+    await expect(createPreview(patch).validate()).rejects.toThrow('Invalid preview-only AM02 Runtime binding')
+  }
+  const ordinary = createPreview()
+  ordinary.packageKey = 'ordinary'
+  ordinary.am02PreviewBinding = undefined
+  await expect(ordinary.validate()).rejects.toThrow('dependencyLockId')
+})
+
+test('normal Outcome operations refuse the exact AM02 package identity', () => {
+  const ordinary = { packageKey: 'ss049-public-research-vmf-3-3-0' }
+  expect(assertNormalOutcomeRuntime(ordinary)).toBe(ordinary)
+  expect(() => assertNormalOutcomeRuntime({ packageKey: 'ss060-am02-customer-website-story' }))
+    .toThrow(expect.objectContaining({ code: 'AM02_PREVIEW_PATH_REQUIRED' }))
+})
 
 const runtime = () => ({ _id: '1'.repeat(24), customerId: '2'.repeat(24), tenantId: '3'.repeat(24),
   runtimeInstanceKey: 'synthetic-isolation-r1', stateVersion: 'rsv2:11111111-1111-4111-8111-111111111111',

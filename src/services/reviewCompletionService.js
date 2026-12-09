@@ -326,7 +326,13 @@ export const getReviewCompletion = async (args) => {
     try { await assertRuntimePermission({ actorUserId: args.actorUserId, scopes: args.scopes,
       customerId: runtime.customerId, tenantId: runtime.tenantId, permission: 'VMF_UPDATE', session, readBudget }); canComplete = true }
     catch (error) { if (error.status !== 403) throw error }
-    const result = await response(runtime, population, session, workDeadline, { canComplete, readBudget })
+    let receipt = null
+    if (args.receiptId) {
+      receipt = await RuntimeReviewCompletion.findOne({ ...scopeFor(runtime), receiptId: args.receiptId })
+        .select('-manifest -payloadHash -requestKey').session(session).setOptions(readBudget()).lean()
+      if (!receipt) fail('REVIEW_COMPLETION_NOT_FOUND', 'The requested Review receipt was not found.', 404)
+    }
+    const result = await response(runtime, population, session, workDeadline, { receipt, canComplete, readBudget })
     readBudget()
     await session.commitTransaction({ timeoutMS: readBudget().timeoutMS })
     readBudget()

@@ -162,6 +162,7 @@ export const recordRuntimeEvidenceSnapshotRecovery = async args => {
     const predecessor = { updatedAt: new Date(runtime.updatedAt).toISOString(), updatedBy: String(runtime.updatedBy) }
     const committed = { updatedAt: createdAt, updatedBy: p.actorUserId }
     const guarded = await RuntimeInstance.collection.updateOne({ _id: oid(p.runtimeInstanceId), customerId: oid(p.customerId), tenantId: oid(p.tenantId), stateVersion: p.stateVersion,
+      am02PreviewBinding: { $exists: false },
       updatedAt: runtime.updatedAt, updatedBy: runtime.updatedBy, status: 'LOCKED', 'framework_state.lock.locked': true,
       lockedEvidenceSnapshot: runtime.lockedEvidenceSnapshot }, { $set: { updatedAt: new Date(createdAt), updatedBy: oid(p.actorUserId) } }, options({ session }))
     need(guarded.modifiedCount === 1, 'STALE_CONTROL')

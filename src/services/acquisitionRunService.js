@@ -362,6 +362,7 @@ export const assertFreshPublicResearchPermission = async ({ actorUserId, scopes,
     }
     const fenced = await RuntimeInstance.collection.updateOne({ _id: new mongoose.Types.ObjectId(String(runtime._id || runtime.id)),
       customerId: new mongoose.Types.ObjectId(String(runtime.customerId)), tenantId: new mongoose.Types.ObjectId(String(runtime.tenantId)),
+      am02PreviewBinding: { $exists: false },
       stateVersion: runtime.stateVersion, updatedAt: new Date(runtime.updatedAt), status: 'ACTIVE' }, { $inc: { __v: 1 } }, { session, maxTimeMS: 2000 })
     if (fenced.modifiedCount !== 1) fail('ACQUISITION_RUN_STALE', 'The revision changed before dispatch.', 409)
   }
@@ -564,7 +565,7 @@ export const assertAcquisitionResearchConfigurationCurrent = async (context, ses
   if (!context?.researchConfiguration) return
   if (requireRunning) await assertResearchRunActive(context, session)
   const row = await RuntimeInstance.collection.findOne({ _id: context.scope.runtimeInstanceId,
-    customerId: context.scope.customerId, tenantId: context.scope.tenantId }, { session, maxTimeMS: 2000,
+    customerId: context.scope.customerId, tenantId: context.scope.tenantId, am02PreviewBinding: { $exists: false } }, { session, maxTimeMS: 2000,
     projection: { researchConfiguration: 1, customerId: 1, tenantId: 1, runtimeInstanceKey: 1, stateVersion: 1, updatedAt: 1 } })
   const record = row && validateStoredResearchConfiguration(row.researchConfiguration, row)
   if (!record || snapshotHash(researchConfigurationReference(record)) !== snapshotHash(researchConfigurationReference(context.researchConfiguration))
@@ -578,7 +579,7 @@ export const assertAcquisitionResearchConfigurationCurrent = async (context, ses
 const assertCurrentControl = async (context, session) => {
   await assertAcquisitionResearchConfigurationCurrent(context, session)
   const row = await RuntimeInstance.collection.findOne({ _id: context.scope.runtimeInstanceId,
-    customerId: context.scope.customerId, tenantId: context.scope.tenantId }, { session, maxTimeMS: 2000,
+    customerId: context.scope.customerId, tenantId: context.scope.tenantId, am02PreviewBinding: { $exists: false } }, { session, maxTimeMS: 2000,
     projection: { stateVersion: 1, updatedAt: 1, status: 1, executionStatus: 1, lockedAt: 1,
       'framework_state.lock': 1, 'framework_state.lifecycle': 1,
       ...(context.controlledContext || context.publicResearchExecution ? { customerId: 1, tenantId: 1, runtimeInstanceKey: 1, controlledReplayIsolation: 1, revision: 1 } : {}) } })
@@ -1005,7 +1006,8 @@ export const recoverStoppedAcquisitionRun = async ({ runId, runtimeInstanceId, a
     if (admission.requestId !== proof.originalRequestId || start.requestId !== proof.originalRequestId)
       fail('ACQUISITION_RECOVERY_PROOF_INVALID', 'Original request evidence is not bound to this Run.', 422, runId)
     const scope = { runtimeInstanceId: row.runtimeInstanceId, customerId: row.customerId, tenantId: row.tenantId }
-    const runtime = await RuntimeInstance.collection.findOne({ _id: row.runtimeInstanceId, customerId: row.customerId, tenantId: row.tenantId }, { session, maxTimeMS: 2000 })
+    const runtime = await RuntimeInstance.collection.findOne({ _id: row.runtimeInstanceId, customerId: row.customerId,
+      tenantId: row.tenantId, am02PreviewBinding: { $exists: false } }, { session, maxTimeMS: 2000 })
     if (!runtime || snapshotHash(runtime) !== proof.rootHash)
       fail('ACQUISITION_RUN_STALE', 'Recovery runtime basis changed.', 409, runId)
     const context = { runtime, scope, row, actorUserId, runId, executionAttemptId: row.executionAttemptId,
@@ -1256,11 +1258,13 @@ export const recordProviderFreeTavilyReceipt = async args => {
         || new Date(runtime.updatedAt).toISOString() !== payload.expectedUpdatedAt
         || configuration.basisUpdatedAt !== payload.expectedUpdatedAt) fail('PROVIDER_FREE_SEARCH_BASIS_STALE', 'Current editable research basis is required.', 409)
       const authority = await verifyProviderFreeSearchReceiptScope({ runtimeInstance: runtime, actorUserId: args.actorUserId, session, writeFence: true })
-      const root = await RuntimeInstance.collection.findOne({ _id: scope.runtimeInstanceId, customerId: scope.customerId, tenantId: scope.tenantId },
+      const root = await RuntimeInstance.collection.findOne({ _id: scope.runtimeInstanceId, customerId: scope.customerId,
+        tenantId: scope.tenantId, am02PreviewBinding: { $exists: false } },
         { session, maxTimeMS: 2000, projection: { __v: 1, researchConfiguration: 1 } })
       if (!root || root.__v !== undefined && (!Number.isSafeInteger(root.__v) || root.__v < 0))
         fail('PROVIDER_FREE_SEARCH_BASIS_STALE', 'Runtime write fence is unavailable.', 409)
       const fenced = await RuntimeInstance.collection.updateOne({ _id: scope.runtimeInstanceId, customerId: scope.customerId, tenantId: scope.tenantId,
+        am02PreviewBinding: { $exists: false },
         stateVersion: configuration.basisStateVersion, updatedAt: new Date(payload.expectedUpdatedAt), status: 'ACTIVE',
         __v: root.__v === undefined ? { $exists: false } : root.__v,
         'researchConfiguration.configurationVersion': configuration.configurationVersion,

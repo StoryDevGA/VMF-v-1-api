@@ -2793,6 +2793,7 @@ const buildDependencyInvalidationAuditDiff = (dependencyInvalidations = []) => {
 
 const resolveRuntimeInstanceForMutation = async ({ actorUserId, runtimeInstanceId, scopes, projection }) => {
   const query = RuntimeInstance.findOne({
+    am02PreviewBinding: { $exists: false },
     $or: [
       ...(mongoose.isValidObjectId(runtimeInstanceId) ? [{ _id: runtimeInstanceId }] : []),
       { runtimeInstanceKey: String(runtimeInstanceId || '').trim().toLowerCase() },
@@ -2838,6 +2839,7 @@ const resolveRuntimeInstanceForMutation = async ({ actorUserId, runtimeInstanceI
 
 const resolveRuntimeInstanceForEvidenceRead = async ({ actorUserId, runtimeInstanceId, scopes }) => {
   const runtimeInstance = await RuntimeInstance.findOne({
+    am02PreviewBinding: { $exists: false },
     $or: [
       ...(mongoose.isValidObjectId(runtimeInstanceId) ? [{ _id: runtimeInstanceId }] : []),
       { runtimeInstanceKey: String(runtimeInstanceId || '').trim().toLowerCase() },
@@ -2894,6 +2896,7 @@ const resolveRuntimeInstanceForEvidenceRead = async ({ actorUserId, runtimeInsta
 
 const resolveRuntimeInstanceForGraphRebuild = async ({ actorUserId, runtimeInstanceId, scopes }) => {
   const runtimeInstance = await RuntimeInstance.findOne({
+    am02PreviewBinding: { $exists: false },
     $or: [
       ...(mongoose.isValidObjectId(runtimeInstanceId) ? [{ _id: runtimeInstanceId }] : []),
       { runtimeInstanceKey: String(runtimeInstanceId || '').trim().toLowerCase() },
@@ -3110,6 +3113,7 @@ const atomicPersistRuntimeState = async ({
       _id: runtimeInstance._id,
       updatedAt: expectedUpdatedAtDate,
       stateVersion: expectedStateVersion,
+      am02PreviewBinding: { $exists: false },
       ...controlledReplayIsolationCas(runtimeInstance),
     },
     {
@@ -3249,6 +3253,7 @@ const persistMutationWithAudit = async ({
           tenantId: runtimeInstance.tenantId,
           runtimeInstanceKey: runtimeInstance.runtimeInstanceKey,
           stateVersion: nextStateVersion,
+          am02PreviewBinding: { $exists: false },
         }, { session, projection: { framework_state: 1 } })
         if (!persisted?.framework_state || typeof persisted.framework_state !== 'object'
           || Array.isArray(persisted.framework_state)) {

@@ -1,5 +1,6 @@
 import { selectRuntimeDisplayPin } from './runtimeDisplayBindingService.js'
 import mongoose from 'mongoose'
+import { isAM02WorkspaceReservation } from './archivedEvidencePreviewContract.js'
 import { EVIDENCE_SNAPSHOT_INTERNAL_READ } from './runtimeEvidenceSnapshotContract.js'
 import {
   AuditLog,
@@ -45,6 +46,7 @@ export const RUNTIME_INSTANCE_ERROR_REASONS = Object.freeze({
   FEATURE_NOT_ENABLED: 'FEATURE_NOT_ENABLED',
   FORBIDDEN: 'FORBIDDEN',
   PACKAGE_NOT_FOUND: 'PACKAGE_NOT_FOUND',
+  AM02_WORKSPACE_REQUIRES_SCOPED_PROVISIONING: 'AM02_WORKSPACE_REQUIRES_SCOPED_PROVISIONING',
   PACKAGE_FRAMEWORK_MISMATCH: 'PACKAGE_FRAMEWORK_MISMATCH',
   PACKAGE_NOT_ACTIVE: 'PACKAGE_NOT_ACTIVE',
   PACKAGE_NOT_AVAILABLE_TO_CUSTOMER: 'PACKAGE_NOT_AVAILABLE_TO_CUSTOMER',
@@ -1137,6 +1139,15 @@ export const createRuntimeInstance = async ({
     feature: getFeatureForRuntimeType(runtimeType),
   })
 
+  if (isAM02WorkspaceReservation(payload.workspaceId?.trim())) {
+    throw createRuntimeInstanceError({
+      status: 422,
+      code: 'VALIDATION_FAILED',
+      message: 'AM02 workspaces require scoped provisioning.',
+      reason: RUNTIME_INSTANCE_ERROR_REASONS.AM02_WORKSPACE_REQUIRES_SCOPED_PROVISIONING,
+    })
+  }
+
   const runtimeCapacityReservation = runtimeType === RUNTIME_TYPES.VALUE_NARRATIVE
     ? await selectRuntimeCapacitySlot({
         customer,
@@ -1235,7 +1246,7 @@ export const listRuntimeInstances = async ({
     feature: getFeatureForRuntimeType(runtimeType),
   })
 
-  const filter = { customerId, tenantId }
+  const filter = { customerId, tenantId, am02PreviewBinding: { $exists: false } }
   filter.runtimeType = runtimeType
   if (status) filter.status = status
   if (lifecycleStage) filter['framework_state.lifecycle.stage'] = lifecycleStage
@@ -1321,6 +1332,7 @@ export const getRuntimeInstanceSummary = async ({
     customerId,
     tenantId,
     runtimeType: RUNTIME_TYPES.VALUE_NARRATIVE,
+    am02PreviewBinding: { $exists: false },
   })
     .select(RUNTIME_INSTANCE_LIST_PROJECTION)
     .lean()
@@ -1454,6 +1466,7 @@ export const listRuntimeInstanceActivity = async ({
     customerId: new mongoose.Types.ObjectId(customerId),
     tenantId: new mongoose.Types.ObjectId(tenantId),
     runtimeType,
+    am02PreviewBinding: { $exists: false },
   })
     .select('_id name runtimeInstanceKey')
     .limit(1000)
@@ -1496,6 +1509,7 @@ const buildRuntimeInstanceLookupFilter = ({
   tenantId,
 } = {}) => {
   const identityFilter = {
+    am02PreviewBinding: { $exists: false },
     $or: [
       ...(mongoose.isValidObjectId(runtimeInstanceId) ? [{ _id: runtimeInstanceId }] : []),
       { runtimeInstanceKey: String(runtimeInstanceId || '').trim().toLowerCase() },

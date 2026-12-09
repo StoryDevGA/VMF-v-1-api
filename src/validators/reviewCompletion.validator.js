@@ -32,6 +32,10 @@ export const snapshotRecoveryBodySchema = z.object({
   rationale: z.string().trim().min(10).max(2000), confirm: z.literal(true),
 }).strict()
 export const validateSnapshotRecoveryBody = createBodyValidator(snapshotRecoveryBodySchema)
-export const validateReviewCompletionScope = createQueryValidator(z.object({
+const reviewCompletionScopeSchema = z.object({
   customerId: z.string().regex(/^[a-f0-9]{24}$/i), tenantId: z.string().regex(/^[a-f0-9]{24}$/i),
-}).strict())
+}).strict()
+export const validateReviewCompletionScope = createQueryValidator(reviewCompletionScopeSchema)
+export const validateReviewCompletionReadQuery = createQueryValidator(reviewCompletionScopeSchema.extend({
+  receiptId: z.string().uuid().optional(),
+}))

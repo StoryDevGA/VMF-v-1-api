@@ -471,6 +471,7 @@ const assertExpectedUpdatedAt = ({ runtimeInstance, expectedUpdatedAt }) => {
 
 const resolveRuntimeInstanceDocument = async ({ runtimeInstanceId }) => {
   const runtimeInstance = await RuntimeInstance.findOne({
+    am02PreviewBinding: { $exists: false },
     $or: [
       ...(mongoose.isValidObjectId(runtimeInstanceId) ? [{ _id: runtimeInstanceId }] : []),
       { runtimeInstanceKey: String(runtimeInstanceId || '').trim().toLowerCase() },
@@ -1515,6 +1516,7 @@ const atomicPersistRuntimeAction = async ({
       _id: runtimeInstance._id,
       updatedAt: expectedUpdatedAtDate,
       stateVersion: expectedStateVersion,
+      am02PreviewBinding: { $exists: false },
       ...controlledReplayIsolationCas(runtimeInstance),
       ...(nextRuntimeUpdate.status === 'LOCKED' ? { customerId: runtimeInstance.customerId,
         tenantId: runtimeInstance.tenantId, runtimeInstanceKey: runtimeInstance.runtimeInstanceKey } : {}),
@@ -1676,6 +1678,7 @@ const persistActionWithAudit = async ({
           tenantId: runtimeInstance.tenantId,
           runtimeInstanceKey: runtimeInstance.runtimeInstanceKey,
           stateVersion: nextStateVersion,
+          am02PreviewBinding: { $exists: false },
         }, { session, projection: { framework_state: 1 } })
         if (!persisted?.framework_state || typeof persisted.framework_state !== 'object'
           || Array.isArray(persisted.framework_state)) {
@@ -1714,6 +1717,7 @@ const persistActionWithAudit = async ({
           const lockedRuntime = await RuntimeInstance.collection.findOne({
             _id: runtimeInstance._id, customerId: runtimeInstance.customerId, tenantId: runtimeInstance.tenantId,
             runtimeInstanceKey: runtimeInstance.runtimeInstanceKey, stateVersion: nextStateVersion,
+            am02PreviewBinding: { $exists: false },
           }, { session })
           const lockPackage = await FrameworkPackage.findById(runtimeInstance.packageId).session(session)
           const lockPolicy = await resolveInstalledPackageDiscoveryPolicy({ frameworkPackage: lockPackage, runtimeInstance: lockedRuntime, session })
@@ -1736,6 +1740,7 @@ const persistActionWithAudit = async ({
           const pointerWrite = await RuntimeInstance.collection.updateOne({
             _id: runtimeInstance._id, customerId: runtimeInstance.customerId, tenantId: runtimeInstance.tenantId,
             runtimeInstanceKey: runtimeInstance.runtimeInstanceKey, stateVersion: nextStateVersion,
+            am02PreviewBinding: { $exists: false },
             status: 'LOCKED', lockedAt: lockedRuntime.lockedAt,
             'framework_state.lock.snapshot.snapshotId': preparedEvidence.pointer.lockSnapshotId,
             'framework_state.lock.snapshot.snapshotHash': preparedEvidence.pointer.lockSnapshotHash,

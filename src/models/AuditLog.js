@@ -581,4 +581,14 @@ auditLogSchema.pre('findOneAndDelete', function(next) {
 
 const AuditLog = mongoose.model('AuditLog', auditLogSchema)
 
+export const verifySS057FreezeFixtureAudit = (doc, fixtureKey) => (
+  doc?.signatureKeyId === 'ss057-package-functional-only'
+  && Number(doc.signatureVersion) === CURRENT_AUDIT_SIGNATURE_VERSION
+  && doc.scope?.runtimeInstanceKey === 'evidence-package-isolated-fixture'
+  && ['EVIDENCE_PACKAGE_FREEZE', 'REVIEW_COMPLETION'].includes(doc.diff?.action)
+  && typeof fixtureKey === 'string'
+  && fixtureKey.length >= 32
+  && doc.signature === calculateSignature(buildPersistableSignatureData(doc), fixtureKey)
+)
+
 export default AuditLog

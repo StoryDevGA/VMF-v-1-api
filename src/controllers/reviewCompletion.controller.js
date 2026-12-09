@@ -9,7 +9,7 @@ const handle = (operation) => async (req, res, next) => {
     const data = await operation({ actorUserId: req.context?.userId || req.userId,
       runtimeInstanceId: req.params.runtimeInstanceId,
       scopes: buildRuntimeStateRequestScopes({ scopes: req.scopes, query: req.query }),
-      payload: req.body, auditRequest: req })
+      payload: req.body, query: req.query, auditRequest: req })
     return res.status(200).json({ data, meta: { requestId: req.requestId, version: 'v1' } })
   } catch (error) {
     if (error.status && error.code) return res.status(error.status).json({ error: {
@@ -18,7 +18,7 @@ const handle = (operation) => async (req, res, next) => {
     return next(error)
   }
 }
-export const readReviewCompletion = handle(getReviewCompletion)
+export const readReviewCompletion = handle(({ query, ...args }) => getReviewCompletion({ ...args, receiptId: query?.receiptId }))
 export const recordReviewCompletion = handle(completeReview)
 export const readPublishedDispositionRecovery = handle(inspectPublishedDispositionRecovery)
 export const recordSupplementalPublishedDisposition = handle(recordPublishedDispositionRecovery)

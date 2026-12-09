@@ -970,6 +970,7 @@ const frameworkPackageSchema = new mongoose.Schema(
     assignedCustomerIds: [customerIdField],
     sections: [frameworkPackageSectionSchema],
     reasoningArtefacts: [frameworkPackageReasoningArtefactSchema],
+    am02Registration: { type: mongoose.Schema.Types.Mixed, immutable: true, default: undefined },
     discoveryPolicy: { type: mongoose.Schema.Types.Mixed, default: undefined },
     runtimeSettings: {
       type: frameworkPackageRuntimeSettingsSchema,

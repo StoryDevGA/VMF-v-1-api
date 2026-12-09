@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import mongoose from 'mongoose'
+import { AM02_PACKAGE_KEY } from '../archivedEvidencePreviewContract.js'
 import { loadRuntimeCertificationPackage, captureRuntimeReleaseCertification } from '../runtimeReleaseCertificationCaptureService.js'
 import { buildRuntimeReleaseCertificationBinding } from '../runtimeReleaseCertificationService.js'
 import { RUNTIME_PATH_REGISTRY_OPERATIONS } from '../../models/RuntimePathRegistry.js'
@@ -130,6 +131,12 @@ export const validateRuntimeOperation = async (input, { session, resolveVE02Cont
   const capturedPackage = input.isPackageLevelValidation === true && session
     ? await loadRuntimeCertificationPackage({ packageId: input.packageId, session })
     : undefined
+  if (capturedPackage && (capturedPackage.am02Registration !== undefined || capturedPackage.packageKey === AM02_PACKAGE_KEY)) {
+    throw Object.assign(new Error('This restricted Framework Package does not support Runtime release validation.'), {
+      status: 409,
+      code: 'CONFLICT',
+    })
+  }
   const operationType = String(input.operationType || '').trim().toUpperCase()
   const mode = normalizeRuntimeValidationMode(input.mode)
   // Raw lean reads: missing persisted lock status must never become a schema-default PASS.

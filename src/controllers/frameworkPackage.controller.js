@@ -1,4 +1,11 @@
 import mongoose from 'mongoose'
+import { AM02_PACKAGE_KEY, AM02_PREVIEW_RUNTIME_CONTRACT, buildAM02Registration, hashAM02PreviewRuntime,
+  isAM02RegistrationAllowed, matchesArchivedEvidencePreviewDatabase, readAM02PreviewPackInputs } from '../services/archivedEvidencePreviewContract.js'
+import { readAM02ArchiveReadiness } from '../services/archivedEvidenceProvenanceService.js'
+import { buildRuntimeStateRequestScopes } from './runtimeInstance.controller.js'
+import RuntimeInstance from '../models/RuntimeInstance.js'
+import AuditLog from '../models/AuditLog.js'
+import { createRuntimeStateVersion } from '../services/runtimeStateVersionService.js'
 import { inspectDiscoveryPolicy, inspectInstalledDiscoveryPolicy, installedDiscoveryPolicyDetails, captureInstalledDiscoveryPolicy, discoveryPolicySnapshot } from '../services/discoveryPolicyContract.js'
 import { isDeepStrictEqual } from 'node:util'
 import FrameworkPackage, {
@@ -2893,6 +2900,11 @@ export const createFrameworkPackage = async (req, res, next) => {
       req.frameworkPackageUpdateFields,
     )
 
+    const registeringAM02 = canonicalPackagePayload.packageKey === AM02_PACKAGE_KEY
+    if (registeringAM02 && !isAM02RegistrationAllowed(canonicalPackagePayload)) {
+      return sendValidationFailed(res, req, { packageKey: 'AM02 requires an internal Dev/Test draft with no customer assignments.' })
+    }
+
     const accessRuleDetails = validateFrameworkPackageAccessRules(req.body)
     if (Object.keys(accessRuleDetails).length > 0) {
       return sendValidationFailed(res, req, accessRuleDetails)
@@ -2936,6 +2948,46 @@ export const createFrameworkPackage = async (req, res, next) => {
 
     const actorUserId = req.context?.userId || req.userId
     const actorSummary = buildActorSummary(req)
+    if (registeringAM02) {
+      const packageId = new mongoose.Types.ObjectId()
+      const session = await mongoose.startSession()
+      let registeredPackage
+      try {
+        await session.withTransaction(async () => {
+          registeredPackage = new FrameworkPackage({
+            ...canonicalPackagePayload,
+            _id: packageId,
+            uiContractBinding,
+            isDefault: false,
+            createdBy: actorUserId,
+            updatedBy: actorUserId,
+            am02Registration: await buildAM02Registration(session, packageId),
+          })
+          await registeredPackage.save({ session })
+          const audit = await auditService.logFromRequest(req, {
+            action: auditService.AUDIT_ACTIONS.FRAMEWORK_PACKAGE_CREATED,
+            resourceType: auditService.RESOURCE_TYPES.FrameworkPackage,
+            resourceId: registeredPackage._id,
+            scope: { frameworkKey: registeredPackage.frameworkKey },
+            diff: {
+              packageKey: registeredPackage.packageKey,
+              status: registeredPackage.status,
+              tenantId: registeredPackage.am02Registration.manifest.tenantId,
+              workspaceReservationKey: registeredPackage.am02Registration.manifest.workspaceReservationKey,
+              manifestHash: registeredPackage.am02Registration.manifestHash,
+            },
+          }, { session, throwOnError: true })
+          if (!audit?.verifySignature()) throw new Error('AM02 requires a signed registration audit.')
+        })
+      } finally {
+        await session.endSession()
+      }
+      return res.status(201).json({
+        data: serializeFrameworkPackage(registeredPackage, { fallbackUpdatedBy: actorSummary }),
+        meta: { requestId: req.requestId, version: 'v1' },
+      })
+    }
+
     const frameworkPackage = new FrameworkPackage({
       ...canonicalPackagePayload,
       uiContractBinding,
@@ -3130,9 +3182,28 @@ export const getFrameworkPackage = async (req, res, next) => {
       fallbackRunBy: frameworkPackage.activatedBy || frameworkPackage.updatedBy,
     })
 
+    const archiveManifest = frameworkPackage.am02Registration?.manifest
+    const am02ArchiveReadiness = await readAM02ArchiveReadiness(frameworkPackage, {
+      actorUserId: req.context?.userId || req.userId,
+      scopes: archiveManifest
+        ? buildRuntimeStateRequestScopes({
+          scopes: req.scopes,
+          query: { customerId: archiveManifest.customerId, tenantId: archiveManifest.tenantId },
+        })
+        : req.scopes,
+    })
+    const am02PreviewRuntime = am02ArchiveReadiness
+      ? await readProvisionedAM02Preview(frameworkPackage, archiveManifest)
+      : undefined
+    const am02PreviewPackInputs = am02PreviewRuntime
+      ? await readAM02PreviewPackInputs({ manifest: archiveManifest, runtime: am02PreviewRuntime, archive: am02ArchiveReadiness })
+      : undefined
     return res.status(200).json({
-      data: serializeFrameworkPackage(frameworkPackage, { checkpointRunByFallback,
-        discoveryPolicyReport: await inspectInstalledDiscoveryPolicy(frameworkPackage) }),
+      data: {
+        ...serializeFrameworkPackage(frameworkPackage, { checkpointRunByFallback,
+          discoveryPolicyReport: await inspectInstalledDiscoveryPolicy(frameworkPackage) }),
+        ...(am02ArchiveReadiness ? { am02ArchiveReadiness, am02PreviewRuntime, am02PreviewPackInputs } : {}),
+      },
       meta: { requestId: req.requestId, version: 'v1' },
     })
   } catch (err) {
@@ -3143,6 +3214,10 @@ export const getFrameworkPackage = async (req, res, next) => {
 export const cloneFrameworkPackage = async (req, res, next) => {
   try {
     const source = await findFrameworkPackageByIdentifier(req.params.packageId)
+    if (source?.packageKey === AM02_PACKAGE_KEY || req.body.packageKey === AM02_PACKAGE_KEY) {
+      return sendConflict(res, req, 'Restricted AM02 registration is immutable while SS-060 is paused.')
+    }
+
 
     if (!source) {
       return res.status(404).json({
@@ -3330,6 +3405,10 @@ export const cloneFrameworkPackage = async (req, res, next) => {
 export const updateFrameworkPackageSafeMetadata = async (req, res, next) => {
   try {
     const frameworkPackage = await findFrameworkPackageByIdentifier(req.params.packageId)
+    if (frameworkPackage?.packageKey === AM02_PACKAGE_KEY) {
+      return sendConflict(res, req, 'Restricted AM02 registration is immutable while SS-060 is paused.')
+    }
+
 
     if (!frameworkPackage) {
       return res.status(404).json({
@@ -3513,6 +3592,10 @@ export const updateFrameworkPackageSafeMetadata = async (req, res, next) => {
 export const updateFrameworkPackage = async (req, res, next) => {
   try {
     const frameworkPackage = await findFrameworkPackageByIdentifier(req.params.packageId)
+    if (frameworkPackage?.packageKey === AM02_PACKAGE_KEY) {
+      return sendConflict(res, req, 'Restricted AM02 registration is immutable while SS-060 is paused.')
+    }
+
 
     if (!frameworkPackage) {
       return res.status(404).json({
@@ -3547,6 +3630,9 @@ export const updateFrameworkPackage = async (req, res, next) => {
     const nextVersion = canonicalPackagePayload.version ?? frameworkPackage.version
     const nextStatus = canonicalPackagePayload.status ?? frameworkPackage.status
     const nextPackageKey = canonicalPackagePayload.packageKey ?? frameworkPackage.packageKey
+    if (nextPackageKey === AM02_PACKAGE_KEY) {
+      return sendConflict(res, req, 'The AM02 package key is reserved for restricted registration.')
+    }
     const nextValidationBindings = canonicalPackagePayload.validationBindings ?? frameworkPackage.validationBindings
     const nextWorkflowBindings = canonicalPackagePayload.workflowBindings ?? frameworkPackage.workflowBindings
     const nextSections = canonicalPackagePayload.sections ?? frameworkPackage.sections
@@ -3894,6 +3980,10 @@ export const runFrameworkPackageCheckpointEndpoint = async (req, res, next) => {
   try {
     const frameworkPackage = await findFrameworkPackageOr404(req, res)
     if (!frameworkPackage) return
+    if (frameworkPackage.packageKey === AM02_PACKAGE_KEY) {
+      return sendConflict(res, req, 'Restricted AM02 registration does not run checkpoints while SS-060 is paused.')
+    }
+
 
     const actorUserId = req.context?.userId || req.userId
     const actorSummary = buildActorSummary(req)
@@ -4035,6 +4125,10 @@ export const validateFrameworkPackage = async (req, res, next) => {
   try {
     const frameworkPackage = await findFrameworkPackageOr404(req, res)
     if (!frameworkPackage) return
+    if (frameworkPackage?.packageKey === AM02_PACKAGE_KEY) {
+      return sendConflict(res, req, 'Restricted AM02 registration is immutable while SS-060 is paused.')
+    }
+
 
     const actorUserId = req.context?.userId || req.userId
     const actorSummary = buildActorSummary(req)
@@ -4293,6 +4387,161 @@ export const getFrameworkPackageDiff = async (req, res, next) => {
   }
 }
 
+const readProvisionedAM02Preview = async (frameworkPackage, manifest) => {
+  const manifestHash = frameworkPackage.am02Registration.manifestHash
+  const runtime = await RuntimeInstance.findOne({
+    packageId: frameworkPackage._id,
+    packageKey: AM02_PACKAGE_KEY,
+    customerId: manifest.customerId,
+    tenantId: manifest.tenantId,
+    runtimeInstanceKey: manifest.workspaceReservationKey,
+    workspaceId: manifest.workspaceReservationKey,
+  }).lean()
+  if (!runtime) return { status: 'NOT_PROVISIONED' }
+  if (runtime.am02PreviewBinding?.contractVersion !== AM02_PREVIEW_RUNTIME_CONTRACT
+    || runtime.am02PreviewBinding.manifestHash !== manifestHash
+    || manifestHash !== 'sha256:' + generateChecksum(manifest)
+    || runtime.status !== 'DRAFT' || runtime.executionStatus !== 'BLOCKED'
+    || runtime.am02PreviewBinding.stateHash !== hashAM02PreviewRuntime(runtime)) {
+    return { status: 'UNVERIFIABLE' }
+  }
+  return {
+    status: runtime.status,
+    executionStatus: runtime.executionStatus,
+    runtimeId: String(runtime._id),
+    workspaceId: runtime.workspaceId,
+    revision: runtime.revision?.revisionNumber,
+    stateVersion: runtime.stateVersion,
+    stateHash: runtime.am02PreviewBinding.stateHash,
+  }
+}
+
+export const provisionAM02PreviewRuntime = async (req, res, next) => {
+  const hasPayload = Number(req.get('content-length') || 0) > 0 || Boolean(req.get('transfer-encoding'))
+  const invalidBody = (hasPayload && !req.is('application/json')) || (req.body !== undefined
+    && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length > 0))
+  if (invalidBody || Object.keys(req.query || {}).length > 0) {
+    return sendValidationFailed(res, req, { reason: 'MANIFEST_SCOPE_ONLY' },
+      'This preview Runtime uses only the registered package manifest. Request overrides are not supported.')
+  }
+  if (process.env.SS060_AM02_PREVIEW_PROVISIONING_ENABLED !== 'true'
+    || process.env.APP_ENV !== 'development'
+    || process.env.NODE_ENV !== 'development'
+    || mongoose.connection.name !== 'test') {
+    return sendConflict(res, req, 'Scoped AM02 Preview provisioning is disabled.', {
+      reason: 'AM02_PREVIEW_PROVISIONING_DISABLED',
+    })
+  }
+
+  try {
+    if (!matchesArchivedEvidencePreviewDatabase(mongoose.connection.name)) {
+      return sendConflict(res, req, 'The scoped AM02 Test database could not be confirmed.')
+    }
+    const frameworkPackage = await findFrameworkPackageByIdentifier(req.params.packageId)
+    const registration = frameworkPackage?.am02Registration
+    const manifest = registration?.manifest
+    const workspaceId = `ss060-am02-${frameworkPackage?._id}`
+    if (frameworkPackage?.packageKey !== AM02_PACKAGE_KEY || frameworkPackage.version !== '1.0.0'
+      || !manifest || manifest.contractVersion !== '1.0.2' || manifest.workspaceReservationKey !== workspaceId
+      || manifest.packageKey !== AM02_PACKAGE_KEY || manifest.environment !== 'DEV_TEST'
+      || registration.manifestHash !== 'sha256:' + generateChecksum(manifest)) {
+      return sendConflict(res, req, 'The registered AM02 manifest does not match the provisioning scope.')
+    }
+
+    const actorUserId = req.context?.userId || req.userId
+    const receipts = await readAM02ArchiveReadiness(frameworkPackage, {
+      actorUserId,
+      scopes: buildRuntimeStateRequestScopes({
+        scopes: req.scopes,
+        query: { customerId: manifest.customerId, tenantId: manifest.tenantId },
+      }),
+    })
+    if (!['review', 'freeze', 'handback'].every(origin =>
+      receipts?.[origin]?.status === 'VERIFIED_ARCHIVED_PROVENANCE'
+      && receipts[origin].receiptId === manifest.archiveRequirements?.[origin]?.receiptId)) {
+      return sendConflict(res, req, 'AM02 requires three independently verified archive receipts.')
+    }
+
+    const runtimeId = new mongoose.Types.ObjectId()
+    const stateVersion = createRuntimeStateVersion()
+    const session = await mongoose.startSession()
+    let result
+    let replay = false
+    try {
+      await session.withTransaction(async () => {
+        const registered = await FrameworkPackage.exists({
+          _id: frameworkPackage._id,
+          packageKey: AM02_PACKAGE_KEY,
+          status: 'DRAFT',
+          visibility: 'INTERNAL_ONLY',
+          isDefault: false,
+          'am02Registration.manifestHash': registration.manifestHash,
+        }).session(session)
+        if (!registered) throw Object.assign(new Error('AM02 registration changed.'), { status: 409, code: 'CONFLICT' })
+
+        const existing = await RuntimeInstance.findOne({ runtimeInstanceKey: workspaceId }).session(session)
+        const runtime = existing ?? new RuntimeInstance({
+          _id: runtimeId,
+          runtimeInstanceKey: workspaceId,
+          workspaceId,
+          customerId: manifest.customerId,
+          tenantId: manifest.tenantId,
+          frameworkKey: 'VMF',
+          runtimeType: 'VALUE_NARRATIVE',
+          packageId: frameworkPackage._id,
+          packageKey: AM02_PACKAGE_KEY,
+          packageVersion: frameworkPackage.version,
+          status: 'DRAFT',
+          executionStatus: 'BLOCKED',
+          stateVersion,
+          name: 'SS-060 AM02 Customer Website Story',
+          createdBy: actorUserId,
+          am02PreviewBinding: {
+            contractVersion: AM02_PREVIEW_RUNTIME_CONTRACT,
+            manifestHash: registration.manifestHash,
+          },
+        })
+        const scope = { customerId: manifest.customerId, tenantId: manifest.tenantId, workspaceId }
+        const stateHash = hashAM02PreviewRuntime(runtime)
+        if (existing) {
+          await runtime.validate()
+          const originalAudit = await AuditLog.findOne({
+            resourceId: existing._id,
+            resourceType: auditService.RESOURCE_TYPES.RuntimeInstance,
+            action: auditService.AUDIT_ACTIONS.RUNTIME_INSTANCE_CREATED,
+            'diff.manifestHash': registration.manifestHash,
+            'diff.stateHash': stateHash,
+          }).session(session)
+          if (String(existing.packageId) !== String(frameworkPackage._id)
+            || existing.am02PreviewBinding?.manifestHash !== registration.manifestHash
+            || !originalAudit?.verifySignature()) {
+            throw Object.assign(new Error('Existing AM02 provisioning proof does not match.'), { status: 409, code: 'CONFLICT' })
+          }
+        } else {
+          runtime.am02PreviewBinding.stateHash = stateHash
+          await runtime.save({ session })
+          const audit = await auditService.logFromRequest(req, {
+            action: auditService.AUDIT_ACTIONS.RUNTIME_INSTANCE_CREATED,
+            resourceType: auditService.RESOURCE_TYPES.RuntimeInstance,
+            resourceId: runtime._id,
+            scope,
+            diff: { manifestHash: registration.manifestHash, stateHash, receipts },
+          }, { session, throwOnError: true })
+          if (!audit?.verifySignature()) throw new Error('AM02 provisioning requires a signed audit.')
+        }
+        replay = Boolean(existing)
+        result = { runtimeId: String(runtime._id), ...scope, stateVersion: runtime.stateVersion, stateHash }
+      })
+    } finally {
+      await session.endSession()
+    }
+    return res.status(replay ? 200 : 201).json({ data: result, meta: { requestId: req.requestId, replay } })
+  } catch (err) {
+    if (err?.code === 11000) return sendConflict(res, req, 'AM02 provisioning already has a concurrent result.')
+    return next(err)
+  }
+}
+
 export const activateFrameworkPackage = async (req, res, next) => {
   const session = await mongoose.startSession()
   let frameworkPackage = null
@@ -4307,6 +4556,12 @@ export const activateFrameworkPackage = async (req, res, next) => {
       })
       if (!capturedPackage) {
         throw Object.assign(new Error(FRAMEWORK_PACKAGE_NOT_FOUND_MESSAGE), { code: 'NOT_FOUND', status: 404 })
+      }
+      if (capturedPackage.packageKey === AM02_PACKAGE_KEY) {
+        throw Object.assign(new Error('Restricted AM02 registration cannot be activated.'), {
+          code: 'RUNTIME_ACTIVATION_READINESS_BLOCKED',
+          details: { field: 'status', reason: 'AM02_REGISTRATION_ONLY' },
+        })
       }
       const packageStatusRequirement = buildFrameworkPackageActivationStatusRequirement(capturedPackage)
       if (packageStatusRequirement.status !== 'PASS') {

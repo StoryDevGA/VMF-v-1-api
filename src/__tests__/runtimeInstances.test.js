@@ -2730,6 +2730,7 @@ describe('Runtime Instance API', () => {
         expect(RuntimeInstance.findOne).toHaveBeenCalledWith({
           $and: [
             {
+              am02PreviewBinding: { $exists: false },
               $or: [
                 { _id: RUNTIME_INSTANCE_ID },
                 { runtimeInstanceKey: RUNTIME_INSTANCE_ID },
@@ -3288,6 +3289,29 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.prototype.save).not.toHaveBeenCalled()
   })
 
+  test.each([
+    ['rejects a reserved AM02 workspace', ' ss060-am02-6b1963219892d9eed39df54c ', 'AM02_WORKSPACE_REQUIRES_SCOPED_PROVISIONING'],
+    ['preserves an ordinary workspace ID', 'ss060-am02-narrative', 'PACKAGE_NOT_ACTIVE'],
+  ])('%s through the standard creation route', async (_description, workspaceId, reason) => {
+    FrameworkPackage.findById.mockResolvedValue(makeFrameworkPackage({ status: 'VALIDATED' }))
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const res = await request
+      .post('/api/v1/runtime-instances')
+      .set('Authorization', `Bearer ${token}`)
+      .send({
+        customerId: CUSTOMER_ID,
+        tenantId: TENANT_ID,
+        frameworkPackageId: FRAMEWORK_PACKAGE_ID,
+        workspaceId,
+        name: 'Runtime reservation test',
+      })
+
+    expect(res.status).toBe(422)
+    expect(res.body.error.details.reason).toBe(reason)
+    expect(RuntimeInstance.prototype.save).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
+  })
+
   test('rejects runtime creation for a non-active framework package', async () => {
     FrameworkPackage.findById.mockResolvedValue(makeFrameworkPackage({ status: 'VALIDATED' }))
     const token = await getAccessTokenForUser(makeCustomerAdmin())
@@ -3754,6 +3778,7 @@ describe('Runtime Instance API', () => {
         customerId: new mongoose.Types.ObjectId(CUSTOMER_ID),
         tenantId: new mongoose.Types.ObjectId(TENANT_ID),
         runtimeType: 'VALUE_NARRATIVE',
+        am02PreviewBinding: { $exists: false },
       } },
       { $project: Object.fromEntries([
         '_id', 'runtimeInstanceKey', 'customerId', 'tenantId', 'workspaceId', 'runtimeType',
@@ -3777,6 +3802,7 @@ describe('Runtime Instance API', () => {
       customerId: CUSTOMER_ID,
       tenantId: TENANT_ID,
       runtimeType: 'VALUE_NARRATIVE',
+      am02PreviewBinding: { $exists: false },
     })
     expect(RuntimeInstance.countDocuments).toHaveBeenCalledWith({
       customerId: CUSTOMER_ID,
@@ -3946,11 +3972,13 @@ describe('Runtime Instance API', () => {
     expect(pipeline[0]).toEqual({ $match: {
       customerId: new mongoose.Types.ObjectId(CUSTOMER_ID), tenantId: new mongoose.Types.ObjectId(TENANT_ID),
       runtimeType: 'VALUE_NARRATIVE', status: 'LOCKED', $or: search,
+      am02PreviewBinding: { $exists: false },
     } })
     expect(pipeline.map((stage) => Object.keys(stage)[0])).toEqual(['$match', '$project', '$sort', '$skip', '$limit'])
     expect(pipeline.slice(2)).toEqual([{ $sort: { updatedAt: -1, createdAt: -1 } }, { $skip: 5 }, { $limit: 5 }])
     expect(RuntimeInstance.countDocuments).toHaveBeenNthCalledWith(1, {
       customerId: CUSTOMER_ID, tenantId: TENANT_ID, runtimeType: 'VALUE_NARRATIVE', status: 'LOCKED', $or: search,
+      am02PreviewBinding: { $exists: false },
     })
     expect(RuntimeInstance.countDocuments).toHaveBeenNthCalledWith(2, {
       customerId: CUSTOMER_ID, tenantId: TENANT_ID, runtimeType: 'VALUE_NARRATIVE', status: 'ACTIVE',
@@ -4095,6 +4123,7 @@ describe('Runtime Instance API', () => {
 
     expect(res.status).toBe(200)
     expect(RuntimeInstance.findOne).toHaveBeenCalledWith({
+      am02PreviewBinding: { $exists: false },
       $or: [
         { _id: RUNTIME_INSTANCE_ID },
         { runtimeInstanceKey: RUNTIME_INSTANCE_ID },
@@ -4133,6 +4162,7 @@ describe('Runtime Instance API', () => {
     expect(RuntimeInstance.findOne).toHaveBeenCalledWith({
       $and: [
         {
+          am02PreviewBinding: { $exists: false },
           $or: [
             { _id: RUNTIME_INSTANCE_ID },
             { runtimeInstanceKey: RUNTIME_INSTANCE_ID },
@@ -4268,6 +4298,7 @@ describe('Runtime Instance API', () => {
         tenantId: TENANT_ID,
         runtimeInstanceKey: 'value-narrative-439111',
         controlledReplayIsolation: { $exists: false },
+        am02PreviewBinding: { $exists: false },
         updatedAt: new Date('2026-05-19T08:00:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -16309,6 +16340,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
         tenantId: TENANT_ID,
         runtimeInstanceKey: 'value-narrative-439111',
         controlledReplayIsolation: { $exists: false },
+        am02PreviewBinding: { $exists: false },
         updatedAt: new Date('2026-05-19T08:00:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -16441,6 +16473,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       RuntimeInstance.findOneAndUpdate = jest.fn(async (filter, update, options) => {
         expect(filter).toEqual({ _id: runtime._id, customerId: runtime.customerId, tenantId: runtime.tenantId,
           runtimeInstanceKey: runtime.runtimeInstanceKey, controlledReplayIsolation: { $exists: false },
+          am02PreviewBinding: { $exists: false },
           updatedAt: runtime.updatedAt, stateVersion: runtime.stateVersion })
         expect(options.session).toBe(session)
         order.push('cas')
@@ -16454,7 +16487,8 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       })
       replace(RuntimeInstance.collection, 'findOne', jest.fn(async (filter, options) => {
         expect(filter).toEqual({ _id: runtime._id, customerId: runtime.customerId,
-          tenantId: runtime.tenantId, runtimeInstanceKey: runtime.runtimeInstanceKey, stateVersion: newVersion })
+          tenantId: runtime.tenantId, runtimeInstanceKey: runtime.runtimeInstanceKey, stateVersion: newVersion,
+          am02PreviewBinding: { $exists: false } })
         expect(options).toEqual({ session, projection: { framework_state: 1 } })
         expect(order).toEqual(['cas'])
         order.push('raw')
@@ -16641,6 +16675,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       RuntimeInstance.findOneAndUpdate = jest.fn(async (filter, update, options) => {
         expect(filter).toEqual({ _id: runtime._id, customerId: runtime.customerId, tenantId: runtime.tenantId,
           runtimeInstanceKey: runtime.runtimeInstanceKey, controlledReplayIsolation: { $exists: false },
+          am02PreviewBinding: { $exists: false },
           updatedAt: runtime.updatedAt, stateVersion: runtime.stateVersion })
         expect(options.session).toBe(session)
         expect(update.$set.executionStatus).toBe(runtime.executionStatus)
@@ -16657,7 +16692,8 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       })
       replace(RuntimeInstance.collection, 'findOne', jest.fn(async (filter, options) => {
         expect(filter).toEqual({ _id: runtime._id, customerId: runtime.customerId,
-          tenantId: runtime.tenantId, runtimeInstanceKey: runtime.runtimeInstanceKey, stateVersion: newVersion })
+          tenantId: runtime.tenantId, runtimeInstanceKey: runtime.runtimeInstanceKey, stateVersion: newVersion,
+          am02PreviewBinding: { $exists: false } })
         expect(options).toEqual({ session, projection: { framework_state: 1 } })
         expect(order).toEqual(['cas'])
         order.push('raw')
@@ -16912,6 +16948,7 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
         tenantId: TENANT_ID,
         runtimeInstanceKey: 'value-narrative-439111',
         controlledReplayIsolation: { $exists: false },
+        am02PreviewBinding: { $exists: false },
         updatedAt: new Date('2026-05-19T08:00:00.000Z'),
         stateVersion: expect.any(String),
       },
@@ -19100,6 +19137,26 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     }))
     expect(res.body.data.blockers.map((blocker) => blocker.code)).not.toContain('REQUIRED_TRUTH_MISSING')
     expect(res.body.data.blockers.map((blocker) => blocker.code)).not.toContain('ACCEPTED_TRUTH_MISSING')
+  })
+
+  test('GRR execution API refuses the preview-only package before loading truth or Packs', async () => {
+    RuntimeInstance.findOne = jest.fn().mockReturnValue(buildLeanQuery(makeOutputLabReadyRuntime({
+      packageKey: 'ss060-am02-customer-website-story',
+    })))
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+
+    const res = await request
+      .post(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/governed-reasoning/executions`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ outputTypeKey: 'EXECUTIVE_BRIEF', workspaceType: 'OUTCOME' })
+
+    expect(res.status).toBe(409)
+    expect(res.body.error.details.reason).toBe('AM02_PREVIEW_PATH_REQUIRED')
+    expect(FrameworkPackage.findById).not.toHaveBeenCalled()
+    expect(KnowledgePackVersion.find).not.toHaveBeenCalled()
+    expect(GovernedReasoningExecution.prototype.save).not.toHaveBeenCalled()
+    expect(GovernedRuntimeArtifact.prototype.save).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
   })
 
   test('GRR execution API creates an audited governed artefact from Certified Truth and KIL binding metadata', async () => {
@@ -38181,7 +38238,7 @@ describe('post-lock pending submission mounted guards', () => {
       expect(response.status).toBe(503)
       expect(response.body.error.details.reason).toBe('TASK07_SELECTED_SCOPE_READ_FAILED')
       expect(RuntimeInstance.findOne).toHaveBeenCalledWith({ $and: [
-        { $or: [{ _id: RUNTIME_INSTANCE_ID }, { runtimeInstanceKey: RUNTIME_INSTANCE_ID }] },
+        { am02PreviewBinding: { $exists: false }, $or: [{ _id: RUNTIME_INSTANCE_ID }, { runtimeInstanceKey: RUNTIME_INSTANCE_ID }] },
         { customerId }, { tenantId: TENANT_ID },
       ] })
       expect(response.body).not.toHaveProperty('data')
@@ -38413,7 +38470,10 @@ describe('inherited review mounted security without listeners', () => {
       expect(filter.$and).toHaveLength(3)
       const [identity, customer, tenant] = filter.$and
       const id = String(identity.$or[0]._id)
-      expect(identity).toEqual({ $or: [{ _id: id }, { runtimeInstanceKey: id }] })
+      expect(identity).toEqual({
+        am02PreviewBinding: { $exists: false },
+        $or: [{ _id: id }, { runtimeInstanceKey: id }],
+      })
       expect(customer).toEqual({ customerId: CUSTOMER_ID })
       expect(tenant).toEqual({ tenantId: TENANT_ID })
       expect([RUNTIME_INSTANCE_ID, parentId, rootId]).toContain(id)
@@ -38474,7 +38534,7 @@ describe('inherited review mounted security without listeners', () => {
       expect({ response, ancestorCount: fixture.ancestorQueries.length }).toMatchObject({ ancestorCount: expect.any(Number), response: expect.objectContaining({ status: fault === 'valid' ? 200 : fault === 'rejected-ancestor' ? 503 : 404 }) })
       expect(fixture.ancestorQueries.length).toBeGreaterThan(0)
       for (const filter of fixture.ancestorQueries) expect(filter).toEqual({
-        $and: [{ $or: [{ _id: expect.any(String) }, { runtimeInstanceKey: expect.any(String) }] },
+        $and: [{ am02PreviewBinding: { $exists: false }, $or: [{ _id: expect.any(String) }, { runtimeInstanceKey: expect.any(String) }] },
           { customerId: CUSTOMER_ID }, { tenantId: TENANT_ID }],
       })
       if (fault === 'valid') {
@@ -38644,4 +38704,61 @@ describe('AM02 report storage mounted guards', () => {
     }))
     expect(acquisition.lookupAcquisitionRequest).not.toHaveBeenCalled()
   }))
+})
+
+describe('archived preview mounted request refusals', () => {
+  beforeEach(() => {
+    // Exercise the mounted limiter without connecting to a Redis server.
+    mockRedisClient.eval = jest.fn().mockResolvedValue([1, 60000])
+  })
+  const key = 'ss060-am02-6b1963219892d9eed39df54c'
+  const route = suffix => `/api/v1/runtime-instances/${key}/outcome-studio/am02-preview${suffix}`
+  test.each(['', '/synthesis', '/handoff'])('requires authentication for %s', async suffix => {
+    const response = await request.post(route(suffix)).send({ claims: ['Unsupported claim'] })
+    expect(response.status).toBe(401)
+    expect(response.body).not.toHaveProperty('data')
+  })
+  test.each(['', '/synthesis', '/handoff'])('rejects unsupported inputs before reading or writing %s', async suffix => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const cases = [
+      { body: { claims: ['Buyers are confused and conversion will improve.'] } },
+      { body: { evidenceIds: ['replacement'], approved: true, runProvider: true } },
+      { body: [] },
+      { body: 'unsupported plain text claim' },
+      { body: {}, query: { draft: 'replacement' } },
+      { body: {}, query: { customerId: [CUSTOMER_ID, OTHER_CUSTOMER_ID] } },
+    ]
+    for (const value of cases) {
+      RuntimeInstance.findOne.mockClear()
+      const response = await request.post(route(suffix)).query(value.query || {})
+        .set('Authorization', `Bearer ${token}`).send(value.body)
+      expect(response.status).toBe(422)
+      expect(response.body.error.code).toBe('VALIDATION_FAILED')
+      expect(response.body).not.toHaveProperty('data')
+      expect(RuntimeInstance.findOne).not.toHaveBeenCalled()
+      expect(OutcomeDraft.prototype.save).not.toHaveBeenCalled()
+      expect(OutcomeDraftIteration.prototype.save).not.toHaveBeenCalled()
+    }
+  })
+  test('accepts the empty request shape but refuses unavailable preview storage', async () => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const response = await request.post(route('/handoff')).set('Authorization', `Bearer ${token}`).send({})
+    expect(response.status).toBe(404)
+    expect(response.body).not.toHaveProperty('data')
+    expect(OutcomeDraft.prototype.save).not.toHaveBeenCalled()
+  })
+  test.each(['evidence', 'intelligence-graph/rebuild'])('ordinary %s excludes reserved preview records', async suffix => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    RuntimeInstance.findOne = jest.fn(filter => Promise.resolve(
+      filter.am02PreviewBinding?.$exists === false ? null : makeRuntimeInstanceDocument({ am02PreviewBinding: { contractVersion: 'am02-preview-runtime.v1' } }),
+    ))
+    const url = `/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/${suffix}`
+    const response = suffix === 'evidence'
+      ? await request.get(url).set('Authorization', `Bearer ${token}`)
+      : await request.post(url).set('Authorization', `Bearer ${token}`).send({ expectedUpdatedAt: '2026-05-19T08:05:00.000Z' })
+    expect(response.status).toBe(404)
+    expect(response.body).not.toHaveProperty('data')
+    expect(RuntimeInstance.findOne).toHaveBeenCalledWith(expect.objectContaining({ am02PreviewBinding: { $exists: false } }))
+    expect(RuntimeInstance.prototype.save).not.toHaveBeenCalled()
+  })
 })

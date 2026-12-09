@@ -146,6 +146,7 @@ export const recordSupplementalFindingReview = async args => {
     }
     const createdAt = new Date(Math.max(Date.now(), new Date(runtime.updatedAt).getTime() + 1)).toISOString()
     const guarded = await RuntimeInstance.collection.updateOne({ _id: runtime._id, customerId: runtime.customerId,
+      am02PreviewBinding: { $exists: false },
       tenantId: runtime.tenantId, stateVersion: basisPolicy.stateVersion, updatedAt: runtime.updatedAt, updatedBy: runtime.updatedBy,
       'framework_state.lifecycle.stage': 'PUBLISHED', 'framework_state.lock.locked': { $ne: true } },
     { $set: { updatedAt: new Date(createdAt), updatedBy: new mongoose.Types.ObjectId(args.actorUserId) } }, options(session))

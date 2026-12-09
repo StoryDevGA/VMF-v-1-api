@@ -100,6 +100,7 @@ export const importRuntimeProductAuthority = async args => {
     // The write lock survives restoration; no changed runtime is committed.
     const fenceAt = new Date(Math.max(Date.now(), new Date(runtime.updatedAt).getTime() + 1))
     const control = { _id: runtime._id, customerId: runtime.customerId,
+      am02PreviewBinding: { $exists: false },
       tenantId: runtime.tenantId, stateVersion: basisPolicy.stateVersion, updatedAt: runtime.updatedAt, updatedBy: runtime.updatedBy,
       'framework_state.lifecycle.stage': 'PUBLISHED', 'framework_state.lock.locked': { $ne: true } }
     const guarded = await RuntimeInstance.collection.updateOne(control, { $set: { updatedAt: fenceAt } }, options(session))
@@ -108,7 +109,7 @@ export const importRuntimeProductAuthority = async args => {
       { $set: { updatedAt: runtime.updatedAt } }, options(session))
     if (restored.modifiedCount !== 1) fail('PRODUCT_AUTHORITY_STALE', 'The runtime write fence could not be restored.')
     const current = await RuntimeInstance.collection.findOne({ _id: runtime._id,
-      customerId: runtime.customerId, tenantId: runtime.tenantId }, options(session))
+      customerId: runtime.customerId, tenantId: runtime.tenantId, am02PreviewBinding: { $exists: false } }, options(session))
     assertPublishedDispositionControl(current, null)
     if (basisHash(await inspectPublishedEvidenceBasis(current, session)) !== payload.expectedBasisHash)
       fail('PRODUCT_AUTHORITY_STALE', 'The authority basis changed at the write fence.')

@@ -49,7 +49,7 @@ import { getRuntimeStateSourceSummary, getRuntimeStateEvidenceInventory, getRunt
 import { validateContradictionHistoryQuery } from '../validators/contradictionHistory.validator.js'
 import { validateIntelligenceFindingQuery } from '../validators/intelligenceFinding.validator.js'
 import { validateAcquisitionCancellation, validateAcquisitionRunScope, validateAcquisitionRunParams, validateResearchConfigurationScope, validateResearchConfigurationSave } from '../validators/acquisitionRun.validator.js'
-import { validateReviewCompletionBody, validateReviewCompletionScope, validatePublishedDispositionBody,
+import { validateReviewCompletionBody, validateReviewCompletionScope, validateReviewCompletionReadQuery, validatePublishedDispositionBody,
   validateSupplementalFindingBody, validateRuntimeProductAuthorityBody, validateSnapshotRecoveryBody } from '../validators/reviewCompletion.validator.js'
 import { validateGraphNeighbourhoodQuery } from '../validators/graphNeighbourhood.validator.js'
 import { planRuntimeOutcomeRequest, confirmRuntimeOutcomeRequestPlan, retrieveRuntimeOutcomeRequestPlan } from '../controllers/runtimeInstance.controller.js'
@@ -243,7 +243,7 @@ router.get('/:runtimeInstanceId/post-lock-evidence/:submissionId/impact-decision
   validatePostLockSubmissionParams, validatePostLockImpactHistoryQuery, getRuntimePostLockImpactHistory)
 router.get('/:runtimeInstanceId/state/contradiction-history', validateRuntimeInstanceId, validateContradictionHistoryQuery, getRuntimeStateContradictionHistory)
 router.get('/:runtimeInstanceId/state/findings', validateRuntimeInstanceId, validateIntelligenceFindingQuery, getRuntimeStateFindings)
-router.get('/:runtimeInstanceId/review-completion', validateRuntimeInstanceId, validateReviewCompletionScope, readReviewCompletion)
+router.get('/:runtimeInstanceId/review-completion', validateRuntimeInstanceId, validateReviewCompletionReadQuery, readReviewCompletion)
 router.get('/:runtimeInstanceId/synthetic-outcome', validateRuntimeInstanceId, validateIsolatedSyntheticScope, inspectIsolatedSyntheticOutcomeEndpoint)
 router.post('/:runtimeInstanceId/synthetic-outcome/plan', vmfManagementRateLimit, validateRuntimeInstanceId, validateIsolatedSyntheticScope, validateIsolatedSyntheticPlan, planIsolatedSyntheticOutcomeEndpoint)
 router.post('/:runtimeInstanceId/synthetic-outcome/requests/:requestId/confirm', vmfManagementRateLimit, validateIsolatedSyntheticRequestParams, validateIsolatedSyntheticScope, validateIsolatedSyntheticConfirm, confirmIsolatedSyntheticOutcomePlanEndpoint)
@@ -412,6 +412,40 @@ router.use('/:runtimeInstanceId/outcome-studio', (req, _res, next) => {
   next()
 })
 router.get('/:runtimeInstanceId/outcome-studio', validateRuntimeOutcomeInstanceId, getRuntimeOutcomeStudio)
+const am02Preview = async (req, res, next) => {
+  try {
+    const invalidScope = Object.entries(req.query || {}).some(([key, value]) =>
+      !['customerId', 'tenantId'].includes(key) || typeof value !== 'string')
+    const hasPayload = Number(req.get('content-length') || 0) > 0 || Boolean(req.get('transfer-encoding'))
+    const invalidBody = req.method === 'POST' && (
+      (hasPayload && !req.is('application/json')) || (req.body !== undefined
+      && (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).length > 0)))
+    if (invalidScope || invalidBody) return res.status(422).json({ error: {
+      code: 'VALIDATION_FAILED', message: 'This preview accepts only the retained positioning evidence and existing workspace scope.',
+      details: { route: 'ESCALATE', reason: 'FIXED_ARCHIVED_PREVIEW_ONLY',
+        nextAction: 'Use the existing Working Drafts preview. Broader claims need separately qualified evidence and scope.' },
+    } })
+    const { readArchivedEvidencePreview, saveArchivedEvidencePreview } = await import('../services/archivedEvidencePreviewService.js')
+    const args = { runtimeInstanceId: req.params.runtimeInstanceId, synthesis: req.route.path.endsWith('/synthesis'),
+      handoff: req.route.path.endsWith('/handoff'),
+      scopes: req.scopes, actorUserId: req.context?.userId || req.userId }
+    const data = req.method === 'POST' ? await saveArchivedEvidencePreview(args, req) : await readArchivedEvidencePreview(args)
+    if (!data) return res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Preview workspace not found.' } })
+    return res.json({ data })
+  } catch (error) {
+    if (error.status === 409) return res.status(409).json({ error: {
+      code: 'PREVIEW_UNVERIFIABLE', message: 'The saved preview could not be verified against its retained evidence.',
+      details: { route: 'ESCALATE', nextAction: 'Ask your workspace administrator to check the archived receipt and saved draft bindings before retrying.' },
+    } })
+    return next(error)
+  }
+}
+router.get('/:runtimeInstanceId/outcome-studio/am02-preview', validateRuntimeOutcomeInstanceId, am02Preview)
+router.post('/:runtimeInstanceId/outcome-studio/am02-preview', vmfManagementRateLimit, validateRuntimeOutcomeInstanceId, am02Preview)
+router.get('/:runtimeInstanceId/outcome-studio/am02-preview/synthesis', validateRuntimeOutcomeInstanceId, am02Preview)
+router.post('/:runtimeInstanceId/outcome-studio/am02-preview/synthesis', vmfManagementRateLimit, validateRuntimeOutcomeInstanceId, am02Preview)
+router.get('/:runtimeInstanceId/outcome-studio/am02-preview/handoff', validateRuntimeOutcomeInstanceId, am02Preview)
+router.post('/:runtimeInstanceId/outcome-studio/am02-preview/handoff', vmfManagementRateLimit, validateRuntimeOutcomeInstanceId, am02Preview)
 router.post('/:runtimeInstanceId/outcome-studio/planning', vmfManagementRateLimit, validateRuntimeOutcomeInstanceId, validateOutcomePlanningBody, planRuntimeOutcomeRequest)
 router.post('/:runtimeInstanceId/outcome-studio/requests/:requestId/plans', vmfManagementRateLimit, validateOutcomePlanningRequestParams, validateOutcomePlanningConfirmation, confirmRuntimeOutcomeRequestPlan)
 router.get('/:runtimeInstanceId/outcome-studio/requests/:requestId/plans/:planId', validateOutcomePlanningRequestParams, retrieveRuntimeOutcomeRequestPlan)

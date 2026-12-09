@@ -1,5 +1,11 @@
 import mongoose from 'mongoose'
 import { validPostLockRevisionAdmission } from '../services/postLockSuccessorAdmissionContract.js'
+import {
+  AM02_PACKAGE_KEY,
+  AM02_PREVIEW_RUNTIME_CONTRACT,
+  hashAM02PreviewRuntime,
+  matchesAM02PreviewRuntimeScope,
+} from '../services/archivedEvidencePreviewContract.js'
 
 export const RUNTIME_INSTANCE_STATUSES = Object.freeze({
   DRAFT: 'DRAFT',
@@ -79,6 +85,11 @@ const frameworkStateSchema = new mongoose.Schema(
     intelligence_graph: {
       type: mongoose.Schema.Types.Mixed,
       default: () => ({}),
+    },
+    website_analysis: {
+      report_brief: {
+        outcome_studio_request_payload: { type: mongoose.Schema.Types.Mixed, default: undefined },
+      },
     },
   },
   { _id: false },
@@ -272,8 +283,19 @@ const runtimeRevisionSchema = new mongoose.Schema(
   { _id: false },
 )
 
+const am02PreviewBindingSchema = new mongoose.Schema({
+  contractVersion: { type: String, required: true, enum: [AM02_PREVIEW_RUNTIME_CONTRACT] },
+  manifestHash: { type: String, required: true, match: /^sha256:[a-f0-9]{64}$/ },
+  stateHash: { type: String, required: true, match: /^sha256:[a-f0-9]{64}$/ },
+}, { _id: false, strict: 'throw' })
+
+const requiresStandardRelease = function () {
+  return this.am02PreviewBinding === undefined
+}
+
 const runtimeInstanceSchema = new mongoose.Schema(
   {
+    am02PreviewBinding: { type: am02PreviewBindingSchema, immutable: true, default: undefined },
     controlledReplayIsolation: { type: createControlledReplayIsolationSchema(mongoose), default: undefined,
       set: value => value === undefined ? undefined : validateControlledReplayIsolation(value),
       validate: { validator: function (value) {
@@ -359,26 +381,26 @@ const runtimeInstanceSchema = new mongoose.Schema(
       type: String,
       trim: true,
       maxlength: 180,
-      required: true,
+      required: requiresStandardRelease,
       index: true,
     },
     activationId: {
       type: String,
       trim: true,
       maxlength: 180,
-      required: true,
+      required: requiresStandardRelease,
       index: true,
     },
     deploymentId: {
       type: String,
       trim: true,
       maxlength: 180,
-      required: true,
+      required: requiresStandardRelease,
       index: true,
     },
     evidence: {
       type: runtimeEvidenceSchema,
-      required: true,
+      required: requiresStandardRelease,
     },
     revision: {
       type: runtimeRevisionSchema,
@@ -536,6 +558,26 @@ runtimeInstanceSchema.index(
 )
 
 runtimeInstanceSchema.pre('validate', function normalizeRuntimeInstance(next) {
+  if (this.packageKey === AM02_PACKAGE_KEY || this.am02PreviewBinding !== undefined) {
+    if (!this.am02PreviewBinding || !matchesAM02PreviewRuntimeScope(this)
+      || this.status !== RUNTIME_INSTANCE_STATUSES.DRAFT
+      || this.executionStatus !== RUNTIME_EXECUTION_STATUSES.BLOCKED
+      || this.runtimeType !== RUNTIME_TYPES.VALUE_NARRATIVE
+      || this.runtimeMode !== RUNTIME_MODES.INTERACTIVE
+      || this.revision?.revisionNumber !== 1
+      || this.revision?.parentRuntimeId || this.revision?.rootRuntimeId
+      || this.runtimeCapacitySlot != null || this.anchors?.length
+      || this.dependencyLockId !== undefined || this.activationId !== undefined
+      || this.deploymentId !== undefined || this.evidence !== undefined
+      || this.lockedAt || this.lockedBy || this.lockedEvidenceSnapshot
+      || this.releaseBindingHistory?.length || this.controlledReplayIsolation !== undefined
+      || this.framework_state?.lifecycle?.stage !== 'DRAFT'
+      || !/^rsv2:[a-f0-9-]{36}$/.test(this.stateVersion || '')
+      || this.am02PreviewBinding.stateHash !== hashAM02PreviewRuntime(this)) {
+      this.invalidate('am02PreviewBinding', 'Invalid preview-only AM02 Runtime binding.')
+    }
+  }
+
   if (this.isNew || this.isModified('runtimeInstanceKey')) {
     this.runtimeInstanceKey = String(this.runtimeInstanceKey || '').trim().toLowerCase()
   }

@@ -11,7 +11,7 @@ import { Customer, Tenant, LicenseLevel, Role } from '../models/index.js'
 import { getReviewCompletion, completeReview } from '../services/reviewCompletionService.js'
 import { readReviewCompletion } from '../controllers/reviewCompletion.controller.js'
 import { validateRuntimeInstanceId } from '../validators/runtimeInstance.validator.js'
-import { validateReviewCompletionScope } from '../validators/reviewCompletion.validator.js'
+import { validateReviewCompletionReadQuery } from '../validators/reviewCompletion.validator.js'
 
 let replica
 const ids = Object.fromEntries(['customerId', 'tenantId', 'runtimeInstanceId', 'actorUserId'].map(key => [key, new mongoose.Types.ObjectId()]))
@@ -57,7 +57,7 @@ const seed = async (count = 160, pending = 1) => {
 const mounted = args => {
   const app = express()
   app.use((req, _res, next) => { req.scopes = args.scopes; req.userId = args.actorUserId; req.requestId = 'ss042-isolated-native-review'; next() })
-  app.get('/:runtimeInstanceId/review-completion', validateRuntimeInstanceId, validateReviewCompletionScope, readReviewCompletion)
+  app.get('/:runtimeInstanceId/review-completion', validateRuntimeInstanceId, validateReviewCompletionReadQuery, readReviewCompletion)
   app.use((_error, _req, res, _next) => res.status(503).json({ error: { code: 'SERVICE_UNAVAILABLE' } }))
   return app
 }
@@ -165,4 +165,41 @@ test.each(['commitTransaction', 'abortTransaction'])('native %s failure cannot r
     data: { failCommands: failedCommand === 'abortTransaction' ? ['find', 'abortTransaction'] : ['commitTransaction'], errorCode: 2 } })
   const result = await request(mounted(args)).get(path).query(scopeQuery)
   expect(result.status).toBe(503); expect(result.body.data).toBeUndefined()
+})
+
+
+test('mounted exact Review read verifies archived membership, preserves STALE and writes nothing', async () => {
+  const args = await seed(2, 0)
+  const app = mounted(args)
+  const basis = await getReviewCompletion(args)
+  const completed = await completeReview({ ...args, payload: {
+    requestKey: randomUUID(), expectedPopulationHash: basis.population.hash,
+    rationale: 'Complete the isolated exact historical receipt population.', confirm: true,
+  } })
+  const receiptId = completed.receipt.receiptId
+  await collection(collections[0]).updateOne({ evidenceObjectId: 'e0000' }, { $set: { reviewStatus: 'PENDING' } })
+  await RuntimeInstance.collection.updateOne({}, { $set: { 'framework_state.evidence_pack.evidenceObjects.0.reviewStatus': 'PENDING' } })
+  const commands = []
+  const client = mongoose.connection.getClient()
+  const listener = event => commands.push(event.commandName)
+  client.on('commandStarted', listener)
+  let exact
+  try { exact = await request(app).get(path).query({ ...scopeQuery, receiptId }) }
+  finally { client.off('commandStarted', listener) }
+  expect(exact.status).toBe(200)
+  expect(exact.body.data.receipt).toMatchObject({ receiptId, currency: 'STALE', membershipStatus: 'VERIFIED' })
+  expect(commands.some(name => ['insert', 'update', 'delete', 'findAndModify'].includes(name))).toBe(false)
+
+  const missing = await request(app).get(path).query({ ...scopeQuery, receiptId: randomUUID() })
+  expect(missing.status).toBe(404)
+  const invalid = await request(app).get(path).query({ ...scopeQuery, receiptId: ['invalid', receiptId] })
+  expect(invalid.status).toBe(422)
+  await RuntimeReviewCompletion.collection.updateOne({ receiptId }, { $set: { tenantId: new mongoose.Types.ObjectId() } })
+  const unrelated = await request(app).get(path).query({ ...scopeQuery, receiptId })
+  expect(unrelated.status).toBe(missing.status)
+  expect(unrelated.body.error.code).toBe(missing.body.error.code)
+  await RuntimeReviewCompletion.collection.updateOne({ receiptId }, { $set: { tenantId: ids.tenantId } })
+  await AuditLog.collection.updateOne({ _id: new mongoose.Types.ObjectId(completed.receipt.auditId) }, { $set: { signature: 'tampered' } })
+  const tampered = await request(app).get(path).query({ ...scopeQuery, receiptId })
+  expect(tampered.status).toBe(503)
 })

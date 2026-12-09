@@ -28,6 +28,7 @@ import {
   getFrameworkPackageIntegrity,
   getFrameworkPackageLatestCheckpoint,
   listFrameworkPackages,
+  provisionAM02PreviewRuntime,
   runFrameworkPackageCheckpointEndpoint,
   updateFrameworkPackage,
   updateFrameworkPackageSafeMetadata,
@@ -75,5 +76,6 @@ router.patch(
 )
 router.post('/:packageId/validate', validateFrameworkPackageId, validateFrameworkPackage)
 router.post('/:packageId/activate', validateFrameworkPackageId, activateFrameworkPackage)
+router.post('/:packageId/am02-preview-runtime', validateFrameworkPackageId, provisionAM02PreviewRuntime)
 
 export default router

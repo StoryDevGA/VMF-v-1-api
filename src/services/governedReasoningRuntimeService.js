@@ -1864,16 +1864,16 @@ export const createGovernedReasoningExecution = async ({
         permission: 'VMF_UPDATE',
       })
   let syntheticClassification = null
-  if (isControlledSyntheticOutcomeRuntime(runtimeInstance) && typeof deps.resolveRuntimeInstance === 'function') {
-    await attachNativeControlledReplayIsolation(runtimeInstance)
-  }
-  assertNoControlledReplayIsolation(runtimeInstance)
   if (isControlledSyntheticOutcomeRuntime(runtimeInstance)) {
+    if (typeof deps.resolveRuntimeInstance === 'function') await attachNativeControlledReplayIsolation(runtimeInstance)
+    assertNoControlledReplayIsolation(runtimeInstance)
     if (typeof deps.authorizeRuntime !== 'function') assertNormalOutcomeRuntime(runtimeInstance)
     syntheticClassification = await deps.authorizeRuntime(runtimeInstance)
     if (syntheticClassification?.classification !== 'NON_AUTHORITATIVE_SYNTHETIC_DEV_TEST'
       || syntheticClassification.authoritative !== false || !syntheticClassification.runEventId
       || !/^[a-f0-9]{64}$/.test(syntheticClassification.runBodyHash || '')) assertNormalOutcomeRuntime(runtimeInstance)
+  } else {
+    assertNormalOutcomeRuntime(runtimeInstance)
   }
   let frameworkPackage
   let truthContext

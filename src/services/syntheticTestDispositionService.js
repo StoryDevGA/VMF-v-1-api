@@ -127,6 +127,7 @@ export const recordSyntheticTestDisposition = async args => {
     // Real write-and-restore fence: acquire the runtime lock without committing any runtime metadata change.
     const fenceAt = new Date(Math.max(Date.now(), new Date(runtime.updatedAt).getTime() + 1))
     const control = { _id: runtime._id, customerId: runtime.customerId, tenantId: runtime.tenantId, stateVersion: basisPolicy.stateVersion,
+      am02PreviewBinding: { $exists: false },
       updatedAt: runtime.updatedAt, updatedBy: runtime.updatedBy,
       'framework_state.lifecycle.stage': 'PUBLISHED', 'framework_state.lock.locked': { $ne: true } }
     if ((await RuntimeInstance.collection.updateOne(control, { $set: { updatedAt: fenceAt } }, options(session))).modifiedCount !== 1)
@@ -135,7 +136,7 @@ export const recordSyntheticTestDisposition = async args => {
       { $set: { updatedAt: runtime.updatedAt } }, options(session))).modifiedCount !== 1)
       fail('SYNTHETIC_TEST_STALE', 'The test receipt write fence could not be restored.')
     const current = await RuntimeInstance.collection.findOne({ _id: runtime._id,
-      customerId: runtime.customerId, tenantId: runtime.tenantId }, options(session))
+      customerId: runtime.customerId, tenantId: runtime.tenantId, am02PreviewBinding: { $exists: false } }, options(session))
     if (expectedHash(await inspectBasis(current, session), await authorityFor(session)) !== payload.expectedBasisHash)
       fail('SYNTHETIC_TEST_STALE', 'The native basis changed at the receipt write fence.')
     const receiptId = randomUUID(), createdAt = new Date().toISOString()

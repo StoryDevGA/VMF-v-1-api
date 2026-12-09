@@ -143,6 +143,20 @@ describe('native stopped-worker recovery owner (offline dependencies, not real p
     await expect(recoverStoppedAcquisitionRun({ ...args, dryRun: true })).resolves.toMatchObject({ status: 'RECOVERY_DRY_RUN_PASS' })
     expect(auditService.log).not.toHaveBeenCalled(); expect(RuntimeAcquisitionRun.collection.updateOne).not.toHaveBeenCalled()
   })
+  test('stopped acquisition recovery cannot rehydrate an AM02 Preview Runtime', async () => {
+    state.root.am02PreviewBinding = { contractVersion: 'am02-preview-runtime.v1' }
+    RuntimeInstance.collection.findOne.mockImplementation(async filter => {
+      expect(filter.am02PreviewBinding).toEqual({ $exists: false })
+      return null
+    })
+    await expect(recoverStoppedAcquisitionRun(args)).rejects.toMatchObject({
+      status: 409,
+      details: { reason: 'ACQUISITION_RUN_STALE' },
+    })
+    expect(RuntimeInstance.collection.updateOne).not.toHaveBeenCalled()
+    expect(RuntimeAcquisitionRun.collection.updateOne).not.toHaveBeenCalled()
+    expect(auditService.log).not.toHaveBeenCalled()
+  })
   test.each(['v2', 'v3'])('%s reaches its explicit recovery refusal before witness processing or mutation', async version => {
     state.row.contractVersion = `public-research-run.${version}`
     const before = { row: JSON.stringify(state.row), auditCount: state.audits.size }
