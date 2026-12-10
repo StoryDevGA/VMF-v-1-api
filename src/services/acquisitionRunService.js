@@ -36,6 +36,7 @@ import AuditLog from '../models/AuditLog.js'
 import auditService from './auditService.js'
 import { normalizeDiscoveryInputs, planDiscoveryAcquisition } from './runtimeStateMutationService.js'
 import { decodeDocumentBuffer, normalizeDocumentFileName } from './discoveryIntelligenceService.js'
+import { stagedDocumentDigest } from './documentUploadStagingService.js'
 import { getRuntimeInstance, assertRuntimePermission } from './runtimeInstanceService.js'
 import { isRuntimeLocked, isRuntimeLifecycleTruthImmutable } from './runtimeActionPolicyService.js'
 import { requireCanonicalRuntimeStateVersion } from './runtimeStateVersionService.js'
@@ -62,7 +63,7 @@ const validatePersistedPublicResearch = (row, validate) => {
 }
 const scopeFor = runtime => Object.fromEntries(['customerId', 'tenantId'].map(key => [key, new mongoose.Types.ObjectId(runtime[key])])
   .concat([['runtimeInstanceId', new mongoose.Types.ObjectId(runtime._id || runtime.id)]]))
-const documentHash = input => createHash('sha256').update(decodeDocumentBuffer(input)).digest('hex')
+const documentHash = input => stagedDocumentDigest(input) ?? createHash('sha256').update(decodeDocumentBuffer(input)).digest('hex')
 const queryBudget = deadline => {
   const remaining = deadline - Date.now()
   if (remaining <= 0) fail('ACQUISITION_READ_DEADLINE', 'Acquisition history could not be verified in time. Refresh.', 503)

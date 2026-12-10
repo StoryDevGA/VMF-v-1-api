@@ -80,6 +80,13 @@ export const readCustomerResearchDeclaration = input => {
   return customerResearchDeclarationSchema.parse(declaration)
 }
 
+const hasReportFileInput = file => {
+  if (!file || Object.hasOwn(file, 'textContent')) return false
+  if (Object.hasOwn(file, 'uploadId')) return /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(file.uploadId)
+    && !Object.hasOwn(file, 'contentBase64') && file.assetType === 'CUSTOMER_DOCUMENT' && Number.isSafeInteger(file.sizeBytes) && file.sizeBytes > 0
+  return typeof file.contentBase64 === 'string' && file.contentBase64.length > 0
+}
+
 // Explicit report intake, never a research/provider dispatch or citation crawl.
 export const validateCustomerReportSubmission = payload => {
   if (payload?.customerSuppliedResearch === undefined) {
@@ -93,7 +100,7 @@ export const validateCustomerReportSubmission = payload => {
     if (!z.string().uuid().safeParse(payload.requestKey).success || payload.acquisitionProfile !== 'STANDARD'
       || (url ? payload.documentSources !== undefined : !Array.isArray(payload.documentSources) || payload.documentSources.length !== 1
       || !file || !/\.(txt|docx|pdf|pptx)$/i.test(file.fileName || '')
-      || typeof file.contentBase64 !== 'string' || !file.contentBase64.length || Object.hasOwn(file, 'textContent'))
+      || !hasReportFileInput(file))
       || ['publicResearch', 'controlledReplay', 'providerFreeSearch', 'researchConfiguration'].some(key => Object.hasOwn(payload, key))) {
       throw customerSuppliedResearchError()
     }

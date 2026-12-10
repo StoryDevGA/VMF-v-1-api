@@ -71,6 +71,7 @@ import {
   assertDiscoveryEvidenceAcceptable,
   assertRuntimeEvidencePackWritable,
   buildDiscoveryEvidencePack,
+  withRuntimeDocumentUploads,
 } from './runtimeStateMutationService.js'
 import {
   buildRuntimeIntelligenceGraphAuditSummary,
@@ -1884,7 +1885,10 @@ const retiredResearchExecution = () => buildActionError({ status: 409, code: 'CO
   message: 'This earlier research execution path is retired. Use direct web research or inspect its saved Run.',
   reason: 'RESEARCH_EXECUTION_RETIRED' })
 
-export const executeRuntimeAction = async ({
+export const executeRuntimeAction = (args = {}) => withRuntimeDocumentUploads(args,
+  DISCOVERY_BUILD_ACTIONS.has(normalizeRuntimeActionToken(args.actionKey)) ? 'context' : undefined, executeRuntimeActionCommand)
+
+const executeRuntimeActionCommand = async ({
   actionKey,
   actorUserId,
   auditRequest,

@@ -73,7 +73,7 @@ const corsOptions = {
   origin: env.corsOrigins,
   credentials: false,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'API-Version', 'X-Step-Up-Token'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-ID', 'API-Version', 'X-Step-Up-Token', 'X-Document-Metadata'],
   maxAge: 600,
 }
 

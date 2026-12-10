@@ -2077,6 +2077,22 @@ const getAccessTokenForUser = async (user) => {
   return tokens.accessToken
 }
 
+const stagePptxDocument = async ({ token, bytes, fileName, purpose, sectionKey }) => {
+  const mimeType = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  const target = { customerId: CUSTOMER_ID, tenantId: TENANT_ID, purpose }
+  if (sectionKey) target.sectionKey = sectionKey
+  const staged = await request.post(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/document-uploads`)
+    .query(target)
+    .set('Authorization', `Bearer ${token}`)
+    .set('X-Document-Metadata', encodeURIComponent(JSON.stringify({ fileName, mimeType })))
+    .type('application/octet-stream')
+    .send(bytes)
+  expect(staged.status).toBe(201)
+  expect(staged.body.data).toMatchObject({ fileName, mimeType, sizeBytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') })
+  const { uploadId, sizeBytes } = staged.body.data
+  return { uploadId, fileName, mimeType, sizeBytes, assetType: 'CUSTOMER_DOCUMENT' }
+}
+
 const withDefaultRuntimeStateScope = (requestClient) => {
   const scopedPathPattern = /\/runtime-instances\/[^/]+\/(?:renderer(?:$|\/)|actions\/|outcome-studio(?!\/commercial-strategy-decision-paper\/readiness)(?:$|\/))/
   const methods = ['get', 'post', 'patch', 'put', 'delete']
@@ -6051,6 +6067,7 @@ describe('Runtime Instance API', () => {
     })
     expect(pptxBuffer.length).toBeGreaterThan(2_500_000)
     expect(pptxBuffer.length).toBeLessThan(40_000_000)
+    const document = await stagePptxDocument({ token, bytes: pptxBuffer, fileName: 'customer-strategy.pptx', purpose: 'context' })
 
     const res = await request
       .patch(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/discovery-inputs`)
@@ -6063,15 +6080,7 @@ describe('Runtime Instance API', () => {
           marketRegion: 'UK enterprise',
           targetOffer: 'Managed proposal platform',
         },
-        documentSources: [
-          {
-            fileName: 'customer-strategy.pptx',
-            mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-            assetType: 'CUSTOMER_DOCUMENT',
-            sizeBytes: pptxBuffer.length,
-            contentBase64: pptxBuffer.toString('base64'),
-          },
-        ],
+        documentSources: [document],
         expectedUpdatedAt: '2026-05-19T08:00:00.000Z',
       })
 
@@ -8853,6 +8862,9 @@ describe('Runtime Instance API', () => {
     })
     expect(pptxBuffer.length).toBeGreaterThan(2_500_000)
     expect(pptxBuffer.length).toBeLessThan(40_000_000)
+    const document = await stagePptxDocument({
+      token, bytes: pptxBuffer, fileName: 'value-drivers-support.pptx', purpose: 'section', sectionKey: 'value_drivers',
+    })
 
     const res = await request
       .patch(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/section-evidence`)
@@ -8861,15 +8873,7 @@ describe('Runtime Instance API', () => {
         runtimePath: 'framework_state.sections.value_drivers',
         sectionKey: 'value_drivers',
         expectedUpdatedAt: '2026-05-19T08:01:00.000Z',
-        documentSources: [
-          {
-            fileName: 'value-drivers-support.pptx',
-            mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-            assetType: 'SECTION_SUPPORTING_FILE',
-            sizeBytes: pptxBuffer.length,
-            contentBase64: pptxBuffer.toString('base64'),
-          },
-        ],
+        documentSources: [document],
       })
 
     expect(res.status).toBe(200)

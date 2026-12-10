@@ -13,7 +13,7 @@ import { resolveOriginalFixturePolicy, resolveCustomerOriginalPolicy } from '../
 import { projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
 import { readAcquiredWebsiteOriginal, readAcquiredDocumentOriginal, ordinaryWebsiteCaptureText, readCustomerReportCitations } from './discoveryIntelligenceService.js'
 import { assertOriginalContentReference, originalByteHash, originalHash, originalIdentity, originalSourceLocator,
-  decodeOriginalInput, originalError, requireOriginal, ORIGINAL_CHUNK_BYTES } from './evidenceOriginalContentContract.js'
+  decodeOriginalInput, originalError, requireOriginal, ORIGINAL_CHUNK_BYTES, ORIGINAL_MAX_BYTES } from './evidenceOriginalContentContract.js'
 
 const options = { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, timeoutMS: 12000, maxCommitTimeMS: 2000 }
 const oid = value => new mongoose.Types.ObjectId(value)
@@ -204,14 +204,18 @@ export const captureAcquiredWebsiteOriginalContent = args => {
 export const captureAcquiredDocumentOriginalContent = args => {
   const original = readAcquiredDocumentOriginal(args.acquisition)
   requireOriginal(args.sourceId === original.binding.sourceId, 'ACQUISITION_BINDING_INVALID')
-  return captureEvidenceOriginalContent({ ...args, acquiredDocumentBinding: original.binding,
-    payload: { ...args.payload, input: { kind: original.binding.customerSuppliedResearch?.delivery ? 'PUBLIC_URL' : 'UPLOADED_FILE',
-      contentBase64: original.bytes.toString('base64') } } })
+  requireOriginal(original.bytes.length > 0 && original.bytes.length <= ORIGINAL_MAX_BYTES, 'SIZE_INVALID', 422)
+  return persistEvidenceOriginal({ ...args, acquiredDocumentBinding: original.binding }, {
+    inputKind: original.binding.customerSuppliedResearch?.delivery ? 'PUBLIC_URL' : 'UPLOADED_FILE',
+    bytes: original.bytes, byteLength: original.bytes.length, byteHash: original.binding.contentHash, parent: null,
+  })
 }
 
-export const captureEvidenceOriginalContent = args => guarded(args, async () => {
+export const captureEvidenceOriginalContent = args => persistEvidenceOriginal(args)
+
+const persistEvidenceOriginal = (args, acquiredInput) => guarded(args, async () => {
   await requireOriginalContentIndexes()
-  const input = decodeOriginalInput(args.payload.input), runtime = await load(args, null, 'VMF_UPDATE')
+  const input = acquiredInput ?? decodeOriginalInput(args.payload.input), runtime = await load(args, null, 'VMF_UPDATE')
   const source = sourceFor(runtime, args.sourceId), binding = bindingFor(runtime, source)
   assertAcquiredSource(source, args.acquiredDocumentBinding ?? args.acquiredWebsiteBinding, args.acquiredDocumentBinding ? 'UPLOADED_DOCUMENT' : 'WEBSITE')
   const requestHash = originalHash({ actorUserId: String(args.actorUserId), sourceId: args.sourceId, requestKey: args.payload.requestKey,

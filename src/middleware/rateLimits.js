@@ -21,6 +21,7 @@
 
 import rateLimit from 'express-rate-limit'
 import env from '../config/env.js'
+import { documentUploadPolicy } from '../config/documentUploadPolicy.js'
 import { createRateLimitStore } from '../services/rateLimitStore.js'
 
 /* ------------------------------------------------------------------ */
@@ -99,19 +100,22 @@ export const authHourlyRateLimit = rateLimit({
 })
 
 /* ------------------------------------------------------------------ */
-/*  User management — per-admin, per-minute                           */
+/*  Document commands and transfers — per user and IP, per minute     */
 /* ------------------------------------------------------------------ */
 
-export const documentIngestionRateLimit = rateLimit({
-  store: createRateLimitStore('documentIngestionRateLimit'),
+const documentCommandsPerMinute = 10
+const documentLimiter = (storeName, limit) => rateLimit({
+  store: createRateLimitStore(storeName),
   windowMs: 60 * 1000,
-  limit: 10,
+  limit,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
   handler: standardHandler,
   keyGenerator: (req) => `document-ingestion:${req.context?.userId || req.userId}:${req.ip}`,
   skip: () => env.nodeEnv === 'test',
 })
+export const documentIngestionRateLimit = documentLimiter('documentIngestionRateLimit', documentCommandsPerMinute)
+export const documentUploadRateLimit = documentLimiter('documentUploadRateLimit', documentCommandsPerMinute * documentUploadPolicy.maxFiles)
 
 export const knowledgePackImportRateLimit = rateLimit({
   store: createRateLimitStore('knowledgePackImportRateLimit'),

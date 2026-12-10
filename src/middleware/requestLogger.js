@@ -16,6 +16,7 @@ const REDACTED_HEADER_VALUE = '[REDACTED]'
 const SENSITIVE_REQUEST_HEADER_NAMES = new Set([
   'authorization',
   'x-step-up-token',
+  'x-document-metadata',
 ])
 
 const stripUrlQuery = (value) => typeof value === 'string' ? value.split(/[?#]/, 1)[0] : value

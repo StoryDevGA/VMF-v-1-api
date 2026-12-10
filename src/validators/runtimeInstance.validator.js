@@ -7,6 +7,7 @@ import { postLockImpactRequestSchema, postLockImpactHistoryQuerySchema } from '.
 import { postLockAdmissionRequestSchema } from '../services/postLockSuccessorAdmissionContract.js'
 import { sourceVerificationFactsSchema } from '../services/sourceVerificationContext.js'
 import { acquisitionRequestKeySchema } from './acquisitionRun.validator.js'
+import { documentUploadPolicy, documentUploadFileLimit } from '../config/documentUploadPolicy.js'
 import { controlledReplaySelectorSchema } from '../services/controlledReplayContract.js'
 import {
   DISCOVERY_ACQUISITION_PROFILE_ERROR_MESSAGE,
@@ -45,8 +46,6 @@ export const validatePostLockEvidenceListQuery = (req, res, next) => {
 }
 
 const objectIdRegex = /^[a-f\d]{24}$/i
-const DOCUMENT_MAX_FILE_BYTES = 2_500_000
-const PPTX_DOCUMENT_MAX_FILE_BYTES = 40_000_000
 const DOCUMENT_MAX_CONTENT_BASE64_CHARACTERS = 4_000_000
 const PPTX_DOCUMENT_MAX_CONTENT_BASE64_CHARACTERS = 54_000_000
 const PPTX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
@@ -62,32 +61,29 @@ const isPptxDocumentSource = (documentSource = {}) => {
   return mimeType === PPTX_MIME_TYPE || getDocumentSourceExtension(documentSource?.fileName) === '.pptx'
 }
 
-const getDocumentSourceMaxFileBytes = (documentSource = {}) =>
-  isPptxDocumentSource(documentSource) ? PPTX_DOCUMENT_MAX_FILE_BYTES : DOCUMENT_MAX_FILE_BYTES
-
 const getDocumentSourceMaxContentBase64Characters = (documentSource = {}) =>
   isPptxDocumentSource(documentSource)
     ? PPTX_DOCUMENT_MAX_CONTENT_BASE64_CHARACTERS
     : DOCUMENT_MAX_CONTENT_BASE64_CHARACTERS
 
 const validateDocumentSourcePayload = (data, ctx) => {
+  if (data.uploadId !== undefined) {
+    const maxFileBytes = documentUploadFileLimit(isPptxDocumentSource(data))
+    if (data.sizeBytes > maxFileBytes) ctx.addIssue({
+      code: z.ZodIssueCode.custom, path: ['sizeBytes'], message: `sizeBytes must be ${maxFileBytes} bytes or fewer`,
+    })
+    if (data.contentBase64 !== undefined || data.textContent !== undefined || !data.sizeBytes || data.assetType !== 'CUSTOMER_DOCUMENT') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['uploadId'],
+        message: 'A staged document requires its file metadata and cannot include inline content.' })
+    }
+    return
+  }
   if (!data.contentBase64 && !data.textContent) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['contentBase64'],
       message: 'contentBase64 or textContent is required',
     })
-  }
-
-  if (data.sizeBytes !== undefined) {
-    const maxFileBytes = getDocumentSourceMaxFileBytes(data)
-    if (data.sizeBytes > maxFileBytes) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['sizeBytes'],
-        message: `sizeBytes must be ${maxFileBytes} bytes or fewer`,
-      })
-    }
   }
 
   if (data.contentBase64 !== undefined) {
@@ -453,57 +449,8 @@ const discoveryAcquisitionProfileSchema = z
       .optional(),
   )
 
-const updateDiscoveryInputsSchema = z.object({
-  customerReportUrl: customerReportUrlSchema.optional(),
-  customerSuppliedResearch: customerSuppliedResearchInputSchema.optional(),
-  requestKey: acquisitionRequestKeySchema.optional(),
-  predecessorRunId: acquisitionRequestKeySchema.optional(),
-  inputs: discoveryInputsSchema,
-  acquisitionProfile: discoveryAcquisitionProfileSchema,
-  documentSources: z.array(z.object({
-    fileName: z
-      .string({ required_error: 'fileName is required' })
-      .trim()
-      .min(1, 'fileName is required')
-      .max(255, 'fileName must be 255 characters or fewer'),
-    mimeType: z
-      .string()
-      .trim()
-      .max(120, 'mimeType must be 120 characters or fewer')
-      .optional()
-      .default(''),
-    assetType: z
-      .string()
-      .trim()
-      .max(80, 'assetType must be 80 characters or fewer')
-      .optional()
-      .default('CUSTOMER_DOCUMENT'),
-    sizeBytes: z
-      .number()
-      .int()
-      .min(1, 'sizeBytes must be at least 1')
-      .optional(),
-    contentBase64: z
-      .string()
-      .trim()
-      .optional(),
-    textContent: z
-      .string()
-      .trim()
-      .max(80000, 'textContent must be 80000 characters or fewer')
-      .optional(),
-  }).strict().superRefine(validateDocumentSourcePayload)).max(5, 'documentSources must contain 5 documents or fewer').optional(),
-  expectedUpdatedAt: expectedUpdatedAtSchema,
-}).strict().superRefine((value, context) => {
-  if (value.customerReportUrl !== undefined && value.customerSuppliedResearch === undefined) {
-    context.addIssue({ code: z.ZodIssueCode.custom, path: ['customerReportUrl'], message: 'A report URL requires customer-supplied research declarations.' })
-  }
-  try { validateCustomerReportSubmission(value) }
-  catch { context.addIssue({ code: z.ZodIssueCode.custom, path: ['customerSuppliedResearch'],
-    message: 'Supply one supported report file or direct HTTPS report URL with its declared provenance using Standard acquisition.' }) }
-})
-
-const sectionEvidenceDocumentSourceSchema = z.object({
+const documentSourceSchema = defaultAssetType => z.object({
+  uploadId: acquisitionRequestKeySchema.optional(),
   fileName: z
     .string({ required_error: 'fileName is required' })
     .trim()
@@ -520,7 +467,7 @@ const sectionEvidenceDocumentSourceSchema = z.object({
     .trim()
     .max(80, 'assetType must be 80 characters or fewer')
     .optional()
-    .default('SECTION_SUPPORTING_FILE'),
+    .default(defaultAssetType),
   sizeBytes: z
     .number()
     .int()
@@ -536,6 +483,27 @@ const sectionEvidenceDocumentSourceSchema = z.object({
     .max(80000, 'textContent must be 80000 characters or fewer')
     .optional(),
 }).strict().superRefine(validateDocumentSourcePayload)
+
+const contextDocumentSourcesSchema = z.array(documentSourceSchema('CUSTOMER_DOCUMENT'))
+  .max(documentUploadPolicy.maxFiles, 'documentSources must contain 5 documents or fewer').optional()
+
+const updateDiscoveryInputsSchema = z.object({
+  customerReportUrl: customerReportUrlSchema.optional(),
+  customerSuppliedResearch: customerSuppliedResearchInputSchema.optional(),
+  requestKey: acquisitionRequestKeySchema.optional(),
+  predecessorRunId: acquisitionRequestKeySchema.optional(),
+  inputs: discoveryInputsSchema,
+  acquisitionProfile: discoveryAcquisitionProfileSchema,
+  documentSources: contextDocumentSourcesSchema,
+  expectedUpdatedAt: expectedUpdatedAtSchema,
+}).strict().superRefine((value, context) => {
+  if (value.customerReportUrl !== undefined && value.customerSuppliedResearch === undefined) {
+    context.addIssue({ code: z.ZodIssueCode.custom, path: ['customerReportUrl'], message: 'A report URL requires customer-supplied research declarations.' })
+  }
+  try { validateCustomerReportSubmission(value) }
+  catch { context.addIssue({ code: z.ZodIssueCode.custom, path: ['customerSuppliedResearch'],
+    message: 'Supply one supported report file or direct HTTPS report URL with its declared provenance using Standard acquisition.' }) }
+})
 
 const sectionEvidenceTargetSchema = {
   expectedUpdatedAt: expectedUpdatedAtSchema,
@@ -587,9 +555,9 @@ const refineSectionEvidenceTarget = (label) => (data, ctx) => {
 const updateRuntimeSectionEvidenceSchema = z.object({
   ...sectionEvidenceTargetSchema,
   documentSources: z
-    .array(sectionEvidenceDocumentSourceSchema)
+    .array(documentSourceSchema('SECTION_SUPPORTING_FILE'))
     .min(1, 'documentSources must contain at least 1 document')
-    .max(5, 'documentSources must contain 5 documents or fewer'),
+    .max(documentUploadPolicy.maxFiles, 'documentSources must contain 5 documents or fewer'),
 }).strict().superRefine(refineSectionEvidenceTarget('Section evidence upload'))
 
 const reviewRuntimeSectionEvidenceSchema = z.object({
@@ -728,39 +696,7 @@ const executeRuntimeActionSchema = z.object({
   expectedUpdatedAt: expectedUpdatedAtSchema,
   inputs: discoveryInputsSchema.optional(),
   acquisitionProfile: discoveryAcquisitionProfileSchema,
-  documentSources: z.array(z.object({
-    fileName: z
-      .string({ required_error: 'fileName is required' })
-      .trim()
-      .min(1, 'fileName is required')
-      .max(255, 'fileName must be 255 characters or fewer'),
-    mimeType: z
-      .string()
-      .trim()
-      .max(120, 'mimeType must be 120 characters or fewer')
-      .optional()
-      .default(''),
-    assetType: z
-      .string()
-      .trim()
-      .max(80, 'assetType must be 80 characters or fewer')
-      .optional()
-      .default('CUSTOMER_DOCUMENT'),
-    sizeBytes: z
-      .number()
-      .int()
-      .min(1, 'sizeBytes must be at least 1')
-      .optional(),
-    contentBase64: z
-      .string()
-      .trim()
-      .optional(),
-    textContent: z
-      .string()
-      .trim()
-      .max(80000, 'textContent must be 80000 characters or fewer')
-      .optional(),
-  }).strict().superRefine(validateDocumentSourcePayload)).max(5, 'documentSources must contain 5 documents or fewer').optional(),
+  documentSources: contextDocumentSourcesSchema,
   runtimePath: z
     .string()
     .trim()

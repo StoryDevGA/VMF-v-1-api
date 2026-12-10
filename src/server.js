@@ -9,6 +9,7 @@ import { connectRedis, disconnectRedis } from './config/redis.js'
 import { runSeeds } from './seeds/index.js'
 import { startRetentionScheduler, stopRetentionScheduler } from './services/retentionSchedulerService.js'
 import { startBackgroundJobs, stopBackgroundJobs } from './services/backgroundJobService.js'
+import { startDocumentUploadMaintenance } from './services/documentUploadStagingService.js'
 
 const startup = resolveDevelopmentStartupPolicy(env)
 if (startup.quiet) {
@@ -24,6 +25,8 @@ server.on('error', (err) => {
 
 const startServer = async () => {
   try {
+    const reportStagingError = () => logger.warn('Temporary document cleanup needs another attempt')
+    await startDocumentUploadMaintenance(reportStagingError).catch(reportStagingError)
     // Connect to MongoDB (required)
     await connectDb({ autoIndex: startup.autoIndex })
 

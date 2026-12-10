@@ -556,6 +556,15 @@ describe('Request logger secret redaction', () => {
     expect(sanitizeRequestHeaders()).toEqual({})
   })
 
+  test('ordinary request serialization keeps the document filename out of logs', () => {
+    const encodedMetadata = encodeURIComponent(JSON.stringify({ fileName: 'synthetic-staging-filename.txt', mimeType: 'text/plain' }))
+    const headers = { 'X-Document-Metadata': encodedMetadata, 'content-type': 'application/octet-stream' }
+    const serialized = serializeRequest({ method: 'POST', headers })
+    expect(serialized.headers).toEqual({ 'X-Document-Metadata': '[REDACTED]', 'content-type': 'application/octet-stream' })
+    expect(JSON.stringify(serialized)).not.toContain('synthetic-staging-filename')
+    expect(headers['X-Document-Metadata']).toBe(encodedMetadata)
+  })
+
   test('base logger redacts canonical Node header paths from emitted JSON', async () => {
     const chunks = []
     const destination = {
@@ -570,6 +579,7 @@ describe('Request logger secret redaction', () => {
         headers: {
           authorization: 'Bearer synthetic-pino-authorization-sentinel',
           'x-step-up-token': 'synthetic-pino-step-up-sentinel',
+          'x-document-metadata': 'synthetic-pino-document-filename',
           'x-request-id': 'qa-pino-request-id',
         },
       },
@@ -582,8 +592,10 @@ describe('Request logger secret redaction', () => {
     const parsed = JSON.parse(emitted.trim())
     expect(emitted).not.toContain('synthetic-pino-authorization-sentinel')
     expect(emitted).not.toContain('synthetic-pino-step-up-sentinel')
+    expect(emitted).not.toContain('synthetic-pino-document-filename')
     expect(parsed.req.headers.authorization).toBe('[REDACTED]')
     expect(parsed.req.headers['x-step-up-token']).toBe('[REDACTED]')
+    expect(parsed.req.headers['x-document-metadata']).toBe('[REDACTED]')
     expect(parsed.req.headers['x-request-id']).toBe('qa-pino-request-id')
   })
 })

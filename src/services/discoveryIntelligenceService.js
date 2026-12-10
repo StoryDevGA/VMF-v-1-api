@@ -1,4 +1,6 @@
 import { normalizeDiscoveryWebsiteUrl, normalizeWebsiteHostForNetworkCheck, isBlockedWebsiteHost } from './publicWebsiteUrl.js'
+import { documentUploadPolicy, documentUploadFileLimit } from '../config/documentUploadPolicy.js'
+import { readStagedDocument, stagedDocumentDigest } from './documentUploadStagingService.js'
 export { normalizeDiscoveryWebsiteUrl } from './publicWebsiteUrl.js'
 import { industryCaptureSchema } from './publicResearchIndustryContract.js'
 import { githubCaptureSchema, githubCaptureRequestUrl, githubCaptureHeaders } from './publicResearchGithubContract.js'
@@ -275,9 +277,6 @@ const WEBSITE_ACQUISITION_PROFILE_LIMITS = Object.freeze({
 })
 
 const DOCUMENT_ACQUISITION_LIMITS = Object.freeze({
-  maxDocuments: 5,
-  maxFileBytes: 2_500_000,
-  maxPptxFileBytes: 40_000_000,
   maxTextCharacters: 80000,
   maxEvidenceObjectsPerDocument: 30,
   maxCandidateSegments: 120,
@@ -292,7 +291,7 @@ const DOCUMENT_ACQUISITION_LIMITS = Object.freeze({
   maxPptxXmlEntries: 240,
   maxPptxCompressedEntryBytes: 2_000_000,
   maxPptxUncompressedEntryBytes: 2_000_000,
-  maxPptxUncompressedBytes: 12_000_000,
+  maxOfficeXmlBytes: 12_000_000,
 })
 const PDF_CMAP_URL = `${path.dirname(moduleRequire.resolve('pdfjs-dist/cmaps/78-EUC-H.bcmap'))}${path.sep}`
 const PDF_STANDARD_FONT_DATA_URL = `${path.dirname(moduleRequire.resolve('pdfjs-dist/standard_fonts/LiberationSans-Regular.ttf'))}${path.sep}`
@@ -886,10 +885,11 @@ const getDocumentType = ({ fileName, mimeType }) => {
   return DOCUMENT_TYPE_BY_MIME[normalizedMimeType] || DOCUMENT_TYPE_BY_EXTENSION[extension] || ''
 }
 
-const getDocumentMaxFileBytes = (documentType) =>
-  documentType === 'PPTX'
-    ? DOCUMENT_ACQUISITION_LIMITS.maxPptxFileBytes
-    : DOCUMENT_ACQUISITION_LIMITS.maxFileBytes
+export const documentSourceFileLimit = source =>
+  documentUploadFileLimit(getDocumentType(source) === 'PPTX')
+
+export const uploadedDocumentSourceId = (fileName, documentHash, index, runId) =>
+  `document_${hashValue({ fileName, documentHash, index, ...(runId ? { runId } : {}) })}`
 
 const getUnsupportedPowerPointMessage = (fileName = '') => {
   const extension = getDocumentExtension(fileName)
@@ -1001,15 +1001,19 @@ const acquiredWebsiteOriginals = new WeakMap()
 const acquiredDocumentOriginals = new WeakMap()
 const acquiredDocumentBatches = new WeakMap()
 export const hasAcquiredDocumentOriginal = material => acquiredDocumentOriginals.has(material)
-export const readAcquiredDocumentOriginal = material => {
+const verifiedDocumentOriginal = material => {
   const record = acquiredDocumentOriginals.get(material)
   requireOriginal(record && record.materialHash === originalHash(material), 'ACQUISITION_BINDING_INVALID')
+  return record
+}
+export const readAcquiredDocumentOriginal = material => {
+  const record = verifiedDocumentOriginal(material)
   return { bytes: Buffer.from(record.bytes), binding: JSON.parse(record.binding) }
 }
 export const readAcquiredDocumentMaterials = batch => {
   const record = acquiredDocumentBatches.get(batch)
   requireOriginal(record && record.materialHash === originalHash(batch), 'ACQUISITION_BINDING_INVALID')
-  for (const material of record.materials) readAcquiredDocumentOriginal(material)
+  for (const material of record.materials) verifiedDocumentOriginal(material)
   return [...record.materials]
 }
 
@@ -1706,11 +1710,11 @@ const extractPdfText = async (buffer) => {
   throw new Error(PDF_NO_READABLE_TEXT_ERROR)
 }
 
-const inflateZipEntryData = ({ compressedData, compressionMethod }) => {
+const inflateDocxDocument = ({ compressedData, compressionMethod }) => {
   if (compressionMethod === 0) return compressedData
   if (compressionMethod === 8) {
     try {
-      return zlib.inflateRawSync(compressedData)
+      return zlib.inflateRawSync(compressedData, { maxOutputLength: DOCUMENT_ACQUISITION_LIMITS.maxOfficeXmlBytes })
     } catch {
       return Buffer.alloc(0)
     }
@@ -1718,8 +1722,8 @@ const inflateZipEntryData = ({ compressedData, compressionMethod }) => {
   return Buffer.alloc(0)
 }
 
-const readZipEntriesFromCentralDirectory = (buffer) => {
-  const entries = []
+const readDocxDocumentFromCentralDirectory = (buffer) => {
+  let foundEntry = false
   let offset = 0
 
   while (offset + 46 < buffer.length) {
@@ -1759,21 +1763,21 @@ const readZipEntriesFromCentralDirectory = (buffer) => {
       continue
     }
 
+    foundEntry = true
     const fileName = buffer.slice(fileNameStart, fileNameEnd).toString('utf8')
-    const compressedData = buffer.slice(dataStart, dataEnd)
-    const data = inflateZipEntryData({ compressedData, compressionMethod })
-    entries.push({ fileName, data })
+    if (fileName === 'word/document.xml') {
+      return inflateDocxDocument({ compressedData: buffer.subarray(dataStart, dataEnd), compressionMethod })
+    }
     offset = nextOffset
   }
 
-  return entries
+  return foundEntry ? null : undefined
 }
 
-const readZipEntries = (buffer) => {
-  const centralDirectoryEntries = readZipEntriesFromCentralDirectory(buffer)
-  if (centralDirectoryEntries.length > 0) return centralDirectoryEntries
+const readDocxDocument = (buffer) => {
+  const document = readDocxDocumentFromCentralDirectory(buffer)
+  if (document !== undefined) return document
 
-  const entries = []
   let offset = 0
 
   while (offset + 30 < buffer.length) {
@@ -1797,14 +1801,13 @@ const readZipEntries = (buffer) => {
     }
 
     const fileName = buffer.slice(fileNameStart, fileNameEnd).toString('utf8')
-    const compressedData = buffer.slice(dataStart, dataEnd)
-    const data = inflateZipEntryData({ compressedData, compressionMethod })
-
-    entries.push({ fileName, data })
+    if (fileName === 'word/document.xml') {
+      return inflateDocxDocument({ compressedData: buffer.subarray(dataStart, dataEnd), compressionMethod })
+    }
     offset = dataEnd
   }
 
-  return entries
+  return null
 }
 
 const normalizeZipEntryName = (fileName = '') =>
@@ -1821,6 +1824,7 @@ const isAllowedPptxXmlEntry = (fileName = '') => {
 
 const readBoundedZipEntryDescriptorsFromCentralDirectory = (buffer, {
   allowEntry = () => true,
+  assertActive = () => {},
   maxEntries = 1000,
   maxCompressedEntryBytes = 2_000_000,
   maxUncompressedEntryBytes = 2_000_000,
@@ -1828,8 +1832,13 @@ const readBoundedZipEntryDescriptorsFromCentralDirectory = (buffer, {
   const descriptors = []
   let totalEntries = 0
   let offset = 0
+  let nextDeadlineCheck = 0
 
   while (offset + 46 < buffer.length) {
+    if (offset >= nextDeadlineCheck) {
+      assertActive()
+      nextDeadlineCheck = offset + 65_536
+    }
     const signature = buffer.readUInt32LE(offset)
     if (signature !== 0x02014b50) {
       offset += 1
@@ -1911,7 +1920,7 @@ const inflateZipEntryDataAsync = async ({ compressedData, compressionMethod, unc
 
 const readBoundedOfficeXmlEntries = async (buffer, allowEntry = isAllowedPptxXmlEntry, assertActive = () => {}) => {
   const descriptors = readBoundedZipEntryDescriptorsFromCentralDirectory(buffer, {
-    allowEntry,
+    allowEntry, assertActive,
     maxEntries: DOCUMENT_ACQUISITION_LIMITS.maxPptxZipEntries,
     maxCompressedEntryBytes: DOCUMENT_ACQUISITION_LIMITS.maxPptxCompressedEntryBytes,
     maxUncompressedEntryBytes: DOCUMENT_ACQUISITION_LIMITS.maxPptxUncompressedEntryBytes,
@@ -1931,7 +1940,7 @@ const readBoundedOfficeXmlEntries = async (buffer, allowEntry = isAllowedPptxXml
     const data = await inflateZipEntryDataAsync(descriptor)
     assertActive()
     totalUncompressedBytes += data.length
-    if (totalUncompressedBytes > DOCUMENT_ACQUISITION_LIMITS.maxPptxUncompressedBytes) {
+    if (totalUncompressedBytes > DOCUMENT_ACQUISITION_LIMITS.maxOfficeXmlBytes) {
       throw new Error(PPTX_ZIP_LIMIT_ERROR)
     }
     entries.push({ fileName: descriptor.fileName, data })
@@ -1983,10 +1992,9 @@ const countPresentationRelationshipTargets = ({ relationshipXml, targetType }) =
   }).length
 
 const extractDocxText = (buffer) => {
-  const entries = readZipEntries(buffer)
-  const documentEntry = entries.find((entry) => entry.fileName === 'word/document.xml')
-  if (!documentEntry?.data?.length) return ''
-  return normalizeDocumentExtractionText(stripXmlToText(documentEntry.data.toString('utf8')))
+  const document = readDocxDocument(buffer)
+  if (!document?.length) return ''
+  return normalizeDocumentExtractionText(stripXmlToText(document.toString('utf8')))
 }
 
 const getPptxSlideNumber = (fileName = '') => {
@@ -1994,8 +2002,14 @@ const getPptxSlideNumber = (fileName = '') => {
   return match ? Number(match[1]) : 0
 }
 
-const extractPowerPointTextWithoutTimeout = async (buffer) => {
-  const entries = await readBoundedOfficeXmlEntries(buffer)
+const extractPowerPointText = async (buffer) => {
+  const deadline = performance.now() + DOCUMENT_ACQUISITION_LIMITS.pptxTimeoutMs
+  const assertActive = () => {
+    if (performance.now() >= deadline) throw new Error(PPTX_EXTRACTION_TIMEOUT_ERROR)
+  }
+  // Await each bounded inflate before reporting expiry, so another file cannot
+  // start while a timed-out archive still owns decompression work.
+  const entries = await readBoundedOfficeXmlEntries(buffer, isAllowedPptxXmlEntry, assertActive)
   const entryByName = new Map(entries.map((entry) => [entry.fileName, entry]))
   if (!entryByName.has('[Content_Types].xml') || !entryByName.has('ppt/presentation.xml')) {
     throw new Error(PPTX_MALFORMED_ERROR)
@@ -2017,6 +2031,7 @@ const extractPowerPointTextWithoutTimeout = async (buffer) => {
   }
 
   for (const slideEntry of processedSlideEntries) {
+    assertActive()
     const slideNumber = getPptxSlideNumber(slideEntry.fileName)
     const slideXml = slideEntry.data.toString('utf8')
     const slideTextLines = getPresentationXmlTextLines(slideXml)
@@ -2045,6 +2060,7 @@ const extractPowerPointTextWithoutTimeout = async (buffer) => {
   }
 
   const text = getReadableDocumentExtractionText(extractedParts.join('\n'))
+  assertActive()
   if (!text) {
     throw new Error(PPTX_NO_READABLE_TEXT_ERROR)
   }
@@ -2063,12 +2079,6 @@ const extractPowerPointTextWithoutTimeout = async (buffer) => {
     text,
   }
 }
-
-const extractPowerPointText = async (buffer) => withTimeout({
-  promise: extractPowerPointTextWithoutTimeout(buffer),
-  timeoutMs: DOCUMENT_ACQUISITION_LIMITS.pptxTimeoutMs,
-  timeoutMessage: PPTX_EXTRACTION_TIMEOUT_ERROR,
-})
 
 const buildAdditionalExtractionMetadata = (extraction = {}) => ({
   ...(Number.isFinite(Number(extraction.ocrPageCount)) ? { ocrPageCount: Number(extraction.ocrPageCount) } : {}),
@@ -2689,11 +2699,11 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
   if (customerSuppliedResearch !== undefined && (!retainOriginalBytes || documentSources.length !== 1))
     throw new Error('Customer-supplied research requires one retained document.')
   if (batchOutcomes && (!Array.isArray(documentSources)
-    || documentSources.length > DOCUMENT_ACQUISITION_LIMITS.maxDocuments)) {
+    || documentSources.length > documentUploadPolicy.maxFiles)) {
     throw new Error('Document acquisition requires at most five inputs.')
   }
   const candidateDocuments = Array.isArray(documentSources)
-    ? documentSources.slice(0, DOCUMENT_ACQUISITION_LIMITS.maxDocuments)
+    ? documentSources.slice(0, documentUploadPolicy.maxFiles)
     : []
 
   if (candidateDocuments.length === 0) {
@@ -2717,7 +2727,9 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
     if (retainOriginalBytes && (!['TXT', 'DOCX', 'PDF', 'PPTX'].includes(documentType) || Object.hasOwn(documentSource, 'textContent'))) {
       throw new Error('Original retention requires a supported exact file byte input.')
     }
-    const buffer = retainOriginalBytes ? decodeRetainedDocumentBytes(documentSource) : decodeDocumentBuffer(documentSource)
+    const stagedDigest = stagedDocumentDigest(documentSource)
+    const buffer = stagedDigest ? await readStagedDocument(documentSource)
+      : retainOriginalBytes ? decodeRetainedDocumentBytes(documentSource) : decodeDocumentBuffer(documentSource)
     const reportedSizeBytes = Number(documentSource?.sizeBytes || buffer.length)
 
     if (!fileName) {
@@ -2737,7 +2749,7 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
       throw new Error(`Uploaded document ${fileName} has no readable content.`)
     }
 
-    const maxFileBytes = getDocumentMaxFileBytes(documentType)
+    const maxFileBytes = documentSourceFileLimit(documentSource)
     if (reportedSizeBytes > maxFileBytes || buffer.length > maxFileBytes) {
       throw new Error(`Uploaded document ${fileName} exceeds the supported file size.`)
     }
@@ -2758,13 +2770,8 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
       throw new Error(`Uploaded document ${fileName} did not produce reviewable evidence.`)
     }
 
-    const documentHash = `sha256:${hashBuffer(buffer)}`
-    const sourceId = `document_${hashValue({
-      fileName,
-      documentHash,
-      index,
-      ...(customerSuppliedResearch ? { runId: acquisitionIdentity.runId } : {}),
-    })}`
+    const documentHash = `sha256:${stagedDigest ?? hashBuffer(buffer)}`
+    const sourceId = uploadedDocumentSourceId(fileName, documentHash, index, customerSuppliedResearch ? acquisitionIdentity.runId : undefined)
     const captureText = normalizeDocumentExtractionText(extraction.text)
     const sourceCapture = recordsSourceCapture ? buildSourceCapture({ sourceId,
       originalContentHash: documentHash, captureText, adapter: extraction.adapter,
@@ -2860,7 +2867,7 @@ export const ingestUploadedDocumentDiscoveryEvidence = async ({
 
     if (retainOriginalBytes) {
       const material = { source, sourceRegistryEntry, evidenceObjects }
-      acquiredDocumentOriginals.set(material, { bytes: Buffer.from(buffer), materialHash: originalHash(material),
+      acquiredDocumentOriginals.set(material, { bytes: buffer, materialHash: originalHash(material),
         binding: JSON.stringify(websiteOriginalBinding(material)) })
       originalMaterials.push(material)
     }

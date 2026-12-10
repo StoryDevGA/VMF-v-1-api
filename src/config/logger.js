@@ -4,6 +4,7 @@ import env from './env.js'
 export const LOGGER_REDACT_PATHS = Object.freeze([
   'req.headers.authorization',
   'req.headers["x-step-up-token"]',
+  'req.headers["x-document-metadata"]',
 ])
 
 export const buildLoggerOptions = () => ({

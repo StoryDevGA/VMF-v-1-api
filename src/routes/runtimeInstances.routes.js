@@ -1,4 +1,6 @@
 import express, { Router } from 'express'
+import { discardDocumentUpload, getDocumentUploadPolicy, receiveDocumentUpload, validateDocumentUploadTarget,
+  validateUploadPolicyQuery } from '../controllers/documentUpload.controller.js'
 import { submitRuntimePostLockEvidence, getRuntimePostLockEvidence, getRuntimePostLockEvidenceList,
   getRuntimePostLockOperationalCapability } from '../controllers/runtimeInstance.controller.js'
 import { validatePostLockEvidenceSubmission, validatePostLockSubmissionParams, validatePostLockEvidenceListQuery } from '../validators/runtimeInstance.validator.js'
@@ -54,7 +56,7 @@ import { validateReviewCompletionBody, validateReviewCompletionScope, validateRe
 import { validateGraphNeighbourhoodQuery } from '../validators/graphNeighbourhood.validator.js'
 import { planRuntimeOutcomeRequest, confirmRuntimeOutcomeRequestPlan, retrieveRuntimeOutcomeRequestPlan } from '../controllers/runtimeInstance.controller.js'
 import { validateOutcomePlanningBody, validateOutcomePlanningConfirmation, validateOutcomePlanningRequestParams } from '../validators/runtimeInstance.validator.js'
-import { documentIngestionRateLimit, vmfManagementRateLimit } from '../middleware/rateLimits.js'
+import { documentIngestionRateLimit, documentUploadRateLimit, vmfManagementRateLimit } from '../middleware/rateLimits.js'
 import {
   acceptRuntimeDiscovery,
   acceptRuntimeSection,
@@ -193,26 +195,35 @@ import {
 
 const router = Router()
 const defaultRuntimeInstanceJsonParser = express.json({ limit: '1mb' })
-const documentIngestionJsonParser = express.json({ limit: '60mb' })
+const documentCommandParser = express.json({ limit: '4mb' })
+const originalCaptureParser = express.json({ limit: '60mb' })
 
 const isDocumentIngestionMutation = (req) => {
   if (!['POST', 'PATCH', 'PUT'].includes(req.method)) return false
   const routePath = String(req.path || '')
-  return /^\/[^/]+\/section-evidence\/?$/.test(routePath)
-    || /^\/[^/]+\/discovery-sources\/[^/]+\/originals\/?$/.test(routePath)
-    || /^\/[^/]+\/discovery-inputs\/?$/.test(routePath)
-    || /^\/[^/]+\/actions\/[^/]+\/?$/.test(routePath)
+  return /^\/[^/]+\/section-evidence\/?$/i.test(routePath)
+    || /^\/[^/]+\/discovery-sources\/[^/]+\/originals\/?$/i.test(routePath)
+    || /^\/[^/]+\/discovery-inputs\/?$/i.test(routePath)
+    || /^\/[^/]+\/actions\/[^/]+\/?$/i.test(routePath)
 }
 
 router.use(authJwt, loadScopes)
 router.use((req, res, next) => (
   isDocumentIngestionMutation(req) ? documentIngestionRateLimit(req, res, next) : next()
 ))
-router.use((req, res, next) => (
-  isDocumentIngestionMutation(req)
-    ? documentIngestionJsonParser(req, res, next)
-    : defaultRuntimeInstanceJsonParser(req, res, next)
-))
+// Receive binary streams before any JSON body parser.
+router.post('/:runtimeInstanceId/document-uploads', documentUploadRateLimit, validateRuntimeInstanceId, validateDocumentUploadTarget, receiveDocumentUpload)
+router.delete('/:runtimeInstanceId/document-uploads/:uploadId', validateRuntimeInstanceId, validateDocumentUploadTarget, discardDocumentUpload)
+router.get('/:runtimeInstanceId/document-upload-policy', validateRuntimeInstanceId, validateUploadPolicyQuery, getDocumentUploadPolicy)
+router.use((req, res, next) => {
+  if (!isDocumentIngestionMutation(req)) return defaultRuntimeInstanceJsonParser(req, res, next)
+  if (/^\/[^/]+\/discovery-sources\/[^/]+\/originals\/?$/i.test(req.path)) return originalCaptureParser(req, res, next)
+  return documentCommandParser(req, res, error => {
+    if (error?.type === 'entity.too.large') return res.status(413).json({ error: { code: 'PAYLOAD_TOO_LARGE',
+      message: 'This command exceeds the JSON size limit. Upload files using binary document staging.', requestId: req.requestId } })
+    return next(error)
+  })
+})
 
 // Generic package catalogue for customer runtime entry. Keep this before the
 // `/:runtimeInstanceId` route so "framework-packages" is never treated as an id.

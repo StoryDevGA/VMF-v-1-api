@@ -1,4 +1,6 @@
 import { resolveRuntimeUIContractKey } from './runtimeDisplayBindingService.js'
+import { documentUploadPolicy } from '../config/documentUploadPolicy.js'
+import { documentUploadScope, sectionDocumentIdForUpload, stagedDocumentDigest, withStagedDocuments } from './documentUploadStagingService.js'
 import { validateCustomerReportSubmission, readCustomerReportFailureReason } from './customerSuppliedResearchContract.js'
 import { retrieveCustomerReportUrl } from './customerReportUrlService.js'
 import { webResearchBinding, webResearchError } from './webResearchProvider.js'
@@ -102,6 +104,9 @@ import {
   buildDiscoveryHealth,
   buildDiscoverySourceRegistry,
   DISCOVERY_EVIDENCE_REVIEW_STATUSES,
+  decodeDocumentBuffer,
+  documentSourceFileLimit,
+  uploadedDocumentSourceId,
   ingestUploadedDocumentDiscoveryEvidence,
   readAcquiredDocumentMaterials,
   hasAcquiredDocumentOriginal,
@@ -693,8 +698,36 @@ const buildSectionGsilContext = ({
   }
 }
 
-const transformSectionDocumentAcquisition = ({
+const sectionDocumentBindingMismatch = () => buildMutationError({ status: 409, code: 'CONFLICT',
+  message: 'The extracted files could not be matched to this section upload.', reason: 'SECTION_DOCUMENT_BINDING_MISMATCH' })
+
+const stagedSectionIds = (documentSources, rows, previousSection) => {
+  if (!documentSources?.some(doc => doc.uploadId)) return null
+  if (documentSources.length !== rows.length) throw sectionDocumentBindingMismatch()
+  const ids = new Set()
+  for (const [index, doc] of documentSources.entries()) {
+    const row = rows[index]
+    const digest = stagedDocumentDigest(doc)
+    if (!digest) throw sectionDocumentBindingMismatch()
+    const sectionId = sectionDocumentIdForUpload(doc.uploadId)
+    const hash = `sha256:${digest}`
+    if (!sectionId || ids.has(sectionId) || row?.fileName !== doc.fileName || row.sizeBytes !== doc.sizeBytes
+      || row.mimeType !== doc.mimeType.trim().toLowerCase().split(';')[0] || row.documentHash !== hash
+      || row.documentId !== row.sourceId || row.sourceId !== uploadedDocumentSourceId(doc.fileName, hash, index)) throw sectionDocumentBindingMismatch()
+    ids.add(sectionId)
+  }
+  const previousDocuments = previousSection?.additionalEvidence?.documents
+  if ((Array.isArray(previousDocuments) && previousDocuments.some(row => ids.has(row?.sectionDocumentId) || ids.has(row?.sourceId)))
+    || (Array.isArray(previousSection?.evidenceObjects) && previousSection.evidenceObjects.some(row => ids.has(row?.sourceId)))) {
+    throw sectionDocumentBindingMismatch()
+  }
+  return [...ids]
+}
+
+export const transformSectionDocumentAcquisition = ({
   acquisition,
+  documentSources,
+  previousSection,
   actorUserId,
   capturedAt,
   runtimePath,
@@ -702,10 +735,13 @@ const transformSectionDocumentAcquisition = ({
   stateSectionKey,
 } = {}) => {
   const sourceIdMap = new Map()
-  const documents = (Array.isArray(acquisition?.sourceRegistry) ? acquisition.sourceRegistry : [])
+  const registry = Array.isArray(acquisition?.sourceRegistry) ? acquisition.sourceRegistry : []
+  const sectionIds = stagedSectionIds(documentSources, registry, previousSection)
+  const documents = registry
     .map((source, index) => {
       const previousSourceId = String(source?.sourceId || '').trim()
-      const sectionDocumentId = `section_document_${hashSectionEvidenceValue({
+      if (sectionIds && sourceIdMap.has(previousSourceId)) throw sectionDocumentBindingMismatch()
+      const sectionDocumentId = sectionIds?.[index] ?? `section_document_${hashSectionEvidenceValue({
         capturedAt,
         fileName: source?.fileName,
         index,
@@ -740,6 +776,7 @@ const transformSectionDocumentAcquisition = ({
     .map((evidenceObject, index) => {
       const previousEvidenceObjectId = String(evidenceObject?.evidenceObjectId || '').trim()
       const previousSourceId = String(evidenceObject?.sourceId || '').trim()
+      if (sectionIds && !sourceIdMap.has(previousSourceId)) throw sectionDocumentBindingMismatch()
       const sourceId = sourceIdMap.get(previousSourceId) || previousSourceId
       const evidenceObjectId = `section_evidence_${hashSectionEvidenceValue({
         capturedAt,
@@ -3697,7 +3734,73 @@ export const mutateRuntimeState = async ({
   return response
 }
 
-export const updateRuntimeDiscoveryInputs = async ({
+const writableSectionUploadTarget = async (runtimeInstance, payload) => {
+  const frameworkPackage = await resolvePackageForAdvance(runtimeInstance.packageId)
+  const target = resolveSectionEvidenceTarget({ frameworkPackage, payload })
+  await assertSectionEvidenceTargetProjectable({ frameworkPackage, runtimeInstance, target })
+  await assertRuntimeSectionPathWritable({ frameworkKey: runtimeInstance.frameworkKey, runtimePath: target.runtimePath })
+  return { frameworkPackage, target }
+}
+
+export const authorizeDocumentUpload = async ({ scopes, actorUserId, runtimeInstanceId, purpose, sectionKey, runtimePath, customerId, tenantId }) => {
+  const runtimeInstance = await resolveRuntimeInstanceForMutation({ scopes, actorUserId, runtimeInstanceId })
+  if ((customerId !== undefined && toIdString(customerId) !== toIdString(runtimeInstance.customerId))
+    || (tenantId !== undefined && toIdString(tenantId) !== toIdString(runtimeInstance.tenantId))) {
+    throw buildMutationError({ status: 404, code: 'NOT_FOUND', message: 'Runtime instance not found.',
+      reason: RUNTIME_INSTANCE_ERROR_REASONS.RUNTIME_INSTANCE_NOT_FOUND })
+  }
+  assertRuntimeEditable(runtimeInstance)
+  if (purpose === 'section') {
+    const { target } = await writableSectionUploadTarget(runtimeInstance, { sectionKey, runtimePath })
+    return documentUploadScope({ runtimeInstance, actorUserId, purpose, sectionKey: target.sectionKey })
+  }
+  if (purpose !== 'context' || sectionKey || runtimePath) throw buildMutationError({
+    status: 422, code: 'VALIDATION_FAILED', message: 'Invalid document upload target.',
+    reason: RUNTIME_INSTANCE_ERROR_REASONS.RUNTIME_ACTION_TARGET_MISMATCH,
+  })
+  return documentUploadScope({ runtimeInstance, actorUserId, purpose })
+}
+
+const assertInlineDocumentSizes = documents => {
+  const limit = documentUploadPolicy.maxBatchBytes
+  let totalUpperBound = 0
+  const needsMeasurement = documents.some(doc => {
+    // The entire encoded string, including any Data URL prefix, bounds its decoded bytes.
+    const bound = Buffer.byteLength(doc?.textContent || '') + (doc?.contentBase64?.length || 0)
+    totalUpperBound += bound
+    const perFile = documentSourceFileLimit(doc)
+    return bound > perFile || doc.sizeBytes > perFile || totalUpperBound > limit
+  })
+  if (!needsMeasurement) return
+  let bytes = 0
+  for (const document of documents) {
+    const measured = decodeDocumentBuffer(document).length
+    const perFile = documentSourceFileLimit(document)
+    if (measured > perFile || document.sizeBytes > perFile) throw buildMutationError({ status: 413, code: 'PAYLOAD_TOO_LARGE',
+      message: 'The document exceeds the current upload size limit.', reason: 'DOCUMENT_UPLOAD_FILE_TOO_LARGE' })
+    bytes += measured
+    if (bytes > limit) throw buildMutationError({ status: 413, code: 'PAYLOAD_TOO_LARGE',
+      message: 'The selected documents exceed the current combined upload size limit.', reason: 'DOCUMENT_UPLOAD_BATCH_TOO_LARGE' })
+  }
+}
+
+export const withRuntimeDocumentUploads = async (args, purpose, operation) => {
+  const documents = args.payload?.documentSources
+  if (!documents?.some(document => document?.uploadId)) {
+    if (documents?.length) assertInlineDocumentSizes(documents)
+    return operation(args)
+  }
+  const { actorUserId, scopes, runtimeInstanceId, payload } = args
+  if (payload.customerSuppliedResearch !== undefined || payload.customerReportUrl !== undefined) validateCustomerReportSubmission(payload)
+  const scope = await authorizeDocumentUpload({ actorUserId, scopes, runtimeInstanceId, purpose,
+    sectionKey: payload.sectionKey, runtimePath: payload.runtimePath })
+  return withStagedDocuments({ documents, scope, requestKey: purpose === 'context' ? payload.requestKey : undefined },
+    resolved => operation({ ...args, payload: { ...payload, documentSources: resolved } }))
+}
+
+export const updateRuntimeDiscoveryInputs = (args = {}) => withRuntimeDocumentUploads(args, 'context', saveDiscoveryInputs)
+
+const saveDiscoveryInputs = async ({
   actorUserId,
   auditRequest,
   scopes,
@@ -4962,7 +5065,9 @@ export const rebuildRuntimeIntelligenceGraph = async ({
   }
 }
 
-export const updateRuntimeSectionEvidence = async ({
+export const updateRuntimeSectionEvidence = (args = {}) => withRuntimeDocumentUploads(args, 'section', saveSectionEvidence)
+
+const saveSectionEvidence = async ({
   actorUserId,
   auditRequest,
   scopes,
@@ -4979,15 +5084,7 @@ export const updateRuntimeSectionEvidence = async ({
   assertRuntimeEditable(runtimeInstance)
   assertExpectedUpdatedAt({ runtimeInstance, expectedUpdatedAt })
 
-  const frameworkPackage = await resolvePackageForAdvance(runtimeInstance?.packageId)
-  const target = resolveSectionEvidenceTarget({ frameworkPackage, payload })
-
-  await assertSectionEvidenceTargetProjectable({ frameworkPackage, runtimeInstance, target })
-  await assertRuntimeSectionPathWritable({
-    frameworkKey: runtimeInstance.frameworkKey,
-    runtimePath: target.runtimePath,
-  })
-
+  const { frameworkPackage, target } = await writableSectionUploadTarget(runtimeInstance, payload)
   const previousFrameworkState = cloneValue(runtimeInstance.framework_state || {})
   const previousUpdatedBy = runtimeInstance.updatedBy
   const updatedAtBefore = runtimeInstance.updatedAt instanceof Date
@@ -5041,6 +5138,8 @@ export const updateRuntimeSectionEvidence = async ({
 
   const transformed = transformSectionDocumentAcquisition({
     acquisition,
+    documentSources: payload.documentSources,
+    previousSection: sectionObject,
     actorUserId,
     capturedAt,
     runtimePath: target.runtimePath,
