@@ -1,12 +1,20 @@
 import express from 'express'
 import mongoose from 'mongoose'
 import env from '../config/env.js'
+import logger from '../config/logger.js'
 import { hasRenderEnvironment, isHostedMailgunWindowOpen } from '../config/mailgunDevWindow.js'
 import { mailgunEnvelopeLimit, normalizeInboundFixture, normalizeMailgunDelivery, verifyMailgunJson } from '../services/mailgunInboundEmail.js'
 import { emailDigest, receiveInboundEmail, receiveMailgunDevEmail } from '../services/inboundEmailService.js'
+import { mailgunFailedCheck, runWithMailgunChecks, withMailgunCheck } from '../services/mailgunReceiveDiagnostics.js'
 
 const router = express.Router()
 const parse = express.raw({ limit: mailgunEnvelopeLimit, type: 'application/json', inflate: false })
+
+function mailgunUnavailable(req, res, check, error) {
+  logger.warn({ event: 'mailgun_receive_unavailable', check: mailgunFailedCheck(check, error),
+    requestId: req.requestId }, 'Mailgun receiver returned 503')
+  return res.status(503).end()
+}
 
 function readRawEnvelope(req, res, next) {
   if (!req.is('application/json') || req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') {
@@ -21,24 +29,27 @@ router.post('/mailgun/json', (req, res, next) => {
   if (!env.mailgunDevReceivingEnabled || process.env.APP_ENV !== 'development' || env.appEnv !== 'development') return res.status(404).end()
   const allowed = hasRenderEnvironment() ? isHostedMailgunWindowOpen() : ['development', 'test'].includes(env.nodeEnv)
   if (!allowed) return res.status(404).end()
-  if (typeof env.mailgunDevWebhookSigningKey !== 'string' || env.mailgunDevWebhookSigningKey.trim().length < 32
-    || !/^[a-f0-9]{24}$/i.test(env.mailgunDevIngestionActorId || '') || mongoose.connection.readyState !== 1) {
-    return res.status(503).end()
-  }
+  let check
+  if (typeof env.mailgunDevWebhookSigningKey !== 'string' || env.mailgunDevWebhookSigningKey.trim().length < 32) check = 'signing_key_configuration'
+  else if (!/^[a-f0-9]{24}$/i.test(env.mailgunDevIngestionActorId || '')) check = 'sponsor_configuration'
+  else if (mongoose.connection.readyState !== 1) check = 'database_connection'
+  if (check) return mailgunUnavailable(req, res, check)
   if (Object.keys(req.query).length) return res.status(406).end()
   return next()
-}, readRawEnvelope, async (req, res) => {
+}, readRawEnvelope, (req, res) => runWithMailgunChecks(async () => {
   try {
     const signature = req.get('x-mailgun-signature')
-    const form = verifyMailgunJson(req.body, req.get('x-mailgun-timestamp'), signature, env.mailgunDevWebhookSigningKey)
-    const { message, mailgun } = normalizeMailgunDelivery(form)
+    const form = await withMailgunCheck('signature_verification', () =>
+      verifyMailgunJson(req.body, req.get('x-mailgun-timestamp'), signature, env.mailgunDevWebhookSigningKey))
+    const { message, mailgun } = await withMailgunCheck('message_normalization', () => normalizeMailgunDelivery(form))
     await receiveMailgunDevEmail({ message, mailgun, operator: env.mailgunDevIngestionActorId,
       deliveryHash: emailDigest(signature), receivedAt: new Date() })
     return res.status(200).end()
   } catch (error) {
-    return res.status(error.inboundRejection ? 406 : 503).end()
+    if (error?.inboundRejection) return res.status(406).end()
+    return mailgunUnavailable(req, res, 'receiver_processing', error)
   }
-})
+}))
 
 // This checkpoint only admits operator-pinned, synthetic input in an explicitly
 // configured local app instance. A normal server has no fixture policy.

@@ -41,16 +41,29 @@ export const sanitizeRequestHeaders = (headers = {}) => Object.fromEntries(
   ]),
 )
 
-export const serializeRequest = (req = {}) => ({
-  id: req.id,
-  method: req.method,
-  url: stripUrlQuery(req.url),
-  query: sanitizeRequestQuery(req.query),
-  params: req.params,
-  headers: sanitizeRequestHeaders(req.headers),
-  remoteAddress: req.socket?.remoteAddress,
-  remotePort: req.socket?.remotePort,
-})
+const mailgunRoute = '/api/v1/inbound-email/mailgun/json'
+// Express accepts a second separator between the app mount and its router.
+export const isMailgunReceivePath = path => /^\/api\/v1\/inbound-email\/{1,2}mailgun\/json\/?$/i.test(path)
+const isMailgunRequest = req => {
+  // requestContext records the Express pathname before mounting, including for proxy absolute-form URLs.
+  const path = (req?.raw || req)?.context?.path ?? stripUrlQuery(req?.originalUrl || req?.url)
+  return isMailgunReceivePath(path)
+}
+
+export const serializeRequest = (req = {}) => {
+  // The forwarded delivery may carry credentials in arbitrary headers or query keys.
+  if (isMailgunRequest(req)) return { id: req.id, method: req.method, url: mailgunRoute }
+  return {
+    id: req.id,
+    method: req.method,
+    url: stripUrlQuery(req.url),
+    query: sanitizeRequestQuery(req.query),
+    params: req.params,
+    headers: sanitizeRequestHeaders(req.headers),
+    remoteAddress: req.socket?.remoteAddress,
+    remotePort: req.socket?.remotePort,
+  }
+}
 
 const requestLogger = pinoHttp({
   logger,
@@ -59,6 +72,7 @@ const requestLogger = pinoHttp({
   genReqId: (req) => req.requestId,
   serializers: {
     req: serializeRequest,
+    res: res => isMailgunRequest(res.raw?.req) ? { statusCode: res.statusCode } : res,
   },
 })
 

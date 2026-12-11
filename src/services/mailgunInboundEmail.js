@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
+import { mailgunCheckError } from './mailgunReceiveDiagnostics.js'
 import { decodeInboundAttachmentBytes, emailDigest, inboundEmailDevDomain, rejectEmail } from './inboundEmailService.js'
 export const mailgunEnvelopeLimit = 64 * 1024
 
@@ -82,7 +83,7 @@ export function normalizeMailgunDelivery(form) {
   const flag = headerValue(headers, 'x-mailgun-sflag')?.trim().toLowerCase()
   if (flag !== undefined && flag !== 'no') throw rejectEmail()
   const score = headerValue(headers, 'x-mailgun-sscore')?.trim()
-  if (score === undefined) throw new Error('Mailgun spam assessment unavailable.')
+  if (score === undefined) throw mailgunCheckError('spam_assessment', 'Mailgun spam assessment unavailable.')
   if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(score) || !Number.isFinite(Number(score))) throw rejectEmail()
   const spf = headerValue(headers, 'x-mailgun-spf')?.trim().toLowerCase()
   const dkim = headerValue(headers, 'x-mailgun-dkim-check-result')?.trim().toLowerCase()

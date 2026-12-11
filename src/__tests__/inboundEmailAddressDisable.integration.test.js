@@ -388,6 +388,55 @@ describe('Mailgun Dev receiver', () => {
   }
   const send = envelope => postEnvelope(request, envelope, path)
 
+  async function checkReceiverLogs(privateValues, run) {
+    const { default: root } = await import('../config/logger.js')
+    const { default: http } = await import('../middleware/requestLogger.js')
+    const { default: pino } = await import('pino')
+    const levels = [root.level, http.logger.level], lines = [], responses = []
+    const sink = jest.spyOn(root[pino.symbols.streamSym], 'write').mockImplementation(line => {
+      lines.push(String(line))
+      return true
+    })
+    try {
+      root.level = 'trace'
+      http.logger.level = 'trace'
+      await run(async (pending, status, check, invalidId) => {
+        const supplied = invalidId ?? randomUUID()
+        const response = await pending.set('x-request-id', supplied).expect(status, '')
+        const requestId = response.headers['x-request-id']
+        if (invalidId) expect(/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(requestId) && requestId !== invalidId).toBe(true)
+        else expect(requestId).toBe(supplied)
+        responses.push({ requestId, status, check })
+      })
+    } finally {
+      root.level = levels[0]
+      http.logger.level = levels[1]
+      sink.mockRestore()
+    }
+    // Keep sentinels, signatures and captured rows out of assertion error messages.
+    const emitted = lines.join('').toLowerCase()
+    expect(privateValues.some(value => emitted.includes(value.toLowerCase()))).toBe(false)
+    const rows = lines.map(line => JSON.parse(line))
+    const warnings = rows.filter(row => row.event === 'mailgun_receive_unavailable' || row.msg === 'Mailgun receiver returned 503')
+    expect(warnings.length).toBe(responses.filter(row => row.check).length)
+    for (const { requestId, status, check } of responses) {
+      const matching = warnings.filter(row => row.requestId === requestId)
+      expect(matching.length).toBe(check ? 1 : 0)
+      if (check) {
+        const warning = matching[0]
+        expect(Object.keys(warning).sort().join(',') === 'check,event,level,msg,requestId,service,time').toBe(true)
+        expect(warning.level).toBe(40)
+        expect(warning.msg).toBe('Mailgun receiver returned 503')
+        expect(warning.event).toBe('mailgun_receive_unavailable')
+        expect(warning.check).toBe(check)
+      }
+      const completions = rows.filter(row => row.req?.id === requestId && row.res?.statusCode === status)
+      expect(completions.length).toBe(1)
+      expect(isDeepStrictEqual(completions[0].req, { id: requestId, method: 'POST', url: path })).toBe(true)
+      expect(isDeepStrictEqual(completions[0].res, { statusCode: status })).toBe(true)
+    }
+  }
+
   async function readRegistry(target, token, route, status = 200) {
     const { customerId, tenantId, runtimeInstanceKey } = target.binding
     return request.get(`/api/v1/runtime-instances/${runtimeInstanceKey}/state/${route}`).query({ customerId, tenantId })
@@ -470,7 +519,8 @@ describe('Mailgun Dev receiver', () => {
     expect(scanner.connections).toBe(0)
     for (const version of [clamdVersion(new Date(Date.now() - 49 * 3600_000)), 'ClamAV 1.4.3\0', clamdVersion(new Date(Date.now() + 60_000))]) {
       scanner.versionReply = version
-      await send(envelope).expect(503, '')
+      await checkReceiverLogs([target.mailbox, target.id, signingKey, envelope.signature, signedBody, cleanId],
+        observe => observe(send(envelope), 503, 'scanner_definitions'))
       expect(isDeepStrictEqual(await screeningState(), before)).toBe(true)
     }
     expect(scanner.versionQueries).toBe(3)
@@ -531,6 +581,92 @@ describe('Mailgun Dev receiver', () => {
     expect(extractDocument).toHaveBeenCalledTimes(1)
   })
 
+  test('receiver logs only fixed failure checks and correlates simultaneous scans, spam and extraction failures', async () => {
+    const target = await enableTarget(), marker = 'mail-private-' + randomUUID()
+    const messageId = `<${marker}@example.com>`
+    const form = formFor(target, messageId, { subject: marker + ' subject', body: signedBody + ' ' + marker,
+      attachment: Buffer.from(signedAttachment.toString() + ' ' + marker), fields: { sender: marker + '@example.com' } })
+    form.attachments[0].filename = marker + '.txt'
+    const noScore = { ...form, 'message-headers': form['message-headers'].filter(([name]) => name !== 'X-Mailgun-Sscore') }
+    const valid = sign(form), missingSpam = sign(noScore), privateHeader = 'x-' + marker
+    const signedRequest = (envelope, receiverPath = path) => postEnvelope(request, envelope, receiverPath).set({
+      [privateHeader]: marker + '-custom', 'X-Mailgun-Parent-Signature': marker + '-parent',
+      Authorization: 'Bearer ' + marker, Cookie: 'session=' + marker, Origin: 'https://' + marker + '.example.com',
+    })
+    const before = await screeningState()
+    const privateValues = [marker, signingKey, valid.signature, missingSpam.signature, target.mailbox,
+      target.id, scope.runtimeInstanceId, operator, form.attachments[0].content]
+    await checkReceiverLogs(privateValues, async observe => {
+      env.mailgunDevReceivingEnabled = false
+      await observe(signedRequest(valid), 404)
+      env.mailgunDevReceivingEnabled = true
+      await observe(signedRequest(valid).query({ [marker + '-query']: marker + '-value' }), 406)
+      // The TCP destination is Supertest's in-process server; only the HTTP request target uses absolute form.
+      const absoluteRequest = signedRequest(valid).on('request', client => {
+        client.req.path = `http://${marker}.example.com${path}?${marker}-key=${marker}-value`
+      })
+      await observe(absoluteRequest, 406, undefined, marker + '-invalid-id')
+      const doubled = path.replace('/mailgun/', '//mailgun/')
+      await observe(signedRequest(valid, doubled), 406)
+      await signedRequest({ ...valid, raw: '{"' + marker + '":' }, doubled).expect(400, '')
+      await observe(signedRequest({ ...valid, signature: '0'.repeat(64) }), 406)
+      env.mailgunDevWebhookSigningKey = ''
+      await observe(signedRequest(valid), 503, 'signing_key_configuration')
+      env.mailgunDevWebhookSigningKey = signingKey
+      env.mailgunDevIngestionActorId = ''
+      await observe(signedRequest(valid), 503, 'sponsor_configuration')
+      env.mailgunDevIngestionActorId = operator
+      await mongoose.disconnect()
+      try { await observe(signedRequest(valid), 503, 'database_connection') } finally {
+        await mongoose.connect(replica.getUri('test'), { autoCreate: false, autoIndex: false })
+      }
+
+      const entered = Promise.withResolvers(), release = Promise.withResolvers()
+      const realExtract = extractDocument.getMockImplementation()
+      extractDocument.mockImplementationOnce(async (...args) => {
+        await realExtract(...args)
+        entered.resolve()
+        await release.promise
+        throw new Error(marker + ' private extractor diagnostic')
+      })
+      const delayed = observe(signedRequest(valid), 503, 'attachment_extraction')
+      try {
+        await Promise.race([entered.promise, delayed.then(() => { throw new Error('Expected request to reach extraction.') })])
+        scanner.reply = 'stream: ' + marker + ' ERROR\0'
+        await Promise.all([observe(signedRequest(missingSpam), 503, 'spam_assessment'), observe(signedRequest(valid), 503, 'attachment_scan')])
+      } finally { release.resolve(); await delayed }
+      scanner.reply = 'stream: OK\0'
+      let staged = false
+      const audit = jest.spyOn(Audit, 'createLog').mockImplementationOnce(async (_payload, { session }) => {
+        staged = session.inTransaction()
+        throw new Error(marker + ' private audit diagnostic')
+      })
+      try { await observe(signedRequest(valid), 503, 'audit_write') } finally { audit.mockRestore() }
+      expect(staged).toBe(true)
+      expect(isDeepStrictEqual(await screeningState(), before)).toBe(true)
+      const createReceipt = Receipt.create.bind(Receipt), transactions = []
+      const transient = jest.spyOn(Receipt, 'create').mockImplementation(async (rows, options) => {
+        transactions.push(options.session.serverSession.txnNumber)
+        if (transactions.length === 1) {
+          const error = new mongoose.mongo.MongoServerError({ errmsg: marker + ' retryable receipt write' })
+          error.addErrorLabel('TransientTransactionError')
+          throw error
+        }
+        return createReceipt(rows, options)
+      })
+      try { await observe(signedRequest(valid), 200) } finally { transient.mockRestore() }
+      expect(transactions.length).toBe(2)
+      expect(new Set(transactions).size).toBe(2)
+      const admitted = await screeningState()
+      expect(admitted.receipts.length).toBe(1)
+      expect(admitted.addresses.find(row => row._id === target.id).admissions).toBe(1)
+      expect(admitted.audits.filter(row => row.diff?.runtimePath === 'framework_state.evidence_pack').length).toBe(1)
+      scanner.reply = 'stream: ' + marker + ' ERROR\0'
+      await observe(signedRequest(valid), 200)
+      expect(isDeepStrictEqual(await screeningState(), admitted)).toBe(true)
+    })
+  })
+
   test('a human can rebuild the graph after only its postcommit promotion audit failed', async () => {
     const target = await enableTarget(), messageId = '<graph-audit-recovery@example.com>'
     enableHostedWindow(target)
@@ -551,7 +687,8 @@ describe('Mailgun Dev receiver', () => {
     try {
       await db.command({ collMod: collection.name, validator: { $and: [restore.validator, { $nor: [promotion] }] },
         validationLevel: 'strict', validationAction: 'error' })
-      await send(envelope).expect(503, '')
+      await checkReceiverLogs([target.mailbox, target.id, scope.runtimeInstanceId, operator, signingKey, envelope.signature, messageId,
+        signedBody, signedAttachment.toString('base64')], observe => observe(send(envelope), 503, 'graph_finalization'))
       expect(rejections).toEqual([{ operation: promotion['diff.operation'], actor: promotion.systemActor, code: 121 }])
       admitted = await screeningState()
       expect(admitted.addresses.find(row => row._id === target.id).admissions).toBe(1)

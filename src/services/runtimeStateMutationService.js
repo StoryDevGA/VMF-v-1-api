@@ -1,4 +1,5 @@
 import { resolveRuntimeUIContractKey } from './runtimeDisplayBindingService.js'
+import { withMailgunCheck } from './mailgunReceiveDiagnostics.js'
 import { documentUploadPolicy } from '../config/documentUploadPolicy.js'
 import { documentUploadScope, sectionDocumentIdForUpload, stagedDocumentDigest, withStagedDocuments } from './documentUploadStagingService.js'
 import { validateCustomerReportSubmission, readCustomerReportFailureReason } from './customerSuppliedResearchContract.js'
@@ -3349,7 +3350,7 @@ const persistMutationWithAudit = async ({
             reason: RUNTIME_INSTANCE_ERROR_REASONS.RUNTIME_STATE_VERSION_REQUIRED,
           })
         }
-        const saveAudit = await logRuntimeStateMutated({
+        const saveAudit = await withMailgunCheck('audit_write', () => logRuntimeStateMutated({
           actorUserId,
           auditServiceActor,
           additionalDiff: {
@@ -3371,7 +3372,7 @@ const persistMutationWithAudit = async ({
           expectedUpdatedAt,
           updatedAtBefore,
           session,
-        })
+        }))
         if (acquisitionContext) await recordAcquisitionTerminal({ context: acquisitionContext,
           pack: nextValue, outputStateVersion: nextStateVersion, saveAudit, session })
         if (receiptTransaction) await receiptTransaction.after(session, updatedRuntimeInstance, saveAudit)
@@ -3380,27 +3381,31 @@ const persistMutationWithAudit = async ({
       acquisitionContext.rootPersistenceStarted = true
       await withAcquisitionTransaction(persist, acquisitionContext)
     } else {
-      const session = await mongoose.startSession()
-      try { await session.withTransaction(() => persist(session), receiptTransaction ? {
-        readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, timeoutMS: 12000, maxCommitTimeMS: 2000,
-      } : undefined) }
-      finally { await session.endSession() }
+      await withMailgunCheck('transaction', async () => {
+        const session = await mongoose.startSession()
+        try { await session.withTransaction(() => withMailgunCheck('governed_admission', () => persist(session)), receiptTransaction ? {
+          readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' }, timeoutMS: 12000, maxCommitTimeMS: 2000,
+        } : undefined) }
+        finally { await session.endSession() }
+      })
     }
     if (replayedReceipt) return { replayedReceipt }
-    const finalized = await finalizeRuntimeStateGraphSourceMutation({
-      actorUserId,
-      auditServiceActor,
-      graph: rebuiltIntelligenceGraph,
-      migrationReceiptId: graphLifecycle?.migrationReceiptId,
-      runtimeInstance: updatedRuntimeInstance,
+    return withMailgunCheck('graph_finalization', async () => {
+      const finalized = await finalizeRuntimeStateGraphSourceMutation({
+        actorUserId,
+        auditServiceActor,
+        graph: rebuiltIntelligenceGraph,
+        migrationReceiptId: graphLifecycle?.migrationReceiptId,
+        runtimeInstance: updatedRuntimeInstance,
+      })
+      if (receiptTransaction && finalized.status === 'PROMOTION_FAILED') {
+        throw buildMutationError({ status: 503, code: receiptTransaction.failureCode || 'EVIDENCE_PACKAGE_FINALIZATION_UNVERIFIED',
+          message: receiptTransaction.failureMessage || 'Batch decisions were committed, but graph readback is unavailable. Inspect the original request result before continuing.',
+          details: { sourceMutationCommitted: true, requestKey: receiptTransaction.requestKey,
+            receiptId: receiptTransaction.receiptId?.() ?? null } })
+      }
+      return finalized.runtimeInstance
     })
-    if (receiptTransaction && finalized.status === 'PROMOTION_FAILED') {
-      throw buildMutationError({ status: 503, code: receiptTransaction.failureCode || 'EVIDENCE_PACKAGE_FINALIZATION_UNVERIFIED',
-        message: receiptTransaction.failureMessage || 'Batch decisions were committed, but graph readback is unavailable. Inspect the original request result before continuing.',
-        details: { sourceMutationCommitted: true, requestKey: receiptTransaction.requestKey,
-          receiptId: receiptTransaction.receiptId?.() ?? null } })
-    }
-    return finalized.runtimeInstance
   }
 
   if (acquisitionContext) throw buildMutationError({ status: 503, code: 'SERVICE_UNAVAILABLE',
@@ -6506,13 +6511,13 @@ export async function appendInboundEmailEvidence({ runtime, operator, serviceAct
   const graph = await rebuildRuntimeIntelligenceGraphForMutation({ actorUserId: operator,
     buildTrigger: RUNTIME_INTELLIGENCE_GRAPH_BUILD_TRIGGERS.EVIDENCE_UPDATED, runtimeInstance: runtime,
     previousFrameworkState: previous, nextFrameworkState: { ...previous, evidence_pack: nextPack } })
-  return persistMutationWithAudit({ receiptTransaction, actorUserId: operator, runtimeInstance: runtime,
+  return withMailgunCheck('transaction', () => persistMutationWithAudit({ receiptTransaction, actorUserId: operator, runtimeInstance: runtime,
     auditServiceActor: serviceActor, runtimePath: DISCOVERY_EVIDENCE_PACK_PATH,
     nextFrameworkState: graph.nextFrameworkState, rebuiltIntelligenceGraph: graph.graph,
     previousFrameworkState: previous, previousUpdatedBy: runtime.updatedBy,
     previousValue: { sourceCount: knownSources.length, evidenceCount: knownEvidence.length },
     nextValue: { receiptId, sourceIds: [...newSourceIds], evidenceObjectIds: [...newEvidenceIds] },
-    expectedUpdatedAt: runtime.updatedAt, updatedAtBefore: runtime.updatedAt })
+    expectedUpdatedAt: runtime.updatedAt, updatedAtBefore: runtime.updatedAt }))
 }
 
 // Only the private, server-fixture-gated original-content owner supplies this

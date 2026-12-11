@@ -13,6 +13,7 @@ import { assertNoControlledReplayIsolation, attachNativeControlledReplayIsolatio
 import { requireCanonicalRuntimeStateVersion } from './runtimeStateVersionService.js'
 import { assertCustomerTenantContext, assertFeatureEntitlement, getFeatureForRuntimeType } from './runtimeInstanceService.js'
 import auditService from './auditService.js'
+import { mailgunCheckError, withMailgunCheck } from './mailgunReceiveDiagnostics.js'
 
 export const emailDigest = bytes => createHash('sha256').update(bytes).digest('hex')
 export const rejectEmail = () => Object.assign(new Error('Inbound message rejected.'), { inboundRejection: true })
@@ -191,38 +192,41 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
   const hosted = serviceActor === mailgunDevServiceActor && hasRenderEnvironment()
   const checkWindow = () => {
     if (!hosted) return
-    if (!isHostedMailgunWindowOpen()) throw new Error('Dev receiving window closed.')
+    if (!isHostedMailgunWindowOpen()) throw mailgunCheckError('receiving_window', 'Dev receiving window closed.')
     if (process.env.MAILGUN_DEV_ADDRESS_ID !== addressId) throw rejectEmail()
   }
   checkWindow()
   const receiptId = emailDigest(addressId + '\n' + message.messageId)
   const payloadHash = emailDigest(JSON.stringify(message))
-  const address = await InboundEmailAddress.findOne({ _id: addressId, environment, enabled: true, ...addressBinding }).maxTimeMS(2000).lean()
+  const address = await withMailgunCheck('address_lookup', () => InboundEmailAddress
+    .findOne({ _id: addressId, environment, enabled: true, ...addressBinding }).maxTimeMS(2000).lean())
   if (!address) throw rejectEmail()
   const { customerId, tenantId, projectId, runtimeInstanceId, runtimeInstanceKey } = address
   const scope = { customerId, tenantId, projectId, runtimeInstanceId, runtimeInstanceKey }
   const verifyTarget = async session => {
     checkWindow()
     if (serviceActor === mailgunDevServiceActor) {
-      if (!await User.exists({ _id: operator, isActive: true }).session(session).maxTimeMS(2000)) {
-        throw new Error('Mailgun ingestion actor unavailable.')
+      if (!await withMailgunCheck('sponsor_lookup', () => User.exists({ _id: operator, isActive: true })
+        .session(session).maxTimeMS(2000))) {
+        throw mailgunCheckError('sponsor_lookup', 'Mailgun ingestion actor unavailable.')
       }
-      if (session && !await InboundEmailAddress.exists({ _id: addressId, environment, enabled: true, ...scope })
-        .session(session).maxTimeMS(2000)) throw rejectEmail()
+      if (session && !await withMailgunCheck('address_lookup', () => InboundEmailAddress
+        .exists({ _id: addressId, environment, enabled: true, ...scope }).session(session).maxTimeMS(2000))) throw rejectEmail()
     }
-    const current = await readInboundTarget(scope, session)
-    await checkEntitlement(address, session)
+    const current = await withMailgunCheck('target_lookup', () => readInboundTarget(scope, session))
+    await withMailgunCheck('entitlement', () => checkEntitlement(address, session))
     return current
   }
-  const readReceipt = session => InboundEmailReceipt.findOne({ _id: receiptId, addressId, environment, ...scope }).session(session).maxTimeMS(2000).lean()
+  const readReceipt = session => withMailgunCheck('receipt_lookup', () => InboundEmailReceipt
+    .findOne({ _id: receiptId, addressId, environment, ...scope }).session(session).maxTimeMS(2000).lean())
   const outcome = async (receipt, session) => {
     if (!receipt) return null
     checkWindow()
     if (receipt.payloadHash === payloadHash) return { accepted: true }
-    await auditService.log({ action: 'INBOUND_EMAIL_IDENTITY_CONFLICT', resourceType: 'RuntimeInstance',
+    await withMailgunCheck('audit_write', () => auditService.log({ action: 'INBOUND_EMAIL_IDENTITY_CONFLICT', resourceType: 'RuntimeInstance',
       resourceId: runtimeInstanceId, actorUserId: operator, actorType: 'SERVICE', systemActor: serviceActor,
       scope: { customerId, tenantId }, diff: { receiptId, receivedContentHash: payloadHash } },
-    { throwOnError: true, ...(session ? { session } : {}) })
+    { throwOnError: true, ...(session ? { session } : {}) }))
     checkWindow()
     return { accepted: false }
   }
@@ -231,10 +235,10 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
   if (existing) {
     // A conflicting identity writes an audit. Check native authority in the same snapshot.
     const previous = serviceActor === mailgunDevServiceActor && existing.payloadHash !== payloadHash
-      ? await InboundEmailReceipt.db.transaction(async session => {
+      ? await withMailgunCheck('transaction', () => InboundEmailReceipt.db.transaction(async session => {
         await verifyTarget(session)
         return outcome(await readReceipt(session), session)
-      }, addressTransactionOptions)
+      }, addressTransactionOptions))
       : await outcome(existing, null)
     if (!previous?.accepted) throw rejectEmail()
     return
@@ -242,15 +246,16 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
 
   const bytes = decodeInboundAttachment(message.attachment.contentBase64, message.attachment.sha256)
   if (bytes.length !== message.attachment.sizeBytes) throw rejectEmail()
-  const verdict = await scanInboundAttachment(bytes, env.inboundEmailClamdPort, { requireCurrentDefinitions: hosted })
+  const verdict = await withMailgunCheck('attachment_scan', () =>
+    scanInboundAttachment(bytes, env.inboundEmailClamdPort, { requireCurrentDefinitions: hosted }))
   if (verdict === 'unsafe') throw rejectEmail()
-  if (verdict !== 'clean') throw new Error('Inbound attachment screening unavailable.')
+  if (verdict !== 'clean') throw mailgunCheckError('attachment_scan', 'Inbound attachment screening unavailable.')
   const writeReceipt = async (session, target, audit, details) => {
-    if (!audit?._id) throw new Error('Inbound email audit unavailable.')
-    await InboundEmailReceipt.create([{ _id: receiptId, addressId, environment, ...scope,
+    if (!audit?._id) throw mailgunCheckError('audit_write', 'Inbound email audit unavailable.')
+    await withMailgunCheck('receipt_write', () => InboundEmailReceipt.create([{ _id: receiptId, addressId, environment, ...scope,
       messageId: message.messageId, sender: message.sender, sentAt: message.sentAt, receivedAt,
       firstDeliveryHash: deliveryHash, payloadHash, stateVersion: requireCanonicalRuntimeStateVersion(target),
-      auditId: audit._id, ...(mailgun ? { mailgun } : {}), ...details }], { session })
+      auditId: audit._id, ...(mailgun ? { mailgun } : {}), ...details }], { session }))
     checkWindow()
   }
   const claimDelivery = async session => {
@@ -258,33 +263,33 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
     const replay = await outcome(await readReceipt(session), session)
     if (replay) return replay
     // Fresh admissions and disable/rotation contend on the same address.
-    const claimed = await InboundEmailAddress.updateOne({ _id: addressId, environment, ...scope, enabled: true },
-      { $inc: { admissions: 1 } }, { session })
+    const claimed = await withMailgunCheck('address_claim', () => InboundEmailAddress
+      .updateOne({ _id: addressId, environment, ...scope, enabled: true }, { $inc: { admissions: 1 } }, { session }))
     if (claimed.modifiedCount !== 1) throw rejectEmail()
     if (!immutableRevision(current)) return null
 
-    const audit = await auditService.log({ action: auditService.AUDIT_ACTIONS.INBOUND_EMAIL_HELD,
+    const audit = await withMailgunCheck('audit_write', () => auditService.log({ action: auditService.AUDIT_ACTIONS.INBOUND_EMAIL_HELD,
       resourceType: 'RuntimeInstance', resourceId: runtimeInstanceId, actorUserId: operator,
       actorType: 'SERVICE', systemActor: serviceActor, scope: { customerId, tenantId },
       diff: { receiptId, payloadHash, stateVersion: current.stateVersion, disposition: heldEmailDisposition },
-    }, { session, throwOnError: true })
+    }, { session, throwOnError: true }))
     await writeReceipt(session, current, audit, { disposition: heldEmailDisposition, sourceIds: [], evidenceObjectIds: [],
       heldMessage: { subject: message.subject, body: message.body, attachment: message.attachment } })
     return { accepted: true }
   }
 
   if (immutableRevision(runtime)) {
-    const result = await InboundEmailReceipt.db.transaction(async session => {
+    const result = await withMailgunCheck('transaction', () => InboundEmailReceipt.db.transaction(async session => {
       const handled = await claimDelivery(session)
-      if (!handled) throw new Error('Inbound target changed during receipt.')
+      if (!handled) throw mailgunCheckError('target_lookup', 'Inbound target changed during receipt.')
       return handled
-    }, addressTransactionOptions)
+    }, addressTransactionOptions))
     if (!result.accepted) throw rejectEmail()
     return
   }
 
-  const contribution = await buildInboundEmailContribution(message, receiptId, receivedAt,
-    runtime.framework_state?.evidence_pack?.acquisition?.profile || 'STANDARD')
+  const contribution = await withMailgunCheck('attachment_extraction', () =>
+    buildInboundEmailContribution(message, receiptId, receivedAt, runtime.framework_state?.evidence_pack?.acquisition?.profile || 'STANDARD'))
   const receiptTransaction = {
     requestKey: receiptId,
     before: claimDelivery,
@@ -293,6 +298,7 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
         evidenceObjectIds: contribution.evidenceObjects.map(row => row.evidenceObjectId) })
     },
   }
-  const saved = await appendInboundEmailEvidence({ runtime, operator, serviceActor, contribution, receiptId, receiptTransaction })
+  const saved = await withMailgunCheck('governed_admission', () =>
+    appendInboundEmailEvidence({ runtime, operator, serviceActor, contribution, receiptId, receiptTransaction }))
   if (saved?.replayedReceipt?.accepted === false) throw rejectEmail()
 }

@@ -6,6 +6,7 @@ import RuntimeStateMigrationReceipt, {
   RUNTIME_STATE_MIGRATION_RECEIPT_STATUSES,
 } from '../models/RuntimeStateMigrationReceipt.js'
 import logger from '../config/logger.js'
+import { isMailgunReceiveRequest } from './mailgunReceiveDiagnostics.js'
 import { createRuntimeStateGraphCandidate } from './runtimeStateGraphCandidateService.js'
 import { promoteRuntimeStateGraphCandidate } from './runtimeStateGraphPromotionService.js'
 
@@ -223,11 +224,13 @@ export const finalizeRuntimeStateGraphSourceMutation = async ({
       ...(dependencies.promotionDependencies ? { dependencies: dependencies.promotionDependencies } : {}),
     })
   } catch (error) {
-    logger.error({
-      err: error,
-      runtimeInstanceId: normalizeIdentity(runtimeInstance?._id),
-      stateVersion: runtimeInstance?.stateVersion,
-    }, 'runtime V2 graph promotion failed after committed source mutation')
+    if (!isMailgunReceiveRequest()) {
+      logger.error({
+        err: error,
+        runtimeInstanceId: normalizeIdentity(runtimeInstance?._id),
+        stateVersion: runtimeInstance?.stateVersion,
+      }, 'runtime V2 graph promotion failed after committed source mutation')
+    }
     const promotionOutcomeMayBeCommitted = error?.details?.committed === true
       || error?.code === 'RUNTIME_STATE_V2_GRAPH_COMMIT_AMBIGUOUS'
     if (promotionOutcomeMayBeCommitted) {
@@ -267,11 +270,13 @@ export const finalizeRuntimeStateGraphSourceMutation = async ({
       status: promotion.status,
     }
   } catch (error) {
-    logger.error({
-      err: error,
-      runtimeInstanceId: normalizeIdentity(runtimeInstance?._id),
-      stateVersion: runtimeInstance?.stateVersion,
-    }, 'runtime V2 graph promotion committed but root readback failed')
+    if (!isMailgunReceiveRequest()) {
+      logger.error({
+        err: error,
+        runtimeInstanceId: normalizeIdentity(runtimeInstance?._id),
+        stateVersion: runtimeInstance?.stateVersion,
+      }, 'runtime V2 graph promotion committed but root readback failed')
+    }
     return {
       promotion,
       runtimeInstance: promotion?.updatedAt

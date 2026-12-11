@@ -1,7 +1,9 @@
 import { createConnection } from 'node:net'
+import { mailgunCheckError, withMailgunCheck } from './mailgunReceiveDiagnostics.js'
 
 export const inboundAttachmentByteLimit = 16 * 1024
-const unavailable = () => new Error('Inbound attachment screening unavailable.')
+const unavailableMessage = 'Inbound attachment screening unavailable.'
+const unavailable = () => new Error(unavailableMessage)
 
 // A non-session clamd command returns one NUL-terminated record and closes
 // the socket. Apply one time budget to both the VERSION and INSTREAM requests.
@@ -44,8 +46,9 @@ export async function scanInboundAttachment(bytes, port, { requireCurrentDefinit
   if (!Buffer.isBuffer(bytes) || bytes.length === 0 || bytes.length > inboundAttachmentByteLimit
     || !/^[1-9]\d{0,4}$/.test(String(port)) || Number(port) > 65535) throw unavailable()
   const end = performance.now() + 3000
-  if (requireCurrentDefinitions && !hasCurrentDefinitions(await readClamdReply(Buffer.from('zVERSION\0'), port, end))) {
-    throw unavailable()
+  if (requireCurrentDefinitions) {
+    const version = await withMailgunCheck('scanner_definitions', () => readClamdReply(Buffer.from('zVERSION\0'), port, end))
+    if (!hasCurrentDefinitions(version)) throw mailgunCheckError('scanner_definitions', unavailableMessage)
   }
   const size = Buffer.alloc(4)
   size.writeUInt32BE(bytes.length)

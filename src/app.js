@@ -3,7 +3,7 @@ import cors from 'cors'
 import helmet from 'helmet'
 import env from './config/env.js'
 import { buildOutcomeStudioProviderRuntime } from './config/outcomeStudioProvider.js'
-import requestLogger from './middleware/requestLogger.js'
+import requestLogger, { isMailgunReceivePath } from './middleware/requestLogger.js'
 import requestContext from './middleware/requestContext.js'
 import correlationEnricher from './middleware/correlationEnricher.js'
 import performanceMonitor from './middleware/performanceMonitor.js'
@@ -124,11 +124,14 @@ const usesRouteScopedJsonParser = (path = '', method = 'GET') =>
   || path === '/api/v1/super-admin/outcome-studio/knowledge-packs/source-document-import'
   || path === '/api/v1/super-admin/outcome-studio/knowledge-packs/source-document-import/metadata'
   || (method === 'POST' && (path === outcomeStudioTestReferenceUploadPath || path === `${outcomeStudioTestReferenceUploadPath}/`))
-app.use((req, res, next) => (
-  usesRouteScopedJsonParser(req.path, req.method)
-    ? next()
-    : defaultJsonParser(req, res, next)
-))
+app.use((req, res, next) => {
+  if (usesRouteScopedJsonParser(req.path, req.method)) return next()
+  if (isMailgunReceivePath(req.path)) {
+    // Keep noncanonical forwarding URLs on their existing parser. Its errors can contain email bytes.
+    return defaultJsonParser(req, res, error => error ? res.status(error.status || 400).end() : next())
+  }
+  return defaultJsonParser(req, res, next)
+})
 app.use(requestContext) // Add request context before logger
 app.use(correlationEnricher) // Enrich responses with requestId
 app.use(requestLogger)
