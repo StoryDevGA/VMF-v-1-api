@@ -320,7 +320,7 @@ const reconcileDuplicateWinner = async ({ candidate, models, scope }) => {
   return exactCandidateCurrent({ candidate, current }) ? root : null
 }
 
-const executeAttempt = async ({ candidate, actorUserId, models, audit, mongooseInstance }) => {
+const executeAttempt = async ({ candidate, actorUserId, auditServiceActor, models, audit, mongooseInstance }) => {
   const scope = scopeFromSnapshot(candidate.snapshot)
   const session = await mongooseInstance.startSession()
   let transactionStarted = false
@@ -439,6 +439,7 @@ const executeAttempt = async ({ candidate, actorUserId, models, audit, mongooseI
         resourceType: RESOURCE_TYPES.RuntimeInstance,
         resourceId: databaseIdentity(scope.runtimeInstanceId),
         actorUserId,
+        ...(auditServiceActor ? { actorType: 'SERVICE', systemActor: auditServiceActor } : {}),
         scope: {
           customerId: scope.customerId,
           tenantId: scope.tenantId,
@@ -510,6 +511,7 @@ const executeAttempt = async ({ candidate, actorUserId, models, audit, mongooseI
 export const promoteRuntimeStateGraphCandidate = async ({
   candidate,
   actorUserId,
+  auditServiceActor,
   dependencies = {},
 } = {}) => {
   const models = {
@@ -526,6 +528,7 @@ export const promoteRuntimeStateGraphCandidate = async ({
       return await executeAttempt({
         candidate,
         actorUserId: validated.actorUserId,
+        auditServiceActor,
         models,
         audit,
         mongooseInstance,

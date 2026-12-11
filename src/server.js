@@ -1,6 +1,7 @@
 import http from 'node:http'
 import mongoose from 'mongoose'
 import { resolveDevelopmentStartupPolicy } from './config/developmentStartupPolicy.js'
+import { isHostedMailgunWindowOpen } from './config/mailgunDevWindow.js'
 import app from './app.js'
 import env from './config/env.js'
 import logger from './config/logger.js'
@@ -97,3 +98,12 @@ startServer()
 
 process.on('SIGINT', () => shutdown('SIGINT'))
 process.on('SIGTERM', () => shutdown('SIGTERM'))
+
+if (isHostedMailgunWindowOpen()) {
+  const scannerShutdown = new AbortController()
+  process.once('SIGINT', () => scannerShutdown.abort())
+  process.once('SIGTERM', () => scannerShutdown.abort())
+  import('./services/hostedMailgunScanner.js')
+    .then(({ runHostedMailgunScanner }) => runHostedMailgunScanner(process.env, scannerShutdown.signal))
+    .catch(() => logger.warn('Hosted inbound attachment scanner unavailable'))
+}

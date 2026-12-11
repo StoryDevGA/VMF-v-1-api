@@ -6,6 +6,7 @@ import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSucc
 import { validateSourceCapture, validateEvidenceSupport } from './sourceEvidenceContract.js'
 import { assertEvidenceDraftQualification, preserveEvidenceDraftQualification } from './evidenceDraftQualification.js'
 import { preserveNeutralQualification } from './evidenceNeutralQualificationContract.js'
+import { matchesInboundEmailBodySource } from './inboundEmailBody.js'
 
 import RuntimeEvidenceObject from '../models/RuntimeEvidenceObject.js'
 import RuntimeEvidenceSource from '../models/RuntimeEvidenceSource.js'
@@ -336,7 +337,8 @@ const mapEvidence = ({ manifest, common, sourceIds, sources }) => {
       inputFailure('Evidence mapping is invalid.')
     }
     const lineageRef = ownString(value, ['lineageRef', 'lineage'])
-    const extractedFact = ownString(value, ['extractedFact', 'fact'], { defaultValue: '' })
+    const extractedFact = matchesInboundEmailBodySource(value, sources.get(sourceId))
+      ? value.extractedFact : ownString(value, ['extractedFact', 'fact'], { defaultValue: '' })
     const reviewStatus = ownString(value, ['reviewStatus'], { defaultValue: '', casing: 'upper' })
     const acceptanceState = ownString(value, ['acceptanceState'], { defaultValue: '', casing: 'upper' })
     const validationStatus = ownString(value, ['validationStatus'], { casing: 'upper' })

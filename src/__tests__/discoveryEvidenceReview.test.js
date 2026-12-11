@@ -2,9 +2,77 @@ import {
   acceptPendingDiscoveryEvidenceObjects,
   applyDiscoveryEvidenceReview,
   buildDiscoveryCoverageAreas,
+  buildDiscoveryHealth,
   classifyDocumentSegment,
   normalizeDiscoveryEvidenceObjects,
 } from '../services/discoveryIntelligenceService.js'
+import { buildRuntimeIntelligenceGraphForFrameworkState } from '../services/runtimeIntelligenceGraphService.js'
+
+describe('human review and inbound email coverage', () => {
+  const receiptId = 'a'.repeat(64)
+  const parentId = 'email_' + receiptId
+  const attachmentId = 'email_attachment_' + receiptId + '_1'
+  const attachment = { sourceId: attachmentId, evidenceObjectId: 'evidence_' + attachmentId + '_1',
+    acquisitionMethod: 'INBOUND_EMAIL_ATTACHMENT', sourceType: 'EMAIL_ATTACHMENT', lineageRef: parentId,
+    sourceLocation: { receiptId, parentSourceId: parentId, part: 'ATTACHMENT', attachmentIndex: 1 },
+    coverageArea: 'Constraints', category: 'Constraints', extractedFact: 'Network access requires local approval.' }
+  const baseline = ['Company', 'Markets', 'Proof'].map(area => ({
+    evidenceObjectId: 'item-' + area, sourceId: 'accepted-document', coverageArea: area, reviewStatus: 'ACCEPTED',
+  }))
+  const registry = [{ sourceId: 'accepted-document', sourceType: 'UPLOADED_DOCUMENT' },
+    { sourceId: attachmentId, sourceType: 'EMAIL_ATTACHMENT' }]
+  const health = (existing, row) => buildDiscoveryHealth({ evidenceObjects: [...existing, row],
+    evidenceReady: true, sourceRegistry: registry })
+
+  test.each([
+    ['PENDING', 30, 'MISSING', 1],
+    ['ACCEPTED', 40, 'ADEQUATE', 2],
+    ['REJECTED', 30, 'MISSING', 1],
+  ])('%s attachment changes only the coverage and diversity it earns', (status, percent, state, sources) => {
+    const result = health(baseline, { ...attachment, reviewStatus: status })
+    expect(result.coverageAreas).toHaveLength(10)
+    expect(result.coverageAreas.find(row => row.area === 'Constraints')).toMatchObject({
+      state, acceptedEvidenceCount: Number(status === 'ACCEPTED'), pendingReviewCount: Number(status === 'PENDING'),
+    })
+    expect(result.coveragePercent).toBe(percent)
+    expect(result.sourceCount).toBe(2)
+    expect(result.readiness).toMatchObject({ coveragePercent: percent, sourceCount: sources })
+    expect(result.readiness.blockerReasons.includes('COVERAGE_BELOW_READINESS_THRESHOLD')).toBe(percent < 40)
+    expect(result.readiness.warningReasons.includes('LIMITED_SOURCE_DIVERSITY')).toBe(sources < 2)
+  })
+
+  test('a pending receipt cannot strengthen a signal supported by a single source type', () => {
+    const accepted = ['fact-1', 'fact-2'].map(id => ({ ...baseline[0], evidenceObjectId: id }))
+    const signal = status => health(accepted, { ...attachment, coverageArea: 'Company', reviewStatus: status }).signalCandidates[0]
+    expect(signal('PENDING')).toMatchObject({ signalStrength: 'MODERATE', sourceTypes: ['UPLOADED_DOCUMENT'] })
+    expect(signal('ACCEPTED')).toMatchObject({ signalStrength: 'STRONG', sourceTypes: ['UPLOADED_DOCUMENT', 'EMAIL_ATTACHMENT'] })
+    expect(signal('REJECTED')).toMatchObject({ signalStrength: 'MODERATE', sourceTypes: ['UPLOADED_DOCUMENT'] })
+  })
+
+  test('a manual email source keeps its established discovery coverage semantics', () => {
+    const result = health(baseline, { ...attachment, sourceId: 'manual-email', acquisitionMethod: 'CUSTOMER_PROVIDED_INPUT',
+      sourceType: 'EMAIL', reviewStatus: 'PENDING' })
+    expect(result.coveragePercent).toBe(40)
+    expect(result.coverageAreas.find(row => row.area === 'Constraints').state).toBe('WEAK')
+  })
+
+  test('an accepted email with no recorded topic keeps its wording and adds no graph domain', () => {
+    const source = { sourceId: parentId, sourceType: 'EMAIL', lineageRef: receiptId }
+    const item = { ...source, evidenceObjectId: 'evidence_' + parentId, acquisitionMethod: 'INBOUND_EMAIL',
+      sourceLocation: { receiptId, part: 'BODY' }, extractedFact: 'Record one.\n\n  Record two.', reviewStatus: 'ACCEPTED' }
+    const [normalized] = normalizeDiscoveryEvidenceObjects({ evidenceObjects: [item] })
+    expect(normalized.extractedFact).toBe(item.extractedFact)
+    expect(normalized).not.toHaveProperty('coverageArea')
+    expect(normalized).not.toHaveProperty('category')
+    expect(normalized.readinessContribution).toBe('NONE')
+    const graph = buildRuntimeIntelligenceGraphForFrameworkState({
+      frameworkPackage: { frameworkKey: 'FIXTURE', packageKey: 'fixture', version: '1', sections: [] },
+      frameworkState: { sections: {}, evidence_pack: { accepted: false, sourceRegistry: [source], evidenceObjects: [item] } },
+      runtimeInstance: { _id: 'fixture', runtimeInstanceKey: 'fixture', customerId: 'customer', tenantId: 'tenant' },
+    })
+    expect(graph.coverage).toMatchObject({ coveragePercent: 0, coveredDomainCount: 0, unclassifiedEvidenceCount: 1 })
+  })
+})
 
 const makeEvidence = (reviewStatus = 'PENDING') => normalizeDiscoveryEvidenceObjects({
   evidenceObjects: [{

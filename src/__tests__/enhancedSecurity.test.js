@@ -531,10 +531,11 @@ describe('Request logger secret redaction', () => {
     ))
   })
 
-  test('redacts Authorization and step-up headers case-insensitively without mutating source headers', () => {
+  test('redacts authorization, step-up and email rotation headers case-insensitively without mutating source headers', () => {
     const sourceHeaders = {
       Authorization: 'Bearer synthetic-authorization-sentinel',
       'X-Step-Up-Token': 'synthetic-step-up-sentinel',
+      'X-Email-Rotation-Key': 'synthetic-email-rotation-sentinel',
       'x-request-id': 'qa-request-id',
     }
 
@@ -543,6 +544,7 @@ describe('Request logger secret redaction', () => {
     expect(sanitized).toEqual({
       Authorization: '[REDACTED]',
       'X-Step-Up-Token': '[REDACTED]',
+      'X-Email-Rotation-Key': '[REDACTED]',
       'x-request-id': 'qa-request-id',
     })
     expect(JSON.stringify(sanitized)).not.toContain('synthetic-authorization-sentinel')
@@ -579,6 +581,7 @@ describe('Request logger secret redaction', () => {
         headers: {
           authorization: 'Bearer synthetic-pino-authorization-sentinel',
           'x-step-up-token': 'synthetic-pino-step-up-sentinel',
+          'x-email-rotation-key': 'synthetic-pino-email-rotation-sentinel',
           'x-document-metadata': 'synthetic-pino-document-filename',
           'x-request-id': 'qa-pino-request-id',
         },
@@ -592,9 +595,11 @@ describe('Request logger secret redaction', () => {
     const parsed = JSON.parse(emitted.trim())
     expect(emitted).not.toContain('synthetic-pino-authorization-sentinel')
     expect(emitted).not.toContain('synthetic-pino-step-up-sentinel')
+    expect(emitted).not.toContain('synthetic-pino-email-rotation-sentinel')
     expect(emitted).not.toContain('synthetic-pino-document-filename')
     expect(parsed.req.headers.authorization).toBe('[REDACTED]')
     expect(parsed.req.headers['x-step-up-token']).toBe('[REDACTED]')
+    expect(parsed.req.headers['x-email-rotation-key']).toBe('[REDACTED]')
     expect(parsed.req.headers['x-document-metadata']).toBe('[REDACTED]')
     expect(parsed.req.headers['x-request-id']).toBe('qa-pino-request-id')
   })

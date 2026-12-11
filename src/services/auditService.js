@@ -88,6 +88,9 @@ export const AUDIT_ACTIONS = Object.freeze({
   RUNTIME_ACTIVATION_COMPLETED: 'RUNTIME_ACTIVATION_COMPLETED',
   RUNTIME_DEPLOYMENT_REGISTERED: 'RUNTIME_DEPLOYMENT_REGISTERED',
   RUNTIME_INSTANCE_CREATED: 'RUNTIME_INSTANCE_CREATED',
+  INBOUND_EMAIL_ADDRESS_DISABLED: 'INBOUND_EMAIL_ADDRESS_DISABLED',
+  INBOUND_EMAIL_ADDRESS_ROTATED: 'INBOUND_EMAIL_ADDRESS_ROTATED',
+  INBOUND_EMAIL_HELD: 'INBOUND_EMAIL_HELD',
   RUNTIME_RELEASE_ADOPTED: 'RUNTIME_RELEASE_ADOPTED',
   RUNTIME_RELEASE_ROLLED_BACK: 'RUNTIME_RELEASE_ROLLED_BACK',
   RUNTIME_REVISION_CREATED: 'RUNTIME_REVISION_CREATED',
@@ -559,6 +562,8 @@ const buildAuditSummary = ({ action, resourceType, resourceId, diff, display }) 
       return clampSummary(`${actorLabel} accessed a retained evidence original for ${targetLabel}`)
     case AUDIT_ACTIONS.POST_LOCK_EVIDENCE_SUBMITTED:
       return clampSummary(`${actorLabel} submitted pending post-lock evidence for ${targetLabel}`)
+    case AUDIT_ACTIONS.INBOUND_EMAIL_HELD:
+      return clampSummary(`${actorLabel} held an inbound email for immutable revision ${targetLabel}`)
     case AUDIT_ACTIONS.POST_LOCK_IMPACT_DECISION_RECORDED:
       return clampSummary(`${actorLabel} recorded a post-lock impact decision for ${targetLabel}`)
     case AUDIT_ACTIONS.RUNTIME_STATE_MUTATED:

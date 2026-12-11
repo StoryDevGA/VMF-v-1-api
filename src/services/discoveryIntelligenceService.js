@@ -1,4 +1,5 @@
 import { normalizeDiscoveryWebsiteUrl, normalizeWebsiteHostForNetworkCheck, isBlockedWebsiteHost } from './publicWebsiteUrl.js'
+import { isInboundEmailEvidence, isInboundEmailSourceId } from './inboundEmailMaterial.js'
 import { documentUploadPolicy, documentUploadFileLimit } from '../config/documentUploadPolicy.js'
 import { readStagedDocument, stagedDocumentDigest } from './documentUploadStagingService.js'
 export { normalizeDiscoveryWebsiteUrl } from './publicWebsiteUrl.js'
@@ -477,7 +478,7 @@ const deriveGraphReadyEvidenceMetadata = (evidenceObject = {}) => {
       : confidence.score !== null && confidence.score >= 0.65
         ? DISCOVERY_SIGNAL_STRENGTHS.MODERATE
         : DISCOVERY_SIGNAL_STRENGTHS.WEAK
-  const readinessContribution = rejected
+  const readinessContribution = rejected || (isInboundEmailEvidence(evidenceObject) && (pending || graphDomain === 'Unknown'))
     ? DISCOVERY_READINESS_CONTRIBUTIONS.NONE
     : pending
       ? DISCOVERY_READINESS_CONTRIBUTIONS.SUPPORTING
@@ -3033,8 +3034,9 @@ export const normalizeDiscoveryEvidenceObjects = ({
       const evidenceObjectId = String(evidenceObject?.evidenceObjectId || '').trim()
       const sourceId = String(evidenceObject?.sourceId || '').trim()
       const postLock = projectPostLockOrigin(evidenceObject, 'evidence')
-      // Origin-bound statements retain their exact material, including internal whitespace.
-      const extractedFact = postLock.postLockOrigin ? evidenceObject.extractedFact : sanitizeFact(evidenceObject?.extractedFact)
+      // Signed receipt and post-lock statements retain their exact material, including internal whitespace.
+      const inbound = isInboundEmailEvidence(evidenceObject)
+      const extractedFact = postLock.postLockOrigin || inbound ? evidenceObject.extractedFact : sanitizeFact(evidenceObject?.extractedFact)
       if (!evidenceObjectId || !sourceId || !extractedFact) return null
 
       const reviewStatus = normalizeReviewStatus(postLock.postLockOrigin && evidenceObject.reviewStatus === 'PENDING_REVIEW'
@@ -3059,8 +3061,16 @@ export const normalizeDiscoveryEvidenceObjects = ({
         ...postLock,
         ...(postLock.postLockOrigin ? { title: evidenceObject.title, sourceType: evidenceObject.sourceType,
           sourceLocation: { ...evidenceObject.sourceLocation }, acceptanceState: evidenceObject.acceptanceState } : {}),
-        category: evidenceObject.category || DISCOVERY_EVIDENCE_CATEGORIES.COMPANY,
-        coverageArea: evidenceObject.coverageArea || evidenceObject.category || 'Company',
+        ...(['INBOUND_EMAIL', 'INBOUND_EMAIL_ATTACHMENT'].includes(acquisitionMethod) && evidenceObject.sourceLocation
+          ? { sourceLocation: structuredClone(evidenceObject.sourceLocation), sourceType: evidenceObject.sourceType } : {}),
+        ...(inbound ? {
+          ...(evidenceObject.category ? { category: evidenceObject.category } : {}),
+          ...(evidenceObject.coverageArea ? { coverageArea: evidenceObject.coverageArea } : {}),
+          ...(evidenceObject.title ? { title: evidenceObject.title } : {}),
+        } : {
+          category: evidenceObject.category || DISCOVERY_EVIDENCE_CATEGORIES.COMPANY,
+          coverageArea: evidenceObject.coverageArea || evidenceObject.category || 'Company',
+        }),
         extractedFact,
         confidence: isPlainObject(evidenceObject.confidence)
           ? evidenceObject.confidence
@@ -3299,6 +3309,10 @@ export const acceptPendingDiscoveryEvidenceObjects = ({
   })
 })
 
+// Received email stays visible in inventory while it awaits a human decision.
+const earnsDiscoveryCredit = row => !isInboundEmailEvidence(row)
+  || normalizeReviewStatus(row.reviewStatus) === DISCOVERY_EVIDENCE_REVIEW_STATUSES.ACCEPTED
+
 export const buildDiscoveryCoverageAreas = (evidenceObjects = []) => {
   const activeEvidenceObjects = evidenceObjects.filter((evidenceObject) =>
     normalizeReviewStatus(evidenceObject.reviewStatus) !== DISCOVERY_EVIDENCE_REVIEW_STATUSES.REJECTED,
@@ -3321,7 +3335,7 @@ export const buildDiscoveryCoverageAreas = (evidenceObjects = []) => {
       state = 'STRONG'
     } else if (acceptedCount >= 1) {
       state = 'ADEQUATE'
-    } else if (evidenceCount >= 1 || pendingCount > 0) {
+    } else if (matchingObjects.some(earnsDiscoveryCredit)) {
       state = 'WEAK'
     }
 
@@ -3344,7 +3358,8 @@ const buildDiscoverySignalCandidates = ({
     String(source?.sourceType || '').trim().toUpperCase(),
   ]))
   const activeEvidenceObjects = evidenceObjects.filter((evidenceObject) =>
-    normalizeReviewStatus(evidenceObject?.reviewStatus) !== DISCOVERY_EVIDENCE_REVIEW_STATUSES.REJECTED,
+    normalizeReviewStatus(evidenceObject?.reviewStatus) !== DISCOVERY_EVIDENCE_REVIEW_STATUSES.REJECTED
+      && earnsDiscoveryCredit(evidenceObject),
   )
   const groupedEvidence = activeEvidenceObjects.reduce((groups, evidenceObject) => {
     const domain = evidenceObject.graphReadyMetadata?.domain
@@ -3454,7 +3469,10 @@ const buildDiscoveryReadinessAssessment = ({
   const coveragePercent = coverageAreas.length > 0
     ? Math.round((coveredAreaCount / coverageAreas.length) * 100)
     : 0
-  const sourceCount = sourceRegistry.length
+  const acceptedEmailSources = new Set(evidenceObjects.filter(row => isInboundEmailEvidence(row) && earnsDiscoveryCredit(row))
+    .map(row => row.sourceId))
+  const sourceCount = sourceRegistry.filter(source => !isInboundEmailSourceId(source.sourceId)
+    || acceptedEmailSources.has(source.sourceId)).length
   const blockerReasons = []
 
   if (!evidenceReady) blockerReasons.push('DISCOVERY_EVIDENCE_NOT_READY')

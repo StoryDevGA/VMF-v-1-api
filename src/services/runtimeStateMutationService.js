@@ -8,6 +8,7 @@ import { assertSourceEvidenceMetadataPairs, validateSourceCapture, validateEvide
 import { readContradictionReviewBasis, reconcileContradictionReviewBasis } from './contradictionReviewBasis.js'
 import { acceptanceContradictionReviewEpoch, acquisitionContradictionReviewEpoch, preserveDiscoveryEvidenceDecisions } from './discoveryEvidenceContinuityService.js'
 import { assertRetainedWebsiteMaterial, reconcileWebsiteMaterial } from './discoveryWebsiteMaterialService.js'
+import { isInboundEmailEvidence, retainedInboundEmailMaterial } from './inboundEmailMaterial.js'
 import { assertPostLockOriginPairs, postLockAdmissionError } from './postLockSuccessorAdmissionContract.js'
 import { assertResolvedControlledReplay, buildResolvedControlledReplay } from './controlledReplayAcquisitionService.js'
 import { lookupAcquisitionRequest, startAcquisitionRun, executeAcquisitionBuild, withAcquisitionTransaction,
@@ -329,6 +330,18 @@ const buildAcceptedDiscoveryCoverage = (coverage = {}) => {
     acceptedEvidenceCount: Math.max(0, evidenceObjectCount - rejectedEvidenceCount),
     pendingReviewCount: 0,
     rejectedEvidenceCount,
+  }
+}
+
+// A source-backed score measures domains. A manual-input score measures field completion.
+// The caller owns this new or cloned summary. Derive its counts from the same review as Discovery Health.
+const applyInboundReviewToCoverage = (coverage, health, evidenceObjects) => {
+  if (!isPlainObject(coverage) || !evidenceObjects.some(isInboundEmailEvidence)) return
+  coverage.acceptedEvidenceCount = health.acceptedEvidenceCount
+  coverage.pendingReviewCount = health.pendingReviewCount
+  coverage.rejectedEvidenceCount = health.rejectedEvidenceCount
+  if (coverage.status === 'SOURCE_BACKED_EVIDENCE_READY' || health.acquisitionProfile === DISCOVERY_ACQUISITION_PROFILES.ENHANCED) {
+    coverage.score = health.coveragePercent
   }
 }
 
@@ -1338,6 +1351,10 @@ export const buildDiscoveryEvidencePack = async ({
   scopes,
 }) => {
   if (controlledContext !== undefined) {
+    if (retainedInboundEmailMaterial(previousEvidencePack).sources.length) {
+      throw buildMutationError({ status: 409, code: 'CONFLICT', reason: 'ACQUISITION_CONTINUITY_BLOCKED',
+        message: 'Controlled capture cannot replace registered inbound email.' })
+    }
     const controlled = assertResolvedControlledReplay(controlledContext)
     if (!acquisitionExecution?.runId || !acquisitionExecution?.executionAttemptId)
       throw buildMutationError({ status: 409, code: 'CONFLICT', reason: 'CONTROLLED_REPLAY_RUN_REQUIRED', message: 'Controlled capture requires its maintained Run.' })
@@ -1420,8 +1437,10 @@ export const buildDiscoveryEvidencePack = async ({
     ? buildProjectableSectionsForAdvance({ frameworkPackage, runtimePathRecords, uiContract })
     : []
   // Research Context guides acquisition; it is not original public evidence.
+  const inbound = retainedInboundEmailMaterial(acquisitionPreviousPack)
+  const inboundSourceIds = new Set(inbound.sources.map(source => source.sourceId))
   const inputSources = customerSuppliedResearch ? acquisitionPreviousPack.lineage.sources.filter(source =>
-    !['WEBSITE', 'UPLOADED_DOCUMENT'].includes(source.sourceType || source.type))
+    !inboundSourceIds.has(source.sourceId) && !['WEBSITE', 'UPLOADED_DOCUMENT'].includes(source.sourceType || source.type))
     : acquisitionExecution?.publicResearchExecution ? [] : inputEvidenceKeys.map((key) => ({
     sourceId: `input_${key}`,
     type: key === 'companyWebsite' ? 'USER_PROVIDED_WEBSITE' : 'USER_PROVIDED_INPUT',
@@ -1599,6 +1618,7 @@ export const buildDiscoveryEvidencePack = async ({
     ...inputSources,
     ...websiteMaterial.sources,
     ...documentSourcesForPack,
+    ...inbound.sources,
     ...admittedSources,
   ]
   const inputSourceRegistry = buildDiscoverySourceRegistry({
@@ -1606,8 +1626,8 @@ export const buildDiscoveryEvidencePack = async ({
     evidenceObjects: inputEvidenceObjects,
     sources: inputSources,
   })
-  const registryForPack = [...inputSourceRegistry, ...websiteMaterial.sourceRegistry, ...documentRegistryForPack, ...admittedRegistry]
-  const evidenceForPack = [...inputEvidenceObjects, ...websiteMaterial.evidenceObjects, ...documentEvidenceObjectsForPack, ...admittedEvidence]
+  const registryForPack = [...inputSourceRegistry, ...websiteMaterial.sourceRegistry, ...documentRegistryForPack, ...inbound.registry, ...admittedRegistry]
+  const evidenceForPack = [...inputEvidenceObjects, ...websiteMaterial.evidenceObjects, ...documentEvidenceObjectsForPack, ...inbound.evidence, ...admittedEvidence]
   for (const [rows, key, retained] of [[sources, 'sourceId', admittedSources],
     [registryForPack, 'sourceId', admittedRegistry], [evidenceForPack, 'evidenceObjectId', admittedEvidence]]) {
     if (retained.some(item => rows.filter(row => row[key] === item[key]).length !== 1)) {
@@ -1621,7 +1641,8 @@ export const buildDiscoveryEvidencePack = async ({
     inputs: normalizedInputs,
     sourceRegistry: registryForPack,
     sources,
-  })
+  }).map(row => inbound.evidenceById.get(row.evidenceObjectId) || row)
+  if (inbound.sources.length) retainedInboundEmailMaterial({ lineage: { sources }, sourceRegistry: registryForPack, evidenceObjects })
   try {
     assertRetainedWebsiteMaterial({ retainedEvidence: websiteMaterial.retainedEvidence, evidenceObjects })
   } catch (error) {
@@ -1676,6 +1697,7 @@ export const buildDiscoveryEvidencePack = async ({
         score: baseDiscoveryHealth.coveragePercent,
       }
     : baseCoverage
+  applyInboundReviewToCoverage(coverage, baseDiscoveryHealth, evidenceObjects)
   const confidence = buildDiscoveryConfidenceSummary({
     acquisitionProfile: profile,
     coverage,
@@ -3014,6 +3036,7 @@ const buildMutationAuditPayload = ({
 
 const logRuntimeStateMutated = async ({
   actorUserId,
+  auditServiceActor,
   additionalDiff = {},
   auditRequest,
   runtimeInstance,
@@ -3034,6 +3057,7 @@ const logRuntimeStateMutated = async ({
     expectedUpdatedAt,
     updatedAtBefore,
   })
+  if (auditServiceActor) Object.assign(auditPayload, { actorType: 'SERVICE', systemActor: auditServiceActor })
   const auditOptions = {
     throwOnError: true,
     ...(session ? { session } : {}),
@@ -3212,6 +3236,7 @@ const rollbackRuntimeStateMutation = async ({
 }
 
 const persistMutationWithAudit = async ({
+  auditServiceActor,
   receiptTransaction = null,
   preparedStateVersion = null,
   acquisitionContext = null,
@@ -3326,6 +3351,7 @@ const persistMutationWithAudit = async ({
         }
         const saveAudit = await logRuntimeStateMutated({
           actorUserId,
+          auditServiceActor,
           additionalDiff: {
             ...additionalDiff,
             runtimeStateGraph: {
@@ -3363,6 +3389,7 @@ const persistMutationWithAudit = async ({
     if (replayedReceipt) return { replayedReceipt }
     const finalized = await finalizeRuntimeStateGraphSourceMutation({
       actorUserId,
+      auditServiceActor,
       graph: rebuiltIntelligenceGraph,
       migrationReceiptId: graphLifecycle?.migrationReceiptId,
       runtimeInstance: updatedRuntimeInstance,
@@ -4044,6 +4071,7 @@ export const acceptRuntimeDiscovery = async ({
     candidates: currentHealth.contradictionCandidates, runtimeInstanceId: toIdString(runtimeInstance._id) })
   const discoveryHealth = contradictionReviewEpoch === previousEvidencePack.contradictionReviewEpoch
     ? currentHealth : buildDiscoveryHealth({ ...healthInput, contradictionReviewEpoch })
+  applyInboundReviewToCoverage(acceptedCoverage, discoveryHealth, acceptedEvidenceObjects)
   const acquisitionEffectiveness = buildDiscoveryAcquisitionEffectiveness({
     acquisitionProfile: previousEvidencePack.acquisition?.profile || previousEvidencePack.acquisitionProfile,
     discoveryHealth,
@@ -4606,8 +4634,9 @@ export const reviewRuntimeDiscoveryEvidence = async ({
     sourceRegistry: previousEvidencePack.sourceRegistry || previousEvidencePack.acquisition?.sourceRegistry,
     sources: previousEvidencePack.lineage?.sources || [],
   })
+  const inboundEvidence = batchContext ? null : retainedInboundEmailMaterial(previousEvidencePack).evidenceById
   if (!batchContext && Array.isArray(previousEvidencePack.evidenceObjects)
-    && previousEvidencePack.evidenceObjects.some(row => row.evidenceSupport !== undefined)) {
+    && (inboundEvidence.size || previousEvidencePack.evidenceObjects.some(row => row.evidenceSupport !== undefined))) {
     const recorded = previousEvidencePack.evidenceObjects
     const identities = recorded.map(row => row.evidenceObjectId)
     if (new Set(identities).size !== identities.length || previousEvidenceObjects.length !== recorded.length
@@ -4616,8 +4645,9 @@ export const reviewRuntimeDiscoveryEvidence = async ({
         message: 'Recorded source evidence identities cannot be preserved for this review.' })
     }
     // Full normalizer guards have passed. A review decision must not persist its legacy qualification defaults.
-    previousEvidenceObjects = previousEvidenceObjects.map((row, index) => recorded[index].evidenceSupport !== undefined
-      ? cloneValue(recorded[index]) : row)
+    previousEvidenceObjects = previousEvidenceObjects.map((row, index) =>
+      (inboundEvidence.has(row.evidenceObjectId) || recorded[index].evidenceSupport !== undefined)
+        ? cloneValue(recorded[index]) : row)
   }
   const selectedIds = batchContext?.eligibleIds || [evidenceObjectId]
   let reviewResult = { found: true, evidenceObjects: previousEvidenceObjects }
@@ -4672,6 +4702,7 @@ export const reviewRuntimeDiscoveryEvidence = async ({
     lastAcquisitionDate: previousEvidencePack.refreshedAt || reviewedAt,
     sourceRegistry,
   })
+  applyInboundReviewToCoverage(nextCoverage, discoveryHealth, reviewResult.evidenceObjects)
   const acquisitionEffectiveness = buildDiscoveryAcquisitionEffectiveness({
     acquisitionProfile: previousEvidencePack.acquisition?.profile || previousEvidencePack.acquisitionProfile,
     discoveryHealth,
@@ -5785,6 +5816,10 @@ export const getRuntimeDiscoveryEvidence = async ({
     acquisitionProfile: acquisition.profile || evidencePack.acquisitionProfile || DISCOVERY_ACQUISITION_PROFILES.STANDARD,
     contradictionReviewEpoch: evidencePack.contradictionReviewEpoch,
     contradictionReviews: evidencePack.contradictionReviews,
+    ...(evidenceObjects.some(isInboundEmailEvidence) ? {
+      evidenceReady: getEvidencePackStateFlag(evidencePack, 'evidenceReady'),
+      needsRefresh: getEvidencePackNeedsRefresh(evidencePack),
+    } : {}),
     runtimeInstanceId: toIdString(runtimeInstance._id),
     coverage: {
       ...projectionCoverage,
@@ -5807,6 +5842,8 @@ export const getRuntimeDiscoveryEvidence = async ({
     if (isPlainObject(acquisition)) acquisition.coverage = acceptedCoverage
     if (isPlainObject(evidence)) evidence.coverage = acceptedCoverage
   }
+  applyInboundReviewToCoverage(acquisition.coverage, discoveryHealth, evidenceObjects)
+  applyInboundReviewToCoverage(evidence.coverage, discoveryHealth, evidenceObjects)
 
   return {
     runtimeInstance: {
@@ -6427,6 +6464,56 @@ export const persistRuntimeEvidenceNeutralQualification = async ({ runtime, evid
 }
 
 export const __testables = Object.freeze({ buildSectionRootWriteValue, resetDiscoveryDependentSections })
+
+// A provider receipt, the normal editable evidence pack, its V2 projections
+// and the required mutation audit commit together through the existing writer.
+export async function appendInboundEmailEvidence({ runtime, operator, serviceActor, contribution, receiptId, receiptTransaction }) {
+  assertRuntimeEditable(runtime)
+  await attachNativeControlledReplayIsolation(runtime)
+  assertNoControlledReplayIsolation(runtime)
+  const previous = cloneValue(runtime.framework_state || {})
+  const pack = previous.evidence_pack || {}
+  const knownSources = pack.sourceRegistry || pack.acquisition?.sourceRegistry || []
+  const knownEvidence = pack.evidenceObjects || []
+  const priorLineage = pack.lineage?.sources || []
+  const newSourceIds = new Set(contribution.sources.map(row => row.sourceId))
+  const newEvidenceIds = new Set(contribution.evidenceObjects.map(row => row.evidenceObjectId))
+  if (getEvidencePackStateFlag(pack, 'accepted') || [...knownSources, ...priorLineage].some(row => newSourceIds.has(row.sourceId))
+    || knownEvidence.some(row => newEvidenceIds.has(row.evidenceObjectId))) {
+    throw new Error('Inbound evidence conflicts with the current evidence pack.')
+  }
+  const sourceRegistry = [...knownSources, ...contribution.sources]
+  const evidenceObjects = [...knownEvidence, ...contribution.evidenceObjects]
+  const reviewSummary = buildDiscoveryEvidenceReviewSummary(evidenceObjects)
+  const coverage = { ...(pack.acquisition?.coverage || pack.evidence?.coverage || {}),
+    sourceCount: sourceRegistry.length, evidenceObjectCount: evidenceObjects.length,
+    acceptedEvidenceCount: reviewSummary.acceptedEvidenceCount, rejectedEvidenceCount: reviewSummary.rejectedEvidenceCount,
+    pendingReviewCount: reviewSummary.pendingReviewCount }
+  const discoveryHealth = buildDiscoveryHealth({ acquisitionProfile: pack.acquisition?.profile || 'STANDARD',
+    contradictionReviewEpoch: pack.contradictionReviewEpoch, contradictionReviews: pack.contradictionReviews,
+    evidenceReady: getEvidencePackStateFlag(pack, 'evidenceReady'), needsRefresh: getEvidencePackNeedsRefresh(pack),
+    runtimeInstanceId: String(runtime._id), coverage, evidenceObjects, sourceRegistry,
+    lastAcquisitionDate: contribution.sources[0].capturedAt })
+  applyInboundReviewToCoverage(coverage, discoveryHealth, evidenceObjects)
+  const acquisitionEffectiveness = buildDiscoveryAcquisitionEffectiveness({ acquisitionProfile: pack.acquisition?.profile || 'STANDARD',
+    discoveryHealth, evidenceObjects, inputs: pack.inputs || {}, sourceRegistry })
+  const nextPack = { ...pack, evidenceObjects, sourceRegistry, discoveryHealth, acquisitionEffectiveness,
+    lineage: { ...pack.lineage, sources: [...priorLineage, ...contribution.sources] },
+    acquisition: { ...pack.acquisition, sourceRegistry, coverage, discoveryHealth, effectiveness: acquisitionEffectiveness },
+    evidence: { ...pack.evidence, sourceRefs: sourceRegistry.map(row => row.sourceId), sourceCount: sourceRegistry.length,
+      reviewSummary, coverage } }
+  await assertRuntimeEvidencePackWritable({ frameworkKey: runtime.frameworkKey, value: nextPack })
+  const graph = await rebuildRuntimeIntelligenceGraphForMutation({ actorUserId: operator,
+    buildTrigger: RUNTIME_INTELLIGENCE_GRAPH_BUILD_TRIGGERS.EVIDENCE_UPDATED, runtimeInstance: runtime,
+    previousFrameworkState: previous, nextFrameworkState: { ...previous, evidence_pack: nextPack } })
+  return persistMutationWithAudit({ receiptTransaction, actorUserId: operator, runtimeInstance: runtime,
+    auditServiceActor: serviceActor, runtimePath: DISCOVERY_EVIDENCE_PACK_PATH,
+    nextFrameworkState: graph.nextFrameworkState, rebuiltIntelligenceGraph: graph.graph,
+    previousFrameworkState: previous, previousUpdatedBy: runtime.updatedBy,
+    previousValue: { sourceCount: knownSources.length, evidenceCount: knownEvidence.length },
+    nextValue: { receiptId, sourceIds: [...newSourceIds], evidenceObjectIds: [...newEvidenceIds] },
+    expectedUpdatedAt: runtime.updatedAt, updatedAtBefore: runtime.updatedAt })
+}
 
 // Only the private, server-fixture-gated original-content owner supplies this
 // transaction context. It changes provenance, never evidence review decisions.

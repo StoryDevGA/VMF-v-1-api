@@ -7,6 +7,7 @@ import { createControlledReplayProvenanceSchema, validateStoredControlledReplayP
   controlledReplayProvenanceForRow } from '../services/controlledReplayContract.js'
 import { assertEvidenceDraftQualification } from '../services/evidenceDraftQualification.js'
 import { assertNeutralQualification } from '../services/evidenceNeutralQualificationContract.js'
+import { hasInboundEmailBodyIdentity } from '../services/inboundEmailBody.js'
 
 import {
   createRuntimeStateSchema,
@@ -135,7 +136,10 @@ const runtimeEvidenceObjectSchema = createRuntimeStateSchema({
     } },
     extractedFact: {
       type: String,
-      trim: true,
+      set: function (value, previous, path) {
+        const text = typeof value === 'string' ? value : path.cast(value)
+        return text && !hasInboundEmailBodyIdentity(this) ? text.trim() : text
+      },
       maxlength: 8000,
       default: '',
     },

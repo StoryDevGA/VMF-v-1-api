@@ -191,6 +191,7 @@ const refreshRuntimeInstance = async ({ models, runtimeInstance }) => executeFin
 
 export const finalizeRuntimeStateGraphSourceMutation = async ({
   actorUserId,
+  auditServiceActor,
   graph,
   migrationReceiptId,
   runtimeInstance,
@@ -217,6 +218,7 @@ export const finalizeRuntimeStateGraphSourceMutation = async ({
     })
     promotion = await promoteCandidate({
       actorUserId,
+      ...(auditServiceActor ? { auditServiceActor } : {}),
       candidate,
       ...(dependencies.promotionDependencies ? { dependencies: dependencies.promotionDependencies } : {}),
     })

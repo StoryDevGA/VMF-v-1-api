@@ -2,6 +2,7 @@ import mongoose from 'mongoose'
 import { projectCustomerSuppliedResearch } from './customerSuppliedResearchContract.js'
 import { projectPublicResearchSource } from './publicResearchSourceContract.js'
 import { projectOriginalContentReference } from './evidenceOriginalContentContract.js'
+import { matchesInboundEmailBodySource } from './inboundEmailBody.js'
 import { createHash } from 'node:crypto'
 import { serializeRuntimeStateLegacyDomains } from './runtimeStateCanonicalSerializer.js'
 import { projectPostLockOrigin, assertPostLockOriginPairs } from './postLockSuccessorAdmissionContract.js'
@@ -1180,7 +1181,7 @@ const validatePublicPostLockOrigin = (validate) => {
   }
 }
 
-const serializeEvidenceObject = (row, stateVersion) => {
+const serializeEvidenceObject = (row, stateVersion, source) => {
   const origin = validatePublicPostLockOrigin(() => projectPostLockOrigin(row, 'evidence'))
   const draftQualification = assertEvidenceDraftQualification({ evidence: row })
   if (!isValidEvidenceSourceLocation(row.sourceLocation)) throw createRuntimeStateError({
@@ -1195,7 +1196,8 @@ const serializeEvidenceObject = (row, stateVersion) => {
   stateVersion,
   sourceStateVersion: normalizeText(row.sourceStateVersion),
   sourceType: normalizeText(row.sourceType),
-  extractedFact: origin.postLockOrigin ? row.extractedFact : truncateSummary(row.extractedFact, 8000),
+  extractedFact: origin.postLockOrigin || matchesInboundEmailBodySource(row, source)
+    ? row.extractedFact : truncateSummary(row.extractedFact, 8000),
   ...(draftQualification ? { draftQualification } : {}),
   ...projectNeutralQualification(row),
   ...(row.sourceLocation !== undefined ? { sourceLocation: row.sourceLocation } : {}),
@@ -1888,7 +1890,8 @@ export const listRuntimeStateEvidenceObjects = async ({
   assertSourceEvidenceMetadataPairs({ sources: sourceRows, evidenceObjects: rows })
   assertControlledReplayProvenancePairs({ sources: sourceRows, evidenceObjects: rows })
   validatePublicPostLockOrigin(() => assertPostLockOriginPairs({ sources: sourceRows, evidenceObjects: rows }))
-  rows.forEach(row => assertEvidenceDraftQualification({ evidence: row, source: sourceRows.find(source => source.sourceId === row.sourceId) }))
+  const sourcesById = new Map(sourceRows.map(source => [source.sourceId, source]))
+  rows.forEach(row => assertEvidenceDraftQualification({ evidence: row, source: sourcesById.get(row.sourceId) }))
   const sourceRegistry = sourceRows.map((row) => serializeEvidenceSource(row, stateVersion))
   const pageReceipt = rows.length === 0
     ? {
@@ -1904,7 +1907,7 @@ export const listRuntimeStateEvidenceObjects = async ({
     : null
   return withBoundedReadReceipt({
     control,
-    evidenceObjects: rows.map((row) => serializeEvidenceObject(row, stateVersion)),
+    evidenceObjects: rows.map((row) => serializeEvidenceObject(row, stateVersion, sourcesById.get(row.sourceId))),
     sourceRegistry,
     lineage: { sources: sourceRegistry },
     page: normalizedPage,

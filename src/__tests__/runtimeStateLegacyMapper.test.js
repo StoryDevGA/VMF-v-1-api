@@ -121,6 +121,33 @@ const makeInput = (legacyInput = makeLegacy(), overrides = {}) => ({
   ...overrides,
 })
 
+test.each([
+  ['signed email', () => {}, true],
+  ['native body without a legacy acquisition field', row => { delete row.acquisitionMethod }, true],
+  ['conflicting manual acquisition', row => { row.acquisitionMethod = 'CUSTOMER_PROVIDED_INPUT' }, false],
+  ['ordinary document', (row, owner) => { row.sourceType = owner.sourceType = 'DOCUMENT' }, false],
+  ['manual email with ordinary identities', (row, owner) => { row.sourceId = owner.sourceId = 'manual-email' }, false],
+  ['other receipt', row => { row.sourceLocation.receiptId = 'b'.repeat(64) }, false],
+  ['attachment location', row => { row.sourceLocation.part = 'ATTACHMENT' }, false],
+  ['other owning Message-ID', (_row, owner) => { owner.sourceRef = '<other@fixture.invalid>' }, false],
+  ['content with a different original hash', (_row, owner) => { owner.contentHash = hash('b') }, false],
+])('native mapping retains exact outer whitespace only for a verified body: %s', (_label, change, exact) => {
+  const raw = '  The exact body.\r\n'
+  const receiptId = 'a'.repeat(64), sourceId = 'email_' + receiptId, messageId = '<body@fixture.invalid>'
+  const row = { extractedFact: raw, evidenceObjectId: 'evidence_' + sourceId, sourceId, sourceType: 'EMAIL',
+    acquisitionMethod: 'INBOUND_EMAIL', lineageRef: receiptId, sourceLocation: { part: 'BODY', messageId, receiptId } }
+  const owner = { sourceId, sourceType: 'EMAIL', lineageRef: receiptId, sourceRef: messageId,
+    contentHash: 'sha256:' + createHash('sha256').update(raw).digest('hex') }
+  change(row, owner)
+  const input = makeInput(makeLegacy({ evidencePack: { sourceRegistry: [owner], evidenceObjects: [row] } }))
+  const [mapped] = createRuntimeStateLegacySourceRowSet(input).rows.evidenceObjects
+  expect(mapped.extractedFact).toBe(exact ? raw : raw.trim())
+  expect(new RuntimeEvidenceObject(mapped).extractedFact).toBe(mapped.extractedFact)
+  if (row.sourceType === 'DOCUMENT' || row.sourceId === 'manual-email' || row.sourceLocation.part === 'ATTACHMENT') {
+    expect(new RuntimeEvidenceObject({ ...mapped, extractedFact: raw }).extractedFact).toBe(raw.trim())
+  }
+})
+
 const capture = (callback) => {
   try {
     callback()

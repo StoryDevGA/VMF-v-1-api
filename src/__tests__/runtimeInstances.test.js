@@ -8242,6 +8242,44 @@ describe('Runtime Instance API', () => {
       expect(RuntimeInstance.findOneAndUpdate).not.toHaveBeenCalled()
     })
 
+  test.each([['ACCEPTED', 30], ['REJECTED', 20]])('a %s receipt attachment updates the saved source-backed domain score', async (status, score) => {
+    const { buildInboundEmailContribution, emailDigest } = await import('../services/inboundEmailService.js')
+    const bytes = Buffer.from('Deployment is fully air-gapped and requires rack space and network access.')
+    const received = new Date('2026-05-19T08:01:00.000Z')
+    const contribution = await buildInboundEmailContribution({
+      messageId: '<coverage@fixture.invalid>', sender: 'sender@fixture.invalid', sentAt: received.toISOString(),
+      subject: 'Technical constraints', body: 'See the attachment.',
+      attachment: { fileName: 'constraints.txt', mimeType: 'text/plain', sizeBytes: bytes.length,
+        contentBase64: bytes.toString('base64'), sha256: emailDigest(bytes) },
+    }, emailDigest('recorded discovery receipt'), received, 'STANDARD')
+    const pack = makeReviewableDiscoveryEvidencePack()
+    const item = contribution.evidenceObjects.find(row => row.coverageArea === 'Constraints')
+    if (status === 'REJECTED') {
+      Object.assign(item, { reviewStatus: 'ACCEPTED', acceptedBy: CUSTOMER_ADMIN_ID, acceptanceTimestamp: received.toISOString() })
+    }
+    pack.evidenceObjects.push(...contribution.evidenceObjects)
+    pack.sourceRegistry.push(...contribution.sources)
+    pack.lineage.sources.push(...contribution.sources)
+    pack.acquisition.coverage = { ...pack.acquisition.coverage, status: 'SOURCE_BACKED_EVIDENCE_READY',
+      score: status === 'REJECTED' ? 30 : 20 }
+    const runtime = makeRuntimeInstanceDocument({ updatedAt: received,
+      framework_state: { lifecycle: { stage: 'DRAFT' }, evidence_pack: pack, sections: {} } })
+    RuntimeInstance.findOne = jest.fn().mockResolvedValue(runtime)
+    RuntimeInstance.findOneAndUpdate = jest.fn(async (_filter, update) => makeRuntimeInstanceDocument({
+      ...runtime, ...update.$set, updatedAt: new Date(received.getTime() + 1000),
+    }))
+    RuntimePathRegistry.findOne = jest.fn().mockReturnValue(buildLeanQuery(makeEvidencePackRuntimePathRecord()))
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const response = await request.patch(`/api/v1/runtime-instances/${RUNTIME_INSTANCE_ID}/discovery-evidence/${item.evidenceObjectId}/review`)
+      .set('Authorization', `Bearer ${token}`).send({ reviewStatus: status, expectedUpdatedAt: received.toISOString(),
+        rationale: 'Reviewed the submitted network requirements.' })
+    expect(response.status).toBe(200)
+    const stored = RuntimeInstance.findOneAndUpdate.mock.calls[0][1].$set.framework_state.evidence_pack
+    expect(stored.discoveryHealth.coveragePercent).toBe(score)
+    expect(stored.acquisition.coverage.score).toBe(score)
+    expect(stored.evidence.coverage.score).toBe(score)
+  })
+
   test('PATCH /api/v1/runtime-instances/:id/discovery-evidence/:evidenceObjectId/review updates review state and evidence counts', async () => {
     const evidencePack = makeReviewableDiscoveryEvidencePack({
       sourceRegistry: [

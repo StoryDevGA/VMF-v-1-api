@@ -34,6 +34,8 @@ import runtimeActivationRoutes from './routes/runtimeActivation.routes.js'
 import outcomeStudioReadinessRoutes from './routes/outcomeStudioReadiness.routes.js'
 import outcomeKnowledgePackRoutes from './routes/outcomeKnowledgePacks.routes.js'
 import runtimeInstanceRoutes from './routes/runtimeInstances.routes.js'
+import inboundEmailRoutes from './routes/inboundEmail.routes.js'
+import inboundEmailAddressAdminRoutes from './routes/inboundEmailAddressAdmin.routes.js'
 import superAdminAuditRoutes from './routes/superAdminAudit.routes.js'
 import licenseLevelRoutes from './routes/licenseLevels.routes.js'
 import roleRoutes from './routes/roles.routes.js'
@@ -68,6 +70,12 @@ if (env.fakeAuthAllowed) {
 
 app.set('trust proxy', env.trustProxy)
 app.disable('x-powered-by')
+
+// Even a parser or rate-limit rejection on the private issuance endpoint must not be cached.
+app.post('/api/v1/super-admin/inbound-email/addresses/:addressId/rotate', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store')
+  next()
+})
 
 const corsOptions = {
   origin: env.corsOrigins,
@@ -112,6 +120,7 @@ const defaultJsonParser = express.json({
 const outcomeStudioTestReferenceUploadPath = '/api/v1/super-admin/runtime-control/outcome-studio-readiness/references'
 const usesRouteScopedJsonParser = (path = '', method = 'GET') =>
   path.startsWith('/api/v1/runtime-instances')
+  || /^\/api\/v1\/inbound-email\/(?:mailgun\/)?json\/?$/i.test(path)
   || path === '/api/v1/super-admin/outcome-studio/knowledge-packs/source-document-import'
   || path === '/api/v1/super-admin/outcome-studio/knowledge-packs/source-document-import/metadata'
   || (method === 'POST' && (path === outcomeStudioTestReferenceUploadPath || path === `${outcomeStudioTestReferenceUploadPath}/`))
@@ -134,12 +143,14 @@ app.use('/health', healthRoutes)
 app.use('/metrics', monitoringRoutes)
 app.use('/api/v1/auth', authRoutes)
 app.use('/api/v1/webhooks/identity-plus', identityPlusRoutes)
+app.use('/api/v1/inbound-email', inboundEmailRoutes)
 // Server-owned routing context; each router still enforces its platform permissions.
 app.use('/api/v1/super-admin', (req, _res, next) => {
   req.skipInactiveCustomerCheck = true
   next()
 })
 app.use('/api/v1/super-admin/invitations', invitationAuthRoutes)
+app.use('/api/v1/super-admin/inbound-email/addresses', inboundEmailAddressAdminRoutes)
 app.use('/api/v1/super-admin/invitations', invitationRoutes)
 app.use('/api/v1/super-admin/system-versioning-policy', systemVersioningPolicyRoutes)
 app.use('/api/v1/super-admin/runtime-control/framework-registry', frameworkRegistryRoutes)

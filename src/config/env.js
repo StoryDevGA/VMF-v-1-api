@@ -60,6 +60,10 @@ const normalizeAppEnv = (value, fallback = 'development') => {
 const env = {
   nodeEnv: process.env.NODE_ENV || 'development',
   appEnv: normalizeAppEnv(process.env.APP_ENV, process.env.NODE_ENV || 'development'),
+  inboundEmailClamdPort: process.env.INBOUND_EMAIL_CLAMD_PORT,
+  mailgunDevReceivingEnabled: strictOptionalBoolean(process.env.MAILGUN_DEV_RECEIVING_ENABLED, false, 'MAILGUN_DEV_RECEIVING_ENABLED'),
+  mailgunDevWebhookSigningKey: process.env.MAILGUN_DEV_WEBHOOK_SIGNING_KEY,
+  mailgunDevIngestionActorId: process.env.MAILGUN_DEV_INGESTION_ACTOR_ID,
   port: toNumber(process.env.PORT, 8000),
   appVersion: process.env.APP_VERSION || '0.1.0',
   controlledDocxReadCorrectionEnabled: strictOptionalBoolean(process.env.CONTROLLED_DOCX_READ_CORRECTION_ENABLED, false, 'CONTROLLED_DOCX_READ_CORRECTION_ENABLED'),
