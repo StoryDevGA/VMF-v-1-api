@@ -468,6 +468,11 @@ export const assertDiscoveryEvidenceAcceptable = (evidencePack) => {
     throw buildDiscoveryAcceptanceUnavailableError('Intelligence Hub evidence is already accepted.')
   }
 
+  if (Array.isArray(evidencePack.evidenceObjects) && evidencePack.evidenceObjects.some(row =>
+    isInboundEmailEvidence(row) && normalizeSectionEvidenceReviewStatus(row.reviewStatus) === DISCOVERY_EVIDENCE_REVIEW_STATUSES.PENDING)) {
+    throw buildDiscoveryAcceptanceUnavailableError('Review each inbound email and attachment before accepting the evidence pack.')
+  }
+
   if (
     !hasRequiredDiscoveryInputs(evidencePack.inputs)
     || !hasDeterministicDiscoveryEvidence(evidencePack.evidence, evidencePack.inputs)
@@ -6483,7 +6488,7 @@ export async function appendInboundEmailEvidence({ runtime, operator, serviceAct
   const priorLineage = pack.lineage?.sources || []
   const newSourceIds = new Set(contribution.sources.map(row => row.sourceId))
   const newEvidenceIds = new Set(contribution.evidenceObjects.map(row => row.evidenceObjectId))
-  if (getEvidencePackStateFlag(pack, 'accepted') || [...knownSources, ...priorLineage].some(row => newSourceIds.has(row.sourceId))
+  if ([...knownSources, ...priorLineage].some(row => newSourceIds.has(row.sourceId))
     || knownEvidence.some(row => newEvidenceIds.has(row.evidenceObjectId))) {
     throw new Error('Inbound evidence conflicts with the current evidence pack.')
   }
@@ -6507,6 +6512,14 @@ export async function appendInboundEmailEvidence({ runtime, operator, serviceAct
     acquisition: { ...pack.acquisition, sourceRegistry, coverage, discoveryHealth, effectiveness: acquisitionEffectiveness },
     evidence: { ...pack.evidence, sourceRefs: sourceRegistry.map(row => row.sourceId), sourceCount: sourceRegistry.length,
       reviewSummary, coverage } }
+  // Acceptance covered the previous membership. Keep each recorded decision intact.
+  if (getEvidencePackStateFlag(pack, 'accepted')) {
+    nextPack.accepted = false
+    const ready = getEvidencePackStateFlag(pack, 'evidenceReady') && !getEvidencePackNeedsRefresh(pack)
+    nextPack.state = { ...pack.state, accepted: false, status: ready ? 'EVIDENCE_READY' : 'INPUT_REQUIRED' }
+    delete nextPack.acceptedAt
+    delete nextPack.acceptedBy
+  }
   await assertRuntimeEvidencePackWritable({ frameworkKey: runtime.frameworkKey, value: nextPack })
   const graph = await rebuildRuntimeIntelligenceGraphForMutation({ actorUserId: operator,
     buildTrigger: RUNTIME_INTELLIGENCE_GRAPH_BUILD_TRIGGERS.EVIDENCE_UPDATED, runtimeInstance: runtime,

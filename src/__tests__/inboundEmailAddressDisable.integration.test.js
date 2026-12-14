@@ -811,6 +811,30 @@ describe('Mailgun Dev receiver', () => {
     expect(extractDocument).toHaveBeenCalledTimes(2)
   })
 
+  test('reads a zero spam score from the signed message headers regardless of case', async () => {
+    const target = await enableTarget()
+    const before = await screeningState()
+    const messageId = '<score-location@example.com>'
+    const form = formFor(target, messageId)
+    const otherHeaders = form['message-headers'].filter(([name]) => name !== 'X-Mailgun-Sscore')
+    const missingScore = { ...form, 'message-headers': otherHeaders }
+
+    await checkReceiverLogs([target.mailbox, messageId, signingKey], async observe => {
+      await observe(send(sign(missingScore)).set('X-Mailgun-Sscore', '0'), 503, 'spam_assessment')
+      await observe(send(sign({ ...missingScore, 'X-Mailgun-Sscore': '0' })), 503, 'spam_assessment')
+    })
+    expect(scanner.connections).toBe(0)
+    expect(extractDocument).not.toHaveBeenCalled()
+    expect(isDeepStrictEqual(await screeningState(), before)).toBe(true)
+
+    await send(sign({ ...form, 'message-headers': [...otherHeaders, ['x-MAiLgUn-SsCoRe', '0']] })).expect(200, '')
+    expect(scanner.submissions).toEqual([signedAttachment])
+    expect(extractDocument).toHaveBeenCalledTimes(1)
+    const { receipts } = await screeningState()
+    expect(receipts).toHaveLength(1)
+    expect(receipts[0]).toMatchObject({ messageId, disposition: 'EVIDENCE_REGISTERED', mailgun: { spamScore: 0 } })
+  })
+
   test('Dev opt-in, signer, spam signals, address and attachment screening all fail closed', async () => {
     const target = await enableTarget(), before = await screeningState()
     const form = formFor(target, '<native-boundaries@example.com>'), valid = sign(form)
@@ -1125,6 +1149,55 @@ test('a blank draft reports the same review blocker in the evidence API and stor
   const refreshed = await screeningState()
   expect(refreshed.receipts).toEqual(admitted.receipts)
   await expectReadiness(refreshed, true)
+})
+
+test('pack lifecycle requires a decision per inbound item after an accepted pack reopens', async () => {
+  await reviewReadyDraft()
+  const packOf = state => state.runtime[0].framework_state.evidence_pack
+  async function acceptPack(status) {
+    const current = await screeningState()
+    const call = request.patch(`${runtimeApi()}/discovery-acceptance`)
+    const result = await call.set('Authorization', bearer(reviewer))
+      .send({ expectedUpdatedAt: current.runtime[0].updatedAt.toISOString() })
+    expect({ status: result.status, message: result.body.error?.message }).toEqual({
+      status, message: status === 409 ? 'Review each inbound email and attachment before accepting the evidence pack.' : undefined,
+    })
+    if (status === 409) expect(isDeepStrictEqual(await screeningState(), current)).toBe(true)
+  }
+  await acceptPack(200)
+  const original = packOf(await screeningState())
+  expect(original.accepted).toBe(true)
+  const deliver = () => signedDelivery(recipient, '<after-acceptance@fixture.invalid>').expect(200)
+  await deliver()
+  const admitted = await screeningState()
+  expect(admitted.receipts).toHaveLength(1)
+  const ids = admitted.receipts[0].evidenceObjectIds
+  expect(ids).toHaveLength(2)
+  const pack = packOf(admitted)
+  expect(pack).toMatchObject({ accepted: false, state: { accepted: false, status: 'EVIDENCE_READY' } })
+  expect(pack.acceptedBy).toBeUndefined()
+  expect(pack.acceptedAt).toBeUndefined()
+  expect(pack.discoveryHealth.coveragePercent).toBe(original.discoveryHealth.coveragePercent)
+  async function checkItems(expected) {
+    const state = await screeningState()
+    const view = await request.get(`${runtimeApi()}/evidence`).set('Authorization', bearer(reviewer)).expect(200)
+    expect(packOf(state).evidenceObjects).toEqual(expect.arrayContaining(original.evidenceObjects))
+    for (const rows of [packOf(state).evidenceObjects, state.objects.filter(row => row.current), view.body.data.discovery.evidenceObjects]) {
+      expect(ids.map(id => rows.find(row => row.evidenceObjectId === id)?.reviewStatus)).toEqual(expected)
+    }
+  }
+  await checkItems(['PENDING', 'PENDING'])
+  await acceptPack(409)
+  await decideEvidence(ids[0], 'ACCEPTED')
+  await checkItems(['ACCEPTED', 'PENDING'])
+  await acceptPack(409)
+  await decideEvidence(ids[1], 'REJECTED')
+  await acceptPack(200)
+  await checkItems(['ACCEPTED', 'REJECTED'])
+  const final = await screeningState()
+  expect(packOf(final).accepted).toBe(true)
+  await deliver()
+  expect(isDeepStrictEqual(await screeningState(), final)).toBe(true)
 })
 
 test.each(['BODY', 'ATTACHMENT'])('tenant review of the %s changes only its own eligibility and preserves the signed email material', async first => {
@@ -1755,6 +1828,37 @@ test('rotation cannot issue or disclose addresses outside the authenticated Dev 
   await disable().expect(204)
   const plainDisabled = await rotate(key).expect(404)
   expect(plainDisabled.text).toBe(absent.text)
+  expect(await rotationAudits()).toHaveLength(0)
+})
+
+test('mounted rotation keeps private responses uncached across the extra mount separator', async () => {
+  const id = '/' + addressId
+  const key = requestKey()
+  await request.post(`/api/v1/super-admin/inbound-email/addresses/${id}/rotate`)
+    .type('application/json').send('{').expect(400).expect('Cache-Control', 'no-store')
+  await rotate(key, { id, userId: null }).expect(401).expect('Cache-Control', 'no-store')
+  const issued = await rotate(key, { id }).expect(201).expect('Cache-Control', 'no-store')
+  const replay = await rotate(key, { id }).expect(200).expect('Cache-Control', 'no-store')
+  expect(replay.body).toEqual(issued.body)
+  expect(await rotationAudits()).toHaveLength(1)
+})
+
+test.each(['/', '//'])('rotation preflight limits the key header to approved origins and rotation at %s', async separator => {
+  const path = `/api/v1/super-admin/inbound-email/addresses${separator}${addressId}`
+  const required = ['authorization', 'content-type', 'x-step-up-token', 'x-email-rotation-key']
+  const preflight = (operation, origin) => request.options(`${path}/${operation}`)
+    .set('Origin', origin).set('Access-Control-Request-Method', 'POST')
+    .set('Access-Control-Request-Headers', required.join(', '))
+  const allowed = response => response.headers['access-control-allow-headers'].toLowerCase().split(/,\s*/)
+  const origin = env.corsOrigins[0]
+  const result = await preflight('rotate', origin).expect(204)
+  expect(result.headers['access-control-allow-origin']).toBe(origin)
+  expect(result.headers['access-control-allow-methods'].split(',')).toContain('POST')
+  expect(result.headers['access-control-allow-credentials']).toBeUndefined()
+  expect(allowed(result)).toEqual(expect.arrayContaining(required))
+  const denied = await preflight('rotate', 'https://unapproved.invalid')
+  expect(denied.headers['access-control-allow-origin']).toBeUndefined()
+  expect(allowed(await preflight('disable', origin))).not.toContain('x-email-rotation-key')
   expect(await rotationAudits()).toHaveLength(0)
 })
 

@@ -71,11 +71,7 @@ if (env.fakeAuthAllowed) {
 app.set('trust proxy', env.trustProxy)
 app.disable('x-powered-by')
 
-// Even a parser or rate-limit rejection on the private issuance endpoint must not be cached.
-app.post('/api/v1/super-admin/inbound-email/addresses/:addressId/rotate', (_req, res, next) => {
-  res.set('Cache-Control', 'no-store')
-  next()
-})
+const addressAdminPath = '/api/v1/super-admin/inbound-email/addresses'
 
 const corsOptions = {
   origin: env.corsOrigins,
@@ -107,6 +103,17 @@ app.use(helmet({
   }
 }))
 
+// Match the address router's mount semantics before global CORS and body parsing.
+const addressHeaders = express.Router()
+addressHeaders.options('/:addressId/rotate', cors({
+  ...corsOptions,
+  allowedHeaders: [...corsOptions.allowedHeaders, 'X-Email-Rotation-Key'],
+}))
+addressHeaders.post('/:addressId/rotate', (_req, res, next) => {
+  res.set('Cache-Control', 'no-store')
+  next()
+})
+app.use(addressAdminPath, addressHeaders)
 app.use(cors(corsOptions))
 app.options('*', cors(corsOptions))
 const defaultJsonParser = express.json({
@@ -153,7 +160,7 @@ app.use('/api/v1/super-admin', (req, _res, next) => {
   next()
 })
 app.use('/api/v1/super-admin/invitations', invitationAuthRoutes)
-app.use('/api/v1/super-admin/inbound-email/addresses', inboundEmailAddressAdminRoutes)
+app.use(addressAdminPath, inboundEmailAddressAdminRoutes)
 app.use('/api/v1/super-admin/invitations', invitationRoutes)
 app.use('/api/v1/super-admin/system-versioning-policy', systemVersioningPolicyRoutes)
 app.use('/api/v1/super-admin/runtime-control/framework-registry', frameworkRegistryRoutes)

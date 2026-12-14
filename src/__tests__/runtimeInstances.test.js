@@ -17559,8 +17559,14 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
     }))
   })
 
-  test('POST /api/v1/runtime-instances/:id/actions/ACCEPT_EVIDENCE accepts governed evidence with action audit', async () => {
+  test.each(['ordinary evidence', 'pending inbound attachment'])('POST /actions/ACCEPT_EVIDENCE with %s', async scenario => {
     const evidencePack = makeReviewableDiscoveryEvidencePack()
+    if (scenario === 'pending inbound attachment') {
+      evidencePack.evidenceObjects.push(makeDiscoveryEvidenceObject({
+        evidenceObjectId: 'email_attachment_pending', sourceId: 'email_attachment_' + 'b'.repeat(64),
+        acquisitionMethod: 'INBOUND_EMAIL_ATTACHMENT', reviewStatus: 'PENDING',
+      }))
+    }
     const runtimeInstanceDoc = makeRuntimeInstanceDocument({
       updatedAt: new Date('2026-05-19T08:00:00.000Z'),
       framework_state: {
@@ -17599,6 +17605,12 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       .set('Authorization', `Bearer ${token}`)
       .send({ expectedUpdatedAt: '2026-05-19T08:00:00.000Z' })
 
+    if (scenario === 'pending inbound attachment') {
+      expect(res.status).toBe(409)
+      expect(res.body.error.message).toBe('Review each inbound email and attachment before accepting the evidence pack.')
+      expect(RuntimeInstance.findOneAndUpdate).not.toHaveBeenCalled()
+      return
+    }
     expect(res.status).toBe(200)
     expect(res.body.data.state.discovery).toEqual(expect.objectContaining({
       status: 'ACCEPTED',

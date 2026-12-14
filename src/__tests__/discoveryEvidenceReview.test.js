@@ -148,7 +148,10 @@ describe('Discovery review derived metadata', () => {
   })
 
   test('bulk acceptance refreshes only pending evidence and preserves prior review provenance', () => {
-    const inputs = [makeEvidence(), makeEvidence('ACCEPTED'), makeEvidence('REJECTED')]
+    const inbound = ['INBOUND_EMAIL', 'INBOUND_EMAIL_ATTACHMENT'].map((acquisitionMethod, i) => ({
+      ...makeEvidence(), acquisitionMethod, sourceId: (i ? 'email_attachment_' : 'email_') + 'a'.repeat(64),
+    }))
+    const inputs = [makeEvidence(), makeEvidence('ACCEPTED'), makeEvidence('REJECTED'), ...inbound]
     const snapshot = structuredClone(inputs)
     const result = acceptPendingDiscoveryEvidenceObjects({
       evidenceObjects: inputs, actorUserId: 'reviewer', acceptedAt: '2026-09-02T16:00:00Z',
@@ -158,6 +161,8 @@ describe('Discovery review derived metadata', () => {
     expect(result[0].acceptedBy).toBe('reviewer')
     expect(result[1]).toBe(inputs[1])
     expect(result[2]).toBe(inputs[2])
+    expect(result[3]).toBe(inputs[3])
+    expect(result[4]).toBe(inputs[4])
     expect(inputs).toEqual(snapshot)
   })
 

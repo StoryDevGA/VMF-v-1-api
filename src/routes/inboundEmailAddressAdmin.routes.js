@@ -44,6 +44,7 @@ router.post('/:addressId/disable', ...operatorGuards, asyncMiddleware(async (_re
 }))
 
 router.post('/:addressId/rotate', ...operatorGuards, asyncMiddleware(async (req, res) => {
+  res.set('Cache-Control', 'no-store')
   const rotationKey = req.get('x-email-rotation-key')
   if (typeof rotationKey !== 'string' || !/^[a-f0-9]{64}$/.test(rotationKey)) {
     return res.status(422).json({ error: {

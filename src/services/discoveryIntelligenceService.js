@@ -3295,7 +3295,8 @@ export const acceptPendingDiscoveryEvidenceObjects = ({
   actorUserId,
   evidenceObjects = [],
 } = {}) => evidenceObjects.map((evidenceObject) => {
-  if (normalizeReviewStatus(evidenceObject?.reviewStatus) !== DISCOVERY_EVIDENCE_REVIEW_STATUSES.PENDING) {
+  if (isInboundEmailEvidence(evidenceObject)
+    || normalizeReviewStatus(evidenceObject?.reviewStatus) !== DISCOVERY_EVIDENCE_REVIEW_STATUSES.PENDING) {
     return evidenceObject
   }
 
