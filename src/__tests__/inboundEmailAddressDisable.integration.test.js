@@ -388,6 +388,71 @@ describe('Mailgun Dev receiver', () => {
   }
   const send = envelope => postEnvelope(request, envelope, path)
 
+  test('standing Test intake is project-scoped, fails closed and replays without scanning again', async () => {
+    await createDraftRuntime()
+    const domain = 'inbound-test.storylineos.com'
+    const mailbox = 'test-p-' + randomBytes(16).toString('hex') + '@' + domain
+    const id = digest('test\n' + mailbox)
+    await Address.create({ ...scope, _id: id, environment: 'test', enabled: true })
+    const settings = { NODE_ENV: 'production', APP_ENV: 'development', RENDER: 'true', IS_PULL_REQUEST: 'false',
+      RENDER_SERVICE_ID: 'srv-d55v00ur433s73ds2gb0', RENDER_SERVICE_TYPE: 'web', MAILGUN_DEV_RECEIVING_ENABLED: 'false',
+      MAILGUN_TEST_RECEIVING_ENABLED: 'true', MAILGUN_TEST_WEBHOOK_SIGNING_KEY: signingKey,
+      MAILGUN_TEST_INGESTION_ACTOR_ID: operator, MAILGUN_TEST_ADDRESS_ID: id, MAILGUN_TEST_PROJECT_ID: scope.projectId,
+      MAILGUN_TEST_RECIPIENT_DOMAIN: domain, ATTACHMENTAV_TEST_API_KEY: 'synthetic-key' }
+    previousHostedEnv = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]))
+    Object.assign(process.env, settings)
+    const scan = jest.spyOn(globalThis, 'fetch')
+    const payload = sign(formFor({ mailbox }, '<standing-test@fixture.invalid>'))
+
+    process.env.MAILGUN_DEV_RECEIVING_ENABLED = 'true'
+    await send(payload).expect(404)
+    process.env.MAILGUN_DEV_RECEIVING_ENABLED = 'false'
+    process.env.MAILGUN_TEST_PROJECT_ID = objectId()
+    await send(payload).expect(406)
+    process.env.MAILGUN_TEST_PROJECT_ID = scope.projectId
+    await send(sign(formFor({ mailbox: 'other@' + domain }, '<other@fixture.invalid>'))).expect(406)
+    expect(scan).not.toHaveBeenCalled()
+
+    const { readMailgunTestConfig } = await import('../config/mailgunTestConfig.js')
+    const { receiveMailgunTestEmail } = await import('../services/inboundEmailService.js')
+    const { normalizeMailgunDelivery } = await import('../services/mailgunInboundEmail.js')
+    const verifiedConfig = readMailgunTestConfig()
+    process.env.MAILGUN_TEST_WEBHOOK_SIGNING_KEY = randomBytes(32).toString('hex')
+    await expect(receiveMailgunTestEmail({ ...normalizeMailgunDelivery(JSON.parse(payload.raw), domain),
+      testConfig: verifiedConfig, deliveryHash: digest(payload.signature), receivedAt: new Date() }))
+      .rejects.toThrow('Test receiving is unavailable.')
+    expect(scan).not.toHaveBeenCalled()
+    process.env.MAILGUN_TEST_WEBHOOK_SIGNING_KEY = signingKey
+
+    const before = await screeningState()
+    scan.mockResolvedValueOnce(new Response('{"status":"infected"}'))
+    await send(payload).expect(406)
+    scan.mockRejectedValueOnce(new DOMException('deadline', 'TimeoutError'))
+    await send(payload).expect(503)
+    expect(isDeepStrictEqual(await screeningState(), before)).toBe(true)
+
+    scan.mockImplementationOnce(async () => {
+      process.env.MAILGUN_TEST_RECEIVING_ENABLED = 'false'
+      return new Response('{"status":"clean"}')
+    })
+    await send(payload).expect(503)
+    expect(isDeepStrictEqual(await screeningState(), before)).toBe(true)
+    await send(payload).expect(404)
+    process.env.MAILGUN_TEST_RECEIVING_ENABLED = 'true'
+
+    scan.mockResolvedValueOnce(new Response('{"status":"clean"}'))
+    await send(payload).expect(200)
+    const after = await screeningState()
+    expect(after.receipts).toHaveLength(1)
+    expect(after.receipts[0]).toMatchObject({ environment: 'test', addressId: id })
+    expect(String(after.receipts[0].projectId)).toBe(scope.projectId)
+    expect(after.receipts[0].evidenceObjectIds).toHaveLength(2)
+    expect(after.objects.filter(row => row.current).map(row => row.reviewStatus)).toEqual(['PENDING', 'PENDING'])
+    await send(payload).expect(200)
+    expect(scan).toHaveBeenCalledTimes(4)
+    expect(isDeepStrictEqual(await screeningState(), after)).toBe(true)
+  })
+
   async function checkReceiverLogs(privateValues, run) {
     const { default: root } = await import('../config/logger.js')
     const { default: http } = await import('../middleware/requestLogger.js')

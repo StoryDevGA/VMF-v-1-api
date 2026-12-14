@@ -63,8 +63,8 @@ function messageFromForm(form, headers, native = false) {
       contentBase64: file.content, sizeBytes: bytes.length, sha256: emailDigest(bytes) } }
 }
 
-const recipientDomain = value => singleLine(value, 254)
-  && /^dev-p-[a-f0-9]{32}@([a-z0-9.-]+)$/.exec(value)?.[1]
+const recipientDomain = (value, test = false) => singleLine(value, 254)
+  && (test ? /^test-p-[a-f0-9]{32}@([a-z0-9.-]+)$/ : /^dev-p-[a-f0-9]{32}@([a-z0-9.-]+)$/).exec(value)?.[1]
 
 export function normalizeInboundFixture(form, policy) {
   const domain = recipientDomain(form.recipient)
@@ -77,8 +77,8 @@ export function normalizeInboundFixture(form, policy) {
 
 const smtpSender = z.email().max(254)
 
-export function normalizeMailgunDelivery(form) {
-  if (recipientDomain(form.recipient) !== inboundEmailDevDomain || !smtpSender.safeParse(form.sender).success) throw rejectEmail()
+export function normalizeMailgunDelivery(form, expectedDomain = inboundEmailDevDomain) {
+  if (recipientDomain(form.recipient, expectedDomain !== inboundEmailDevDomain) !== expectedDomain || !smtpSender.safeParse(form.sender).success) throw rejectEmail()
   const headers = messageHeaders(form)
   const flag = headerValue(headers, 'x-mailgun-sflag')?.trim().toLowerCase()
   if (flag !== undefined && flag !== 'no') throw rejectEmail()

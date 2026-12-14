@@ -5,6 +5,9 @@ import RuntimeInstance from '../models/RuntimeInstance.js'
 import User from '../models/User.js'
 import env from '../config/env.js'
 import { hasRenderEnvironment, isHostedMailgunWindowOpen } from '../config/mailgunDevWindow.js'
+import { scanAttachmentInEu } from './attachmentAvScanner.js'
+import { isDeepStrictEqual } from 'node:util'
+import { readMailgunTestConfig } from '../config/mailgunTestConfig.js'
 import { inboundAttachmentByteLimit, scanInboundAttachment } from './inboundAttachmentScanner.js'
 import { ingestUploadedDocumentDiscoveryEvidence } from './discoveryIntelligenceService.js'
 import { appendInboundEmailEvidence } from './runtimeStateMutationService.js'
@@ -184,13 +187,23 @@ export async function receiveMailgunDevEmail({ message, mailgun, operator, deliv
     addressBinding: {}, serviceActor: mailgunDevServiceActor })
 }
 
-async function receiveAtMappedAddress({ message: input, operator, addressBinding, serviceActor, deliveryHash, receivedAt, mailgun }) {
+export async function receiveMailgunTestEmail({ message, mailgun, deliveryHash, receivedAt, testConfig }) {
+  if (!testConfig) throw mailgunCheckError('receiving_window', 'Test receiving is unavailable.')
+  return receiveAtMappedAddress({ message, operator: testConfig.actorId, deliveryHash, receivedAt, mailgun,
+    addressBinding: { projectId: testConfig.projectId }, serviceActor: 'mailgun-inbound-test', testConfig })
+}
+
+async function receiveAtMappedAddress({ message: input, operator, addressBinding, serviceActor, deliveryHash, receivedAt, mailgun, testConfig }) {
   // Keep the signature-normalized fields stable across the scan and extraction.
   const message = { ...input, attachment: { ...input.attachment } }
-  const environment = 'development'
-  const addressId = developmentAddressId(message.recipient)
+  const environment = testConfig ? 'test' : 'development'
+  const addressId = emailDigest(environment + '\n' + message.recipient)
+  if (testConfig && addressId !== testConfig.addressId) throw rejectEmail()
   const hosted = serviceActor === mailgunDevServiceActor && hasRenderEnvironment()
   const checkWindow = () => {
+    if (testConfig && !isDeepStrictEqual(testConfig, readMailgunTestConfig())) {
+      throw mailgunCheckError('receiving_window', 'Test receiving is unavailable.')
+    }
     if (!hosted) return
     if (!isHostedMailgunWindowOpen()) throw mailgunCheckError('receiving_window', 'Dev receiving window closed.')
     if (process.env.MAILGUN_DEV_ADDRESS_ID !== addressId) throw rejectEmail()
@@ -205,7 +218,7 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
   const scope = { customerId, tenantId, projectId, runtimeInstanceId, runtimeInstanceKey }
   const verifyTarget = async session => {
     checkWindow()
-    if (serviceActor === mailgunDevServiceActor) {
+    if (testConfig || serviceActor === mailgunDevServiceActor) {
       if (!await withMailgunCheck('sponsor_lookup', () => User.exists({ _id: operator, isActive: true })
         .session(session).maxTimeMS(2000))) {
         throw mailgunCheckError('sponsor_lookup', 'Mailgun ingestion actor unavailable.')
@@ -234,7 +247,7 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
   const existing = await readReceipt(null)
   if (existing) {
     // A conflicting identity writes an audit. Check native authority in the same snapshot.
-    const previous = serviceActor === mailgunDevServiceActor && existing.payloadHash !== payloadHash
+    const previous = (testConfig || serviceActor === mailgunDevServiceActor) && existing.payloadHash !== payloadHash
       ? await withMailgunCheck('transaction', () => InboundEmailReceipt.db.transaction(async session => {
         await verifyTarget(session)
         return outcome(await readReceipt(session), session)
@@ -246,8 +259,11 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
 
   const bytes = decodeInboundAttachment(message.attachment.contentBase64, message.attachment.sha256)
   if (bytes.length !== message.attachment.sizeBytes) throw rejectEmail()
+  if (testConfig) checkWindow()
   const verdict = await withMailgunCheck('attachment_scan', () =>
-    scanInboundAttachment(bytes, env.inboundEmailClamdPort, { requireCurrentDefinitions: hosted }))
+    testConfig ? scanAttachmentInEu(bytes, testConfig.scannerKey)
+      : scanInboundAttachment(bytes, env.inboundEmailClamdPort, { requireCurrentDefinitions: hosted }))
+  if (testConfig) checkWindow()
   if (verdict === 'unsafe') {
     const rejection = rejectEmail()
     throw await withMailgunCheck('attachment_unsafe', () => { throw rejection })
