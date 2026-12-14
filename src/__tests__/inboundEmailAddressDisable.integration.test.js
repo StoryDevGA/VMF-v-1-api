@@ -418,11 +418,17 @@ describe('Mailgun Dev receiver', () => {
     expect(privateValues.some(value => emitted.includes(value.toLowerCase()))).toBe(false)
     const rows = lines.map(line => JSON.parse(line))
     const warnings = rows.filter(row => row.event === 'mailgun_receive_unavailable' || row.msg === 'Mailgun receiver returned 503')
-    expect(warnings.length).toBe(responses.filter(row => row.check).length)
+    const scannerRejections = rows.filter(row => row.event === 'mailgun_attachment_rejected')
+    expect(scannerRejections.map(row => row.requestId)).toEqual(
+      responses.filter(row => row.check === 'attachment_unsafe').map(row => row.requestId))
+    for (const row of scannerRejections) {
+      expect(Object.keys(row).sort().join(',')).toBe('event,level,msg,requestId,service,time')
+    }
+    expect(warnings.length).toBe(responses.filter(row => row.check && row.check !== 'attachment_unsafe').length)
     for (const { requestId, status, check } of responses) {
       const matching = warnings.filter(row => row.requestId === requestId)
-      expect(matching.length).toBe(check ? 1 : 0)
-      if (check) {
+      expect(matching.length).toBe(check && check !== 'attachment_unsafe' ? 1 : 0)
+      if (check && check !== 'attachment_unsafe') {
         const warning = matching[0]
         expect(Object.keys(warning).sort().join(',') === 'check,event,level,msg,requestId,service,time').toBe(true)
         expect(warning.level).toBe(40)
@@ -530,7 +536,12 @@ describe('Mailgun Dev receiver', () => {
     await send(envelope).expect(200, '')
     const admitted = await expectRegistered(target, tokens.get(member), cleanId, signedBody, signedAttachment)
     scanner.reply = 'stream: Local.Test.UNOFFICIAL FOUND\0'
-    await send(sign(formFor(target, '<hosted-unsafe@example.com>'))).expect(406, '')
+    const unsafeId = '<hosted-unsafe@example.com>'
+    const unsafeEnvelope = sign(formFor(target, unsafeId))
+    await checkReceiverLogs([target.mailbox, target.id, signingKey, unsafeEnvelope.signature, signedBody, unsafeId], async observe => {
+      await observe(send({ ...unsafeEnvelope, signature: '0'.repeat(64) }), 406)
+      await observe(send(unsafeEnvelope), 406, 'attachment_unsafe')
+    })
     expect(isDeepStrictEqual(await screeningState(), admitted)).toBe(true)
     expect(scanner.versionQueries).toBe(5)
     expect(scanner.submissions).toEqual([signedAttachment, signedAttachment])

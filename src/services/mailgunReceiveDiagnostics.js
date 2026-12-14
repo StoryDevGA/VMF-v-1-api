@@ -5,7 +5,7 @@ const checks = new Set([
   'signing_key_configuration', 'sponsor_configuration', 'database_connection',
   'signature_verification', 'message_normalization', 'spam_assessment', 'receiving_window',
   'address_lookup', 'sponsor_lookup', 'target_lookup', 'entitlement', 'receipt_lookup',
-  'address_claim', 'receipt_write', 'audit_write', 'scanner_definitions', 'attachment_scan',
+  'address_claim', 'receipt_write', 'audit_write', 'scanner_definitions', 'attachment_scan', 'attachment_unsafe',
   'attachment_extraction', 'governed_admission', 'transaction', 'graph_finalization',
 ])
 const context = new AsyncLocalStorage()

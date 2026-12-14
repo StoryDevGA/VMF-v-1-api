@@ -46,7 +46,12 @@ router.post('/mailgun/json', (req, res, next) => {
       deliveryHash: emailDigest(signature), receivedAt: new Date() })
     return res.status(200).end()
   } catch (error) {
-    if (error?.inboundRejection) return res.status(406).end()
+    if (error?.inboundRejection) {
+      if (mailgunFailedCheck('receiver_processing', error) === 'attachment_unsafe') {
+        logger.warn({ event: 'mailgun_attachment_rejected', requestId: req.requestId }, 'Mailgun attachment rejected by scanner')
+      }
+      return res.status(406).end()
+    }
     return mailgunUnavailable(req, res, 'receiver_processing', error)
   }
 }))

@@ -248,7 +248,10 @@ async function receiveAtMappedAddress({ message: input, operator, addressBinding
   if (bytes.length !== message.attachment.sizeBytes) throw rejectEmail()
   const verdict = await withMailgunCheck('attachment_scan', () =>
     scanInboundAttachment(bytes, env.inboundEmailClamdPort, { requireCurrentDefinitions: hosted }))
-  if (verdict === 'unsafe') throw rejectEmail()
+  if (verdict === 'unsafe') {
+    const rejection = rejectEmail()
+    throw await withMailgunCheck('attachment_unsafe', () => { throw rejection })
+  }
   if (verdict !== 'clean') throw mailgunCheckError('attachment_scan', 'Inbound attachment screening unavailable.')
   const writeReceipt = async (session, target, audit, details) => {
     if (!audit?._id) throw mailgunCheckError('audit_write', 'Inbound email audit unavailable.')
