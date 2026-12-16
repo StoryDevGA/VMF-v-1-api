@@ -199,10 +199,18 @@ export const verifyRecordedSyntheticReviewForLock = async ({ runtime, session, l
     && validScope(reviewAudit.scope) && String(reviewAudit.resourceId) === p.runtimeInstanceId
     && String(reviewAudit.actorUserId) === w.reviewerId && membershipHash(reviewAudit.diff?.nextValue?.review) === w.reviewHash,
   'RECORDED_REVIEW_AUDIT_INVALID')
-  const basis = await (deps.compileMaterial || compileQualifiedRevisionMaterial)(runtime, session)
+  const historicalLockedRead = runtime.status === 'LOCKED' && runtime.framework_state?.lock?.locked === true
+    && Boolean(lockAudit) && signed(lockAudit) && lockAudit.action === 'RUNTIME_ACTION_EXECUTED'
+    && lockAudit.resourceType === 'RuntimeInstance' && String(lockAudit.resourceId) === p.runtimeInstanceId
+    && validScope(lockAudit.scope) && lockAudit.diff?.actionKey === 'LOCK_RECORD'
+    && lockAudit.diff?.syntheticTestStateTransition?.to === runtime.stateVersion
+    && Boolean(lockAudit.diff?.recordedReviewCompletion) && !lockAudit.diff.syntheticTestCompletion
+  const basis = await (deps.compileMaterial || compileQualifiedRevisionMaterial)(runtime, session, { historicalLockedRead })
   const refresh = basis.materialHash === w.materialHash ? null : await verifySourceRefresh({ runtime, basis, read, signed, session })
   const anchor = refresh || { stateVersion: w.stateVersion, updatedAt: w.completedAt }
-  const population = await (deps.compilePopulation || compileReviewPopulation)({ ...runtime, id: String(runtime._id || runtime.id) }, session, Date.now() + 5500)
+  const population = await (deps.compilePopulation || compileReviewPopulation)({ ...runtime, id: String(runtime._id || runtime.id) }, session, Date.now() + 5500, undefined, {
+    historicalLockedRead, legacySignedPopulation: !Object.hasOwn(receipt.manifest, 'binding'),
+  })
   need(population.summary.complete && population.summary.confirmedReadinessBlockers === 0
     && population.populationHash === w.populationHash && membershipHash(population.manifest) === w.populationHash,
   'RECORDED_COMPLETION_STALE')

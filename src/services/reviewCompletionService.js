@@ -44,6 +44,10 @@ const load = async (args, session, deadline, readBudget) => {
 const currentFilter = (scope) => ({ ...scope, $or: [
   { current: true }, { isCurrent: true }, { stateStatus: 'CURRENT' }, { status: 'CURRENT' },
 ] })
+const legacyEvidenceFields = ['evidenceObjectId', 'sourceId', 'sourceType', 'lineageRef',
+  'extractedFact', 'reviewStatus', 'acceptanceState', 'validationStatus', 'contentHash', 'truthHash', 'lineageHash']
+const legacySourceFields = ['sourceId', 'sourceType', 'sourceRef', 'lineageRef', 'contentHash']
+const legacyProjection = (row, fields) => Object.fromEntries(fields.map(field => [field, row[field] ?? null]))
 const semanticEvidence = (row) => ({ ...Object.fromEntries(['evidenceObjectId', 'sourceId', 'sourceType', 'lineageRef',
   'extractedFact', 'reviewStatus', 'acceptanceState', 'validationStatus', 'contentHash', 'truthHash', 'lineageHash',
   'evidenceSupport', 'reviewRationale']
@@ -52,7 +56,9 @@ const semanticSource = (row) => ({ ...Object.fromEntries(['sourceId', 'sourceTyp
   .map((field) => [field, row[field] ?? null])), ...projectOriginalContentReference(row), ...projectCustomerSuppliedResearch(row) })
 
 // Server-only minimal projections reuse the complete SS-040 inventory scan. UI filters never enter this read.
-const compile = async (runtime, session, deadline, readBudget) => {
+const historicalDecisionFields = new Set(['acceptedBy', 'acceptanceTimestamp', 'rejectedBy', 'rejectionTimestamp'])
+const compile = async (runtime, session, deadline, readBudget, { historicalLockedRead = false, legacySignedPopulation = false } = {}) => {
+  const legacy = historicalLockedRead && legacySignedPopulation
   const scope = scopeFor(runtime), version = requireCanonicalRuntimeStateVersion(runtime)
   const pack = runtime.framework_state?.evidence_pack || {}
   let candidates = pack.discoveryHealth?.contradictionCandidates
@@ -127,7 +133,10 @@ const compile = async (runtime, session, deadline, readBudget) => {
           || !['PENDING', 'ACCEPTED', 'REJECTED'].includes(row.reviewStatus)))
           fail('REVIEW_POPULATION_UNKNOWN', 'An evidence decision state cannot be verified.')
         if (kind === 'evidence' && ['reviewRationale', 'acceptedBy', 'acceptanceTimestamp', 'rejectedBy', 'rejectionTimestamp']
-          .some((field) => key(decision[field]) !== key(row[field])))
+          .some((field) => {
+            if (!historicalLockedRead || !historicalDecisionFields.has(field)) return key(decision[field]) !== key(row[field])
+            return Object.hasOwn(row, field) && row[field] !== decision[field]
+          }))
           fail('REVIEW_DECISION_PROOF_MISSING', 'Canonical and recorded evidence decision details do not reconcile.')
         if (kind === 'evidence' && decision.reviewRationale != null
           && (typeof decision.reviewRationale !== 'string' || decision.reviewRationale.trim().length < 10
@@ -139,7 +148,9 @@ const compile = async (runtime, session, deadline, readBudget) => {
           if (!mongoose.isValidObjectId(actor) || typeof time !== 'string' || !Number.isFinite(Date.parse(time)))
             fail('REVIEW_DECISION_PROOF_MISSING', 'An evidence disposition has no verifiable actor and time. Inspect its governed decision history.')
         }
-        const semanticHash = snapshotHash(kind === 'evidence' ? { evidence: semanticEvidence(row), decision } : semanticSource(row))
+        const semanticHash = snapshotHash(kind === 'evidence'
+          ? { evidence: legacy ? legacyProjection(row, legacyEvidenceFields) : semanticEvidence(row), decision }
+          : legacy ? legacyProjection(row, legacySourceFields) : semanticSource(row))
         let support, capture
         if (kind === 'evidence' && row.evidenceSupport !== undefined) {
           const { exactExcerpt, ...metadata } = validateEvidenceSupport(row.evidenceSupport, { sourceId: row.sourceId })
@@ -209,6 +220,11 @@ const compile = async (runtime, session, deadline, readBudget) => {
       revisionNumber: runtime.revision?.revisionNumber ?? null },
     evidence: [...semantic.evidence.values()].sort((a, b) => a.id.localeCompare(b.id)),
     sources: [...semantic.sources.values()].sort((a, b) => a.id.localeCompare(b.id)), contradictions }
+  if (legacy) {
+    delete manifest.binding
+    manifest.evidence = manifest.evidence.map(({ id, basisHash, status }) => ({ id, basisHash, status }))
+    manifest.sources = manifest.sources.map(({ id, basisHash }) => ({ id, basisHash }))
+  }
   bound(manifest)
   const pendingEvidence = manifest.evidence.filter((item) => item.status === 'PENDING').length
   const pendingFindings = contradictions.filter((item) => !['NOT_CONTRADICTORY', 'CONFIRMED'].includes(item.status)).length

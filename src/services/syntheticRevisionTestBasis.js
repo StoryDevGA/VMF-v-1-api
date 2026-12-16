@@ -53,6 +53,9 @@ export const verifySyntheticRevisionTransitions = async (runtime, session, deps 
   }
   need(version === p.initialStateVersion && timestamp === p.initialUpdatedAt, 'STATE_TRANSITION_BOUND')
 }
+// Only the signed historical reader opts into the older typed evidence shape.
+const historicalDecisionFields = ['acceptedBy', 'acceptanceTimestamp', 'rejectedBy', 'rejectionTimestamp']
+
 export const compileQualifiedRevisionMaterial = async (runtime, session, deps = {}) => {
   const read = deps.readRows || syntheticRevisionRows
   const scope = Object.fromEntries(['customerId', 'tenantId'].map(key => [key, new mongoose.Types.ObjectId(p[key])]))
@@ -104,8 +107,15 @@ export const compileQualifiedRevisionMaterial = async (runtime, session, deps = 
     need(new Set(rows[key].map(row => row[identity])).size === mapped.rows[key].length, 'DUPLICATE_MEMBER')
     for (const expected of mapped.rows[key]) {
       const actual = rows[key].find(row => row[identity] === expected[identity])
-      need(actual && membershipHash(fields(model.hydrate(actual).toObject()))
-        === membershipHash(fields(model.hydrate(expected).toObject())), 'TYPED_ROOT_MISMATCH')
+      need(actual, 'TYPED_ROOT_MISMATCH')
+      const projected = fields(model.hydrate(expected).toObject())
+      if (key === 'evidenceObjects' && deps.historicalLockedRead === true) {
+        for (const field of historicalDecisionFields) {
+          if (!Object.hasOwn(actual, field)) delete projected[field]
+          else need(actual[field] === expected[field], 'TYPED_ROOT_MISMATCH')
+        }
+      }
+      need(membershipHash(fields(model.hydrate(actual).toObject())) === membershipHash(projected), 'TYPED_ROOT_MISMATCH')
     }
   }
   const candidates = pack.discoveryHealth?.contradictionCandidates
