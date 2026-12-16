@@ -1,10 +1,11 @@
+import { POST_LOCK_CAPABILITY_POLICY_BYTES, POST_LOCK_CAPABILITY_RESPONSE_BYTES } from './postLockDiscoveryPolicyContract.js'
 import { z } from 'zod'
 import { membershipJson } from './runtimeEvidenceSnapshotContract.js'
 import { postLockBindingSchema } from './postLockEvidenceIntakeContract.js'
 
 export const POST_LOCK_OPERATIONAL_CAPABILITY_VERSION = 'post-lock-evidence-operational-capability.v1'
-export const OPERATIONAL_CAPABILITY_RESPONSE_BYTES = 16 * 1024
-export const OPERATIONAL_CAPABILITY_POLICY_BYTES = 512 * 1024
+export const OPERATIONAL_CAPABILITY_RESPONSE_BYTES = POST_LOCK_CAPABILITY_RESPONSE_BYTES
+export const OPERATIONAL_CAPABILITY_POLICY_BYTES = POST_LOCK_CAPABILITY_POLICY_BYTES
 export const OPERATIONAL_CAPABILITY_INDEX_BYTES = 64 * 1024
 export const OPERATIONAL_CAPABILITY_INDEX_COUNT = 32
 export const OPERATIONAL_CAPABILITY_BLOCKERS = Object.freeze(['VMF_UPDATE_REQUIRED', 'CONTROLLED_REPLAY_ISOLATED',

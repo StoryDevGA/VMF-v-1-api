@@ -4,7 +4,7 @@ import { attachNativeControlledReplayIsolation, assertNoControlledReplayIsolatio
   controlledReplayIsolationWrite, controlledReplayIsolationAudit, controlledReplayIsolationRollback } from './controlledReplayIsolationService.js'
 import { PROVIDER_FREE_SEARCH_FIXTURE } from './controlledReplayAcquisitionService.js'
 import { resolveInstalledPackageDiscoveryPolicy, summarizeDiscoveryPolicyResolution,
-  permitsLocalDiscoveryCandidateAcquisition, fenceInstalledDiscoveryPolicy } from './discoveryPolicyContract.js'
+  permitsLocalDiscoveryCandidateAcquisition, fenceInstalledDiscoveryPolicy, resolveDiscoveryPolicyForEvidenceFreeze } from './discoveryPolicyContract.js'
 import { lookupAcquisitionRequest, startAcquisitionRun, executeAcquisitionBuild, withAcquisitionTransaction,
   replayRegisteredProviderFreeSearchRequest, replayPublicResearchRequest,
   recordAcquisitionTerminal, readCommittedAcquisition, handleAcquisitionFailure, bindAcquisitionSourceProcessing, assertAcquisitionResearchConfigurationCurrent } from './acquisitionRunService.js'
@@ -1721,7 +1721,7 @@ const persistActionWithAudit = async ({
             am02PreviewBinding: { $exists: false },
           }, { session })
           const lockPackage = await FrameworkPackage.findById(runtimeInstance.packageId).session(session)
-          const lockPolicy = await resolveInstalledPackageDiscoveryPolicy({ frameworkPackage: lockPackage, runtimeInstance: lockedRuntime, session })
+          const lockPolicy = await resolveDiscoveryPolicyForEvidenceFreeze({ frameworkPackage: lockPackage, runtimeInstance: lockedRuntime, session })
           const dependency = lockPackage?.dependencyLock
           const dependencyHash = dependency?.snapshotHash || dependency?.hash
           if (!['LEGACY_FALLBACK', 'CONFIGURED_LOCAL'].includes(lockPolicy.status)

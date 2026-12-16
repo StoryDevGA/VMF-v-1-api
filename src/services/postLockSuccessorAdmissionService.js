@@ -6,6 +6,10 @@ import RuntimeEvidenceObject from '../models/RuntimeEvidenceObject.js'
 import RuntimeStateSection from '../models/RuntimeStateSection.js'
 import AuditLog from '../models/AuditLog.js'
 import { readVerifiedPostLockImpactContext } from './postLockImpactDecisionService.js'
+import { assertPostLockV2ActionPrerequisite } from './postLockPolicyActionAuthorityService.js'
+import { controlledV2Scope, prepareControlledV2 } from './postLockEvidenceIntakeService.js'
+import { verifyPostLockIntakeContinuity } from './postLockIntakeContinuityContract.js'
+import { POST_LOCK_ADMISSION_VERSION_V2, POST_LOCK_ADMISSION_RECEIPT_V2 } from './postLockSuccessorAdmissionContract.js'
 import { assertPostLockRecordingBinding } from './postLockEvidenceIntakeContract.js'
 import { attachNativeControlledReplayIsolation, assertNoControlledReplayIsolation } from './controlledReplayIsolationService.js'
 import { generateChecksum } from './governanceAudit/checksumService.js'
@@ -55,14 +59,68 @@ export const readPostLockRevisionAdmissionContext = async (args, session) => {
   requireValue(sourceRow, 'POST_LOCK_ADMISSION_RECEIPT_UNVERIFIED')
   const child = await read(() => RuntimeInstance.findOne({ customerId: ctx.scope.customerId, tenantId: ctx.scope.tenantId,
     'revision.parentRuntimeId': sourceRuntimeInstance._id }).setOptions(options(session)).lean())
-  return { ...ctx, request, operationPayloadHash, sourceRuntimeInstance, sourceRow, child, actorUserId: String(args.actorUserId) }
+  const frameworkPackage = await read(() => FrameworkPackage.findOne({ _id: sourceRuntimeInstance.packageId })
+    .setOptions(options(session)).lean())
+  const v2 = request.contractVersion === POST_LOCK_ADMISSION_VERSION_V2
+  let verifiedV2
+  if (v2) {
+    requireValue(controlledV2Scope() && typeof args.readersForScope === 'function' && ctx.submission.factsHash
+      && ctx.submission.receipt.recordVersion === 'v2', 'POST_LOCK_ADMISSION_POLICY_UNAVAILABLE', 409)
+    requireValue(request.expectedSubmissionDigest === ctx.submission.requestDigest
+      && equal(request.expectedBinding, ctx.submission.binding)
+      && request.expectedFactsHash === ctx.submission.factsHash
+      && request.expectedImpactHeadHash === ctx.history.headHash, 'POST_LOCK_ADMISSION_STALE', 409)
+    const impact = ctx.history.entries.at(-1)
+    requireValue(impact?.disposition === 'SUCCESSOR_REVISION_REQUIRED', 'POST_LOCK_ADMISSION_DISPOSITION_BLOCKED', 409)
+    const prepared = await prepareControlledV2(args, {
+      binding: ctx.submission.binding, intakeEvidenceId: ctx.submission.intakeEvidenceId, source: ctx.submission.source,
+      intakeFactsV2: ctx.row.postLockAssociation.intakeFactsV2,
+    }, ctx.runtime, session, args.readersForScope, { operation: 'admission', disposition: impact.disposition })
+    requireValue(prepared.factsHash === request.expectedFactsHash, 'POST_LOCK_ADMISSION_STALE', 409)
+    const impactAudit = await read(() => AuditLog.findById(impact.auditId).setOptions(options(session)).lean())
+    requireValue(impactAudit?.diff && String(impactAudit._id) === impact.auditId, 'POST_LOCK_ADMISSION_RECEIPT_UNVERIFIED')
+    verifiedV2 = {
+      facts: prepared.facts, reader: prepared.readers.readVerifiedHumanActionReceipt,
+      intakeRef: { recordId: ctx.submission.receipt.id, recordVersion: 'v2', recordHash: ctx.submission.receipt.recordHash },
+      impactRef: { recordId: impact.auditId, recordVersion: 'v2', recordHash: generateChecksum(impactAudit.diff) },
+      allowedDispositions: prepared.policy.actionAuthorities.admission.allowedDispositions,
+    }
+  } else {
+    await assertPostLockV2ActionPrerequisite({ pack: frameworkPackage, runtime: sourceRuntimeInstance, session,
+      actorUserId: args.actorUserId, operation: 'admission', disposition: 'SUCCESSOR_REVISION_REQUIRED' })
+  }
+  return { ...ctx, request, operationPayloadHash, sourceRuntimeInstance, sourceRow, child, verifiedV2,
+    actorUserId: String(args.actorUserId), frameworkPackage }
 }
 export const requirePostLockRevisionAdmissionPolicy = async (ctx, session) => {
-  const frameworkPackage = await read(() => FrameworkPackage.findOne({ _id: ctx.sourceRuntimeInstance.packageId })
-    .setOptions(options(session)).lean())
+  const { frameworkPackage } = ctx
+  if (ctx.verifiedV2) return frameworkPackage
   const policyHash = assertPostLockRecordingBinding({ frameworkPackage, runtime: ctx.sourceRuntimeInstance, operation: 'admission' })
   requireValue(policyHash === ctx.submission.binding.policyHash, 'POST_LOCK_ADMISSION_POLICY_UNAVAILABLE', 409)
   return frameworkPackage
+}
+export const verifyControlledV2Successor = async (ctx, child, receipt) => {
+  if (!ctx.verifiedV2) return
+  const predecessorRuntimeId = String(child.revision?.parentRuntimeId ?? '')
+  const target = {
+    customerId: String(child.customerId), tenantId: String(child.tenantId),
+    predecessorRuntimeId, runtimeInstanceId: String(child._id), revisionNumber: child.revision?.revisionNumber,
+    stateVersion: receipt?.target.stateVersion ?? child.stateVersion,
+  }
+  requireValue(target.revisionNumber === ctx.request.expectedSuccessorRevision
+    && (receipt ? receipt.target.runtimeInstanceId === target.runtimeInstanceId && receipt.request.expectedSuccessorState === 'UNCREATED'
+      : !ctx.child && ctx.request.expectedSuccessorState === 'UNCREATED'), 'POST_LOCK_ADMISSION_STALE', 409)
+  const { facts, reader, intakeRef, impactRef, allowedDispositions } = ctx.verifiedV2
+  const continuity = await verifyPostLockIntakeContinuity({
+    verifiedFacts: facts, itemLocatorHash: generateChecksum(ctx.submission.source.locator), intakeRef,
+    readVerifiedHumanActionReceipt: reader, admission: {
+      impactRef, allowedDispositions, resolvedSuccessor: target, expectedSuccessor: {
+        ...target, customerId: ctx.request.expectedBinding.customerId, tenantId: ctx.request.expectedBinding.tenantId,
+        predecessorRuntimeId: ctx.request.expectedBinding.runtimeInstanceId, revisionNumber: ctx.request.expectedSuccessorRevision,
+      },
+    },
+  })
+  requireValue(continuity.status === 'VERIFIED', 'POST_LOCK_ADMISSION_RECEIPT_UNVERIFIED', 409)
 }
 const memberScope = runtime => ({ customerId: runtime.customerId, tenantId: runtime.tenantId,
   runtimeInstanceId: runtime._id, runtimeInstanceKey: runtime.runtimeInstanceKey })
@@ -105,7 +163,8 @@ export const stagePostLockSuccessorCandidates = ({ ctx, child, auditId, auditSig
 }
 export const createPostLockAdmissionReceipt = async ({ args, ctx, child, plan, session }) => {
   const basis = initialBasis(child, await readInitialMembers(child, session)), admission = plan.source.postLockOrigin.admission
-  return parsePostLockAdmissionReceipt({ contractVersion: 'post-lock-admission-receipt.v1', admissionId: plan.admissionId,
+  return parsePostLockAdmissionReceipt({
+    contractVersion: ctx.verifiedV2 ? POST_LOCK_ADMISSION_RECEIPT_V2 : 'post-lock-admission-receipt.v1', admissionId: plan.admissionId,
     requestKey: ctx.request.requestKey, nestedRequestPayloadHash: plan.payloadHash, operationPayloadHash: ctx.operationPayloadHash,
     request: ctx.request, expectedUpdatedAt: args.payload.expectedUpdatedAt, revisionReason: String(args.payload.reason || '').trim(),
     actorUserId: String(args.actorUserId), admittedAt: admission.admittedAt, target: admission.target,
@@ -239,5 +298,6 @@ export const readPostLockAdmissionReplay = async (ctx, session) => {
     && receipt.admissionId === postLockAdmissionId(ctx.request), 'POST_LOCK_ADMISSION_IDEMPOTENCY_CONFLICT', 409)
   requireValue(pendingReceipt !== undefined, 'POST_LOCK_ADMISSION_RECEIPT_UNVERIFIED')
   const child = await verifyPostLockAdmissionReadback({ ctx, child: ctx.child, receipt, session })
+  await verifyControlledV2Successor(ctx, child, receipt)
   return { child, receipt }
 }

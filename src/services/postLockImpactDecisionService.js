@@ -5,10 +5,13 @@ import AuditLog from '../models/AuditLog.js'
 import auditService from './auditService.js'
 import { assertRuntimePermission } from './runtimeInstanceService.js'
 import { assertNoControlledReplayIsolation } from './controlledReplayIsolationService.js'
-import { readVerifiedPostLockEvidenceContext, withPostLockEvidenceTransaction } from './postLockEvidenceIntakeService.js'
+import { controlledV2Scope, prepareControlledV2, readVerifiedPostLockEvidenceContext, withPostLockEvidenceTransaction } from './postLockEvidenceIntakeService.js'
+import { assertPostLockV2ActionPrerequisite } from './postLockPolicyActionAuthorityService.js'
 import { assertPostLockRecordingBinding } from './postLockEvidenceIntakeContract.js'
 import { generateChecksum } from './governanceAudit/checksumService.js'
-import { POST_LOCK_IMPACT_VERSION, POST_LOCK_IMPACT_HISTORY_VERSION, POST_LOCK_IMPACT_HISTORY_MAX_BYTES,
+import { verifyPostLockIntakeContinuity } from './postLockIntakeContinuityContract.js'
+import { buildPostLockHumanAuditEvent } from './postLockHumanActionAuditContract.js'
+import { POST_LOCK_IMPACT_VERSION, POST_LOCK_IMPACT_V2, POST_LOCK_IMPACT_HISTORY_VERSION, POST_LOCK_IMPACT_HISTORY_MAX_BYTES,
   POST_LOCK_IMPACT_HISTORY_MAX_COUNT, parsePostLockImpactRequest, postLockImpactError,
   postLockImpactPayloadHash, postLockImpactDecisionId, postLockImpactDecisionHash, postLockImpactMaterial,
   assertPostLockImpactHistory, postLockImpactHistoryBytes, publicPostLockImpactEntry } from './postLockImpactDecisionContract.js'
@@ -31,8 +34,19 @@ const read = async (work, { readBudget } = {}) => {
 }
 const scopeFor = runtime => ({ customerId: new mongoose.Types.ObjectId(runtime.customerId),
   tenantId: new mongoose.Types.ObjectId(runtime.tenantId), runtimeInstanceId: new mongoose.Types.ObjectId(runtime.id) })
-const auditDiff = (entry, row) => ({ contractVersion: POST_LOCK_IMPACT_VERSION, submissionId: entry.submissionId,
-  evidenceRowId: String(row._id), decisionHash: entry.decisionHash, decision: postLockImpactMaterial(entry) })
+const impactAuditEventV2 = (entry, ctx) => buildPostLockHumanAuditEvent({
+  operation: 'impact', actorUserId: entry.reviewerUserId, material: {
+    contractVersion: POST_LOCK_IMPACT_V2, recordVersion: 'v2', submissionId: entry.submissionId,
+    evidenceRowId: String(ctx.row._id), decisionHash: entry.decisionHash, previousDecisionHash: entry.previousDecisionHash,
+    submissionRequestDigest: entry.submissionRequestDigest, factsHash: entry.factsHash, intakeRef: entry.intakeRef,
+    item: { evidenceId: ctx.submission.intakeEvidenceId, contentHash: ctx.submission.source.contentHash, binding: entry.binding },
+    itemLocatorHash: generateChecksum(ctx.submission.source.locator),
+    disposition: entry.disposition, rationale: entry.rationale, reviewedBy: entry.reviewerUserId, decidedAt: entry.decidedAt,
+  },
+})
+const auditDiff = (entry, ctx) => entry.contractVersion === POST_LOCK_IMPACT_V2 ? impactAuditEventV2(entry, ctx).diff
+  : { contractVersion: POST_LOCK_IMPACT_VERSION, submissionId: entry.submissionId,
+    evidenceRowId: String(ctx.row._id), decisionHash: entry.decisionHash, decision: postLockImpactMaterial(entry) }
 const assertArgs = args => requireValue(/^[a-f0-9]{64}$/.test(args.submissionId || ''), 'POST_LOCK_IMPACT_REQUEST_INVALID', 422)
 
 const context = async (args, session, { readBudget } = {}) => {
@@ -50,7 +64,7 @@ const context = async (args, session, { readBudget } = {}) => {
   return { ...original, scope, row, history, present }
 }
 const verifyHistoryAudits = async (ctx, session, { readBudget } = {}) => {
-  const { history, row, runtime, scope } = ctx
+  const { history, runtime, scope } = ctx
   if (!history.entries.length) return { verified: true, reason: null }
   // Query by receipt IDs first. Filtering out a wrong-scope existing receipt
   // would incorrectly present corruption as an absent/expired receipt.
@@ -66,7 +80,10 @@ const verifyHistoryAudits = async (ctx, session, { readBudget } = {}) => {
       && String(audit.resourceId) === String(scope.runtimeInstanceId) && String(audit.actorUserId) === entry.reviewerUserId
       && audit.signatureVersion === entry.auditSignatureVersion
       && ['customerId', 'tenantId', 'runtimeInstanceId'].every(key => String(audit.scope?.[key]) === String(scope[key]))
-      && audit.scope?.runtimeInstanceKey === runtime.runtimeInstanceKey && equal(audit.diff, auditDiff(entry, row))
+      && audit.scope?.runtimeInstanceKey === runtime.runtimeInstanceKey && equal(audit.diff, auditDiff(entry, ctx))
+      && (entry.contractVersion !== POST_LOCK_IMPACT_V2 || (audit.signatureVersion === 3 && audit.actorType === 'USER'
+        && audit.isSystemEvent === false && !audit.systemActor && !audit.systemEventType
+        && entry.intakeRef.recordHash === ctx.submission.receipt.recordHash))
       && AuditLog.hydrate(audit).verifySignature(), 'POST_LOCK_IMPACT_AUDIT_UNVERIFIED')
   }
   return missing ? { verified: false, reason: 'POST_LOCK_IMPACT_AUDIT_NOT_RECORDED' } : { verified: true, reason: null }
@@ -74,9 +91,11 @@ const verifyHistoryAudits = async (ctx, session, { readBudget } = {}) => {
 const requireUpdate = (args, ctx, session, { readBudget } = {}) => assertRuntimePermission({ actorUserId: args.actorUserId, scopes: args.scopes,
   customerId: ctx.runtime.customerId, tenantId: ctx.runtime.tenantId, permission: 'VMF_UPDATE', session, maxTimeMS: 2000,
   ...(readBudget ? { ...readBudget(), readBudget } : {}) })
-const reviewPolicy = async (ctx, session, { readBudget } = {}) => {
+const reviewPolicy = async (ctx, session, { readBudget, actorUserId, disposition } = {}) => {
   const pack = await read(() => FrameworkPackage.findOne({ _id: ctx.runtime.packageId })
     .setOptions(options(session, readBudget)).lean(), { readBudget })
+  if (actorUserId) await assertPostLockV2ActionPrerequisite({ pack, runtime: ctx.runtime, session,
+    actorUserId, operation: 'impact', disposition })
   const hash = assertPostLockRecordingBinding({ frameworkPackage: pack, runtime: ctx.runtime, operation: 'impact' })
   requireValue(hash === ctx.submission.binding.policyHash, 'POST_LOCK_IMPACT_POLICY_UNAVAILABLE', 409)
 }
@@ -158,9 +177,32 @@ export const readPostLockImpactHistory = async args => {
   })
 }
 
-export const recordPostLockImpactDecision = async args => {
+const verifiedControlledImpact = async (args, ctx, request, session, readersForScope) => {
+  requireValue(controlledV2Scope() && typeof readersForScope === 'function'
+    && ctx.submission.factsHash && ctx.submission.receipt.recordVersion === 'v2', 'POST_LOCK_IMPACT_POLICY_UNAVAILABLE', 409)
+  const prepared = await prepareControlledV2(args, {
+    binding: ctx.submission.binding, intakeEvidenceId: ctx.submission.intakeEvidenceId, source: ctx.submission.source,
+    intakeFactsV2: ctx.row.postLockAssociation.intakeFactsV2,
+  }, ctx.runtime, session, readersForScope, { operation: 'impact', disposition: request.disposition })
+  requireValue(prepared.factsHash === ctx.submission.factsHash && prepared.factsHash === request.expectedFactsHash,
+    'POST_LOCK_IMPACT_STALE', 409)
+  const intakeRef = { recordId: ctx.submission.receipt.id,
+    recordVersion: ctx.submission.receipt.recordVersion, recordHash: ctx.submission.receipt.recordHash }
+  const continuity = await verifyPostLockIntakeContinuity({
+    verifiedFacts: prepared.facts, itemLocatorHash: generateChecksum(ctx.submission.source.locator), intakeRef,
+    readVerifiedHumanActionReceipt: prepared.readers.readVerifiedHumanActionReceipt,
+  })
+  requireValue(continuity.status === 'VERIFIED', 'POST_LOCK_IMPACT_POLICY_UNAVAILABLE', 409)
+  return { factsHash: prepared.factsHash, intakeRef }
+}
+
+export const recordPostLockImpactDecision = async (args, { readersForScope } = {}) => {
   assertArgs(args)
   const request = parsePostLockImpactRequest(args.payload)
+  const v2 = request.contractVersion === POST_LOCK_IMPACT_V2
+  if (v2 && (!controlledV2Scope() || typeof readersForScope !== 'function')) {
+    throw postLockImpactError('POST_LOCK_IMPACT_POLICY_UNAVAILABLE', 409)
+  }
   requireValue(/^[a-f0-9]{24}$/.test(String(args.actorUserId || '')), 'POST_LOCK_IMPACT_REQUEST_INVALID', 422)
   const actor = String(args.actorUserId), payloadHash = postLockImpactPayloadHash(request, actor, args.submissionId)
   const decisionId = postLockImpactDecisionId(args.submissionId, request.requestKey)
@@ -168,20 +210,22 @@ export const recordPostLockImpactDecision = async args => {
     const ctx = await context(args, session)
     assertNoControlledReplayIsolation(ctx.runtime)
     await requireUpdate(args, ctx, session)
-    await reviewPolicy(ctx, session)
+    requireValue(v2 === Boolean(ctx.submission.factsHash), 'POST_LOCK_IMPACT_POLICY_UNAVAILABLE', 409)
+    const materialProof = v2 ? await verifiedControlledImpact(args, ctx, request, session, readersForScope) : null
+    if (!v2) await reviewPolicy(ctx, session, { actorUserId: actor, disposition: request.disposition })
     const verified = await verifyHistoryAudits(ctx, session)
     requireValue(verified.verified, verified.reason)
     const prior = ctx.history.entries.find(entry => entry.requestKey === request.requestKey)
     if (prior) {
       requireValue(prior.payloadHash === payloadHash && prior.reviewerUserId === actor, 'POST_LOCK_IMPACT_IDEMPOTENCY_CONFLICT', 409)
-      return { contractVersion: POST_LOCK_IMPACT_VERSION, submissionId: args.submissionId, intakeStatus: 'PENDING_REVIEW',
+      return { contractVersion: request.contractVersion, submissionId: args.submissionId, intakeStatus: 'PENDING_REVIEW',
         decision: publicPostLockImpactEntry(prior, true, ctx.history.headHash), verification: { status: 'VERIFIED', reason: null },
         observedHeadHash: ctx.history.headHash, replayed: true, admissionAvailable: false }
     }
     requireValue(request.expectedSubmissionDigest === ctx.submission.requestDigest && equal(request.expectedBinding, ctx.submission.binding)
       && request.expectedHeadHash === ctx.history.headHash, 'POST_LOCK_IMPACT_STALE', 409)
     requireValue(ctx.history.entries.length < POST_LOCK_IMPACT_HISTORY_MAX_COUNT, 'POST_LOCK_IMPACT_CAPACITY', 409)
-    const material = { contractVersion: POST_LOCK_IMPACT_VERSION, decisionId, payloadHash, requestKey: request.requestKey,
+    const material = { ...materialProof, contractVersion: request.contractVersion, decisionId, payloadHash, requestKey: request.requestKey,
       sequence: ctx.history.entries.length + 1, submissionId: args.submissionId, submissionRequestDigest: ctx.submission.requestDigest,
       binding: ctx.submission.binding, reviewerUserId: actor, authority: 'VMF_UPDATE', disposition: request.disposition,
       rationale: request.rationale, decidedAt: new Date().toISOString(), previousDecisionHash: ctx.history.headHash }
@@ -194,10 +238,11 @@ export const recordPostLockImpactDecision = async args => {
     assertPostLockImpactHistory(assemble(), ctx.row.postLockAssociation)
     let audit
     try {
-      audit = await auditService.log({ actorUserId: actor, action: auditService.AUDIT_ACTIONS.POST_LOCK_IMPACT_DECISION_RECORDED,
-        resourceType: 'RuntimeInstance', resourceId: ctx.scope.runtimeInstanceId,
-        scope: { ...ctx.scope, runtimeInstanceKey: ctx.runtime.runtimeInstanceKey }, requestId: args.auditRequest?.requestId,
-        diff: auditDiff(entry, ctx.row) }, { session, throwOnError: true })
+      const event = v2 ? impactAuditEventV2(entry, ctx)
+        : { actorUserId: actor, action: auditService.AUDIT_ACTIONS.POST_LOCK_IMPACT_DECISION_RECORDED,
+          resourceType: 'RuntimeInstance', resourceId: ctx.scope.runtimeInstanceId,
+          scope: { ...ctx.scope, runtimeInstanceKey: ctx.runtime.runtimeInstanceKey }, diff: auditDiff(entry, ctx) }
+      audit = await auditService.log({ ...event, requestId: args.auditRequest?.requestId }, { session, throwOnError: true })
     } catch (error) {
       if (error.hasErrorLabel?.('TransientTransactionError')) { error.postLockImpactAuditFailure = true; throw error }
       throw postLockImpactError('POST_LOCK_IMPACT_AUDIT_WRITE_FAILED')
@@ -215,7 +260,7 @@ export const recordPostLockImpactDecision = async args => {
     requireValue(changed.matchedCount === 1, 'POST_LOCK_IMPACT_STALE', 409)
     const saved = await context(args, session), receipt = await verifyHistoryAudits(saved, session)
     requireValue(receipt.verified, receipt.reason)
-    return { contractVersion: POST_LOCK_IMPACT_VERSION, submissionId: args.submissionId, intakeStatus: 'PENDING_REVIEW',
+    return { contractVersion: request.contractVersion, submissionId: args.submissionId, intakeStatus: 'PENDING_REVIEW',
       decision: publicPostLockImpactEntry(saved.history.entries.at(-1), true, saved.history.headHash),
       verification: { status: 'VERIFIED', reason: null }, observedHeadHash: saved.history.headHash,
       replayed: false, admissionAvailable: false }

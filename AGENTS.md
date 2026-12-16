@@ -15,6 +15,8 @@
 
 ## New Sprint Thread Preflight (Mandatory)
 
+- Every sprint agent must follow the [workspace HCP standard](../AGENTS.md#human-comprehension-plan-for-every-sprint-mandatory) and [shared template](../docs/references/templates/human-comprehension-plan-template.md) in the parent VMF workspace. Update the sprint’s single numbered plan after each change, verification and review. For each file, trace the trigger through the caller and function to the response, persistence or audit effects, failure behaviour and evidence.
+
 - Every new API or cross-layer sprint thread starts with the root [Sprint Engineering Preflight Standard](../docs/references/sprint-engineering-preflight-standard.md), not with backend code edits.
 - A prior thread summary, existing build, or frontend-only preflight does not replace the API review. Record the backend scope, source authority, contract boundaries, and evidence plan in the shared preflight record under `../docs/generated/harness-runs/<workstream>/<date>-<slug>/`.
 - Before implementation, inspect the relevant routes, controllers, services, models, validators, serializers, authorization, audit events, persistence/indexes, fixtures, focused tests, and client contract dependencies. Identify whether the change is API-only or cross-layer and state the negative and failure paths.

@@ -2051,6 +2051,7 @@ export const buildDependencyLockSnapshot = ({
   lockedAt,
   status = 'PASS',
   discoveryPolicyCapture = {},
+  omitDiscoveryPolicy = false,
 }) => {
   const lockedAtDate = lockedAt instanceof Date ? lockedAt : new Date(lockedAt)
   if (Number.isNaN(lockedAtDate.getTime())) {
@@ -2074,7 +2075,7 @@ export const buildDependencyLockSnapshot = ({
     packageKey: frameworkPackage.packageKey,
     packageVersion: frameworkPackage.version,
     references: buildDependencyLockReferences({ dependencies, lockedAt }),
-    ...discoveryPolicySnapshot(frameworkPackage.discoveryPolicy),
+    ...(omitDiscoveryPolicy ? {} : discoveryPolicySnapshot(frameworkPackage.discoveryPolicy)),
     ...discoveryPolicyCapture,
     ...(dependencies?.uiContract ? { uiContractSnapshot: buildUIContractSnapshot({ dependencies }) } : {}),
   }
@@ -2220,6 +2221,7 @@ const prepareFrameworkPackageDependencyLock = async ({
     lockedAt,
     status: Object.keys(issueDetails).length ? 'FAIL' : status,
     discoveryPolicyCapture: Object.keys(policyDetails).length ? {} : captureInstalledDiscoveryPolicy(frameworkPackage, policyReport),
+    omitDiscoveryPolicy: policyReport.errors.some(error => error.reason === 'POST_LOCK_POLICY_CAPACITY_EXCEEDED'),
   })
 
   return {

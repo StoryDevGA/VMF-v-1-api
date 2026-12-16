@@ -771,7 +771,7 @@ const makePublishedLockMembershipFixture = () => makeRuntimeInstanceDocument({
 
 // Offline transaction simulation uses actual rollover/membership owners. It is
 // not evidence of MongoDB commit/rollback or installed indexes.
-const withLockMembershipTransaction = async (runtime, work, { auditFailure = false, packageFailure = null, unknownCommit = false } = {}) => {
+const withLockMembershipTransaction = async (runtime, work, { auditFailure = false, packageFailure = null, unknownCommit = false, policyPackage } = {}) => {
   const Section = (await import('../models/RuntimeStateSection.js')).default
   const Source = (await import('../models/RuntimeEvidenceSource.js')).default
   const Evidence = (await import('../models/RuntimeEvidenceObject.js')).default
@@ -868,7 +868,8 @@ const withLockMembershipTransaction = async (runtime, work, { auditFailure = fal
           setOptions: jest.fn(value => {
             expect(selectedSession).toBe(session)
             expect(value.maxTimeMS).toBeGreaterThan(0); expect(value.maxTimeMS).toBeLessThanOrEqual(2000)
-            expect(value.timeoutMS).toBeGreaterThan(0); expect(value.timeoutMS).toBeLessThanOrEqual(5500)
+            if (policyPackage) expect(value).not.toHaveProperty('timeoutMS')
+            else { expect(value.timeoutMS).toBeGreaterThan(0); expect(value.timeoutMS).toBeLessThanOrEqual(5500) }
             readOptions = value; return query
           }),
           lean: jest.fn(async () => {
@@ -899,9 +900,9 @@ const withLockMembershipTransaction = async (runtime, work, { auditFailure = fal
     return { modifiedCount: 1 }
   }))
   replace(FrameworkPackage, 'findById', jest.fn(() => {
-    const result = Promise.resolve(makeRendererFrameworkPackage({ workflowBindings: [makeWorkflowBinding('LOCK_RECORD')] }))
+    const result = Promise.resolve((policyPackage || makeRendererFrameworkPackage({ workflowBindings: [makeWorkflowBinding('LOCK_RECORD')] })))
     result.session = () => {
-      const pack = makeRendererFrameworkPackage({ workflowBindings: [makeWorkflowBinding('LOCK_RECORD')] })
+      const pack = (policyPackage || makeRendererFrameworkPackage({ workflowBindings: [makeWorkflowBinding('LOCK_RECORD')] }))
       if (packageFailure === 'status') pack.status = 'DRAFT'
       if (packageFailure === 'dependency-status') pack.dependencyLock.status = 'FAIL'
       if (packageFailure === 'references') pack.dependencyLock.references = []
@@ -947,7 +948,7 @@ const withLockMembershipTransaction = async (runtime, work, { auditFailure = fal
         packageKey: saved.packageKey, version: saved.packageVersion })
       expect(options).toMatchObject({ session, batchSize: 2, maxTimeMS: expect.any(Number) })
       readQueries.push({ name, filter, options })
-      const pack = makeRendererFrameworkPackage({ workflowBindings: [makeWorkflowBinding('LOCK_RECORD')] })
+      const pack = (policyPackage || makeRendererFrameworkPackage({ workflowBindings: [makeWorkflowBinding('LOCK_RECORD')] }))
       const cursor = { maxTimeMS: value => { expect(value).toBeLessThanOrEqual(2000); return cursor },
         limit: value => { expect(value).toBe(2); return cursor }, toArray: async () => {
           if (faults.packageLookup === 'missing') return []
@@ -18970,6 +18971,93 @@ Truth Quality Dimensions; Certification Levels; Blocking Rules; Runtime Warning 
       }),
     }), expect.objectContaining({ session: expect.any(Object) }))
     }, { packageFailure })
+  })
+
+  test('mounted v2 readiness attests the captured policy on a signed frozen basis without granting recording', async () => {
+    const { fillPostLockPolicyReadinessBudget, makePostLockDiscoveryPolicyV2Fixture } = await import('./fixtures/postLockDiscoveryPolicyV2.js')
+    const { buildCanonicalJson } = await import('../services/governanceAudit/checksumService.js')
+    const { captureInstalledDiscoveryPolicy, discoveryPolicySnapshot, inspectInstalledDiscoveryPolicy } =
+      await import('../services/discoveryPolicyContract.js')
+    const { default: Activation } = await import('../models/KnowledgePackActivation.js')
+    const { default: Version } = await import('../models/KnowledgePackVersion.js')
+    const runtime = makePublishedLockMembershipFixture()
+    const hash = 'c'.repeat(64)
+    runtime.evidence.dependencySnapshotHash = hash
+    runtime.framework_state.publish.evidence.dependencySnapshotHash = hash
+    const pack = makeRendererFrameworkPackage({ workflowBindings: [makeWorkflowBinding('LOCK_RECORD')] })
+    pack.dependencyLock.snapshotHash = hash
+    const policy = makePostLockDiscoveryPolicyV2Fixture()
+    Object.assign(policy.postLockDiscoveryPolicy.effectiveScope, {
+      frameworkKeys: [pack.frameworkKey], packageKeys: [pack.packageKey], packageVersions: [pack.version],
+    })
+    fillPostLockPolicyReadinessBudget(policy)
+    const content = buildCanonicalJson(policy)
+    policy.cataloguePin = { activationId: 'ss050-fixture-catalogue', versionId: 'ss050-fixture-version',
+      contentHash: 'sha256:' + createHash('sha256').update(content).digest('hex') }
+    pack.discoveryPolicy = policy
+    const bounded = value => ({ select() { return this }, session() { return this }, setOptions() { return this },
+      lean: async () => value })
+    const activation = jest.spyOn(Activation, 'findOne').mockImplementation(() => bounded({ packType: 'VALIDATION_EVIDENCE', packKey: 'test-only' }))
+    const version = jest.spyOn(Version, 'findOne').mockImplementation(() => bounded({ content }))
+    const packageLookup = jest.spyOn(FrameworkPackage, 'findOne')
+    const activationFence = jest.spyOn(Activation, 'updateOne').mockResolvedValue({ matchedCount: 1 })
+    const versionFence = jest.spyOn(Version, 'updateOne').mockResolvedValue({ matchedCount: 1 })
+    try {
+      const report = await inspectInstalledDiscoveryPolicy(pack)
+      Object.assign(pack.dependencyLock, discoveryPolicySnapshot(policy), captureInstalledDiscoveryPolicy(pack, report))
+      mockRuntimeInstanceForActionExecution({ document: runtime })
+      RuntimePathRegistry.find.mockReturnValue(buildLeanQuery([makeRuntimePathRecord()]))
+      UIContract.findOne.mockReturnValue(buildLeanQuery(makeUIContract({ actions: [makeUIAction('LOCK_RECORD')] })))
+      WorkflowPolicy.find.mockReturnValue(buildLeanQuery([makeActionWorkflowPolicy('LOCK_RECORD')]))
+      RuntimeActivationSnapshot.findOne.mockReturnValue(buildLeanQuery(makeRuntimeActivationSnapshot({ dependencySnapshotHash: hash })))
+      const token = await getAccessTokenForUser(makeCustomerAdmin())
+      await withLockMembershipTransaction(runtime, async ({ snapshots, saved, rows, audit, writeCounts, session }) => {
+        const locked = await request.post('/api/v1/runtime-instances/' + RUNTIME_INSTANCE_ID + '/actions/LOCK_RECORD')
+          .set('Authorization', 'Bearer ' + token).send({ expectedUpdatedAt: '2026-05-19T08:00:00.000Z' })
+        expect({ status: locked.status, response: locked.status === 500 ? undefined : locked.body }).toEqual({ status: 500, response: undefined })
+        expect(snapshots).toHaveLength(1)
+        expect(activationFence).toHaveBeenCalledTimes(1)
+        expect(versionFence).toHaveBeenCalledTimes(1)
+        session.withTransaction.mockImplementation(async callback => {
+          session.startTransaction()
+          try { return await callback() } finally { await session.commitTransaction() }
+        })
+        const before = JSON.stringify({ root: saved(), rows, snapshots, audit: audit() })
+        const counts = writeCounts()
+        packageLookup.mockImplementation(() => bounded(pack))
+        const read = () => request.get('/api/v1/runtime-instances/' + RUNTIME_INSTANCE_ID + '/post-lock-evidence-capability')
+          .query({ customerId: CUSTOMER_ID, tenantId: TENANT_ID, capabilityVersion: 'v2' })
+          .set('Authorization', 'Bearer ' + token)
+        const ready = await read()
+        expect(Buffer.byteLength(ready.text, 'utf8')).toBeLessThanOrEqual(16 * 1024)
+        expect(ready.body.data.policyReadiness.rules.allowedEvidenceTypes).toEqual(policy.postLockDiscoveryPolicy.allowedEvidenceTypes)
+        expect({ status: ready.status, error: ready.body.error }).toEqual({ status: 200, error: undefined })
+        expect(ready.body.data).toMatchObject({
+          contractVersion: 'post-lock-evidence-operational-capability.v2',
+          recording: { eligibility: 'BLOCKED', binding: null },
+          policyReadiness: { status: 'VALID', blockedBy: [], binding: { evidenceSnapshotId: snapshots[0].snapshotId,
+            membershipHash: snapshots[0].membershipHash, policyHash: report.policyHash, dependencySnapshotHash: hash } },
+        })
+        const legacyLock = { ...pack.dependencyLock }
+        delete legacyLock.discoveryPolicy
+        delete legacyLock.discoveryPolicyHash
+        delete legacyLock.discoveryPolicyBindings
+        packageLookup.mockImplementation(() => bounded({ ...pack, dependencyLock: legacyLock }))
+        const missing = await read()
+        expect(missing.status).toBe(200)
+        expect(missing.body.data.policyReadiness).toMatchObject({ status: 'BLOCKED', binding: null, policyRef: null, rules: null,
+          blockedBy: [{ code: 'POST_LOCK_POLICY_NOT_RECORDED', path: 'dependencyLock.discoveryPolicy.postLockDiscoveryPolicy' }] })
+        expect(writeCounts()).toEqual(counts)
+        expect(JSON.stringify({ root: saved(), rows, snapshots, audit: audit() })).toBe(before)
+      }, { unknownCommit: true, policyPackage: pack })
+    } finally {
+      activation.mockRestore()
+      version.mockRestore()
+      activationFence.mockRestore()
+      versionFence.mockRestore()
+      packageLookup.mockReset()
+      packageLookup.mockRestore()
+    }
   })
 
   describe('unknown LOCK outcome passive exact winner readback', () => {
@@ -38109,6 +38197,37 @@ describe('post-lock operational capability mounted guards', () => {
       expect(RuntimeInstance.findOne).toHaveBeenCalledTimes(1)
     })
   })
+  test('keeps the default and explicit v1 responses identical and v2 opt-in read-only', async () => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const raw = makeRuntimeInstance()
+    raw.evidence.dependencySnapshotHash = 'c'.repeat(64)
+    RuntimeInstance.findOne.mockReturnValue(boundedQuery(raw))
+    await withSession(async () => {
+      const headers = 'Bearer ' + token
+      const read = query => request.get(route()).query(query).set('Authorization', headers)
+      const original = await read(scope)
+      const explicit = await read({ ...scope, capabilityVersion: 'v1' })
+      for (const response of [original, explicit]) expect(response.status).toBe(200)
+      expect({ ...explicit.body.data, readAt: original.body.data.readAt }).toEqual(original.body.data)
+      expect(original.body.data).not.toHaveProperty('policyReadiness')
+      const v2 = await read({ ...scope, capabilityVersion: 'v2' })
+      expect(v2.status).toBe(200)
+      expect(v2.body.data).toMatchObject({ contractVersion: 'post-lock-evidence-operational-capability.v2',
+        recording: { eligibility: 'BLOCKED' }, policyReadiness: { status: 'BLOCKED', binding: null,
+          policyRef: null, rules: null, evaluatedScope: { runtimeInstanceId: RUNTIME_INSTANCE_ID } } })
+    })
+  })
+
+  test('rejects unsupported and repeated capability selectors before runtime lookup', async () => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    for (const capabilityVersion of ['v3', ['v1', 'v2']]) {
+      const response = await request.get(route()).query({ ...scope, capabilityVersion }).set('Authorization', 'Bearer ' + token)
+      expect(response.status).toBe(400)
+      expect(response.body.error.details).toHaveProperty('capabilityVersion')
+    }
+    expect(RuntimeInstance.findOne).not.toHaveBeenCalled()
+  })
+
   test('requires VIEW independently of existing UPDATE permission', async () => {
     const token = await getAccessTokenForUser(makeRegularUser())
     Role.find.mockReturnValue(boundedQuery(buildDefaultRoleRows().map(row => ({ ...row, permissions: ['VMF_UPDATE'] }))))
@@ -38218,6 +38337,18 @@ describe('post-lock pending submission mounted guards', () => {
     expect(response.body).not.toHaveProperty('data')
     expect(AuditLog.createLog).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'POST_LOCK_EVIDENCE_SUBMITTED' }))
   })
+  test('v2 submission shape accepts fact references but refuses unmounted fact writers', async () => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const payload = { ...pendingPayload(), contractVersion: 'post-lock-evidence-submission.v2', intakeEvidenceId: 'synthetic-item',
+      intakeFactsV2: { contractVersion: 'post-lock-intake-facts.v2',
+        evidenceTypeKey: { recordId: 'synthetic-reference', recordVersion: 'v2', recordHash: 'f'.repeat(64) } } }
+    const response = await request.post('/api/v1/runtime-instances/' + RUNTIME_INSTANCE_ID + '/post-lock-evidence')
+      .query({ customerId: CUSTOMER_ID, tenantId: TENANT_ID }).set('Authorization', 'Bearer ' + token).send(payload)
+    expect(response.status).toBe(409)
+    expect(response.body.error.details.reason).toBe('POST_LOCK_ACTION_EXECUTION_UNAVAILABLE')
+    expect(AuditLog.createLog).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'POST_LOCK_EVIDENCE_SUBMITTED' }))
+  })
+
   test('strict request validation rejects unknown producer fields before runtime access', async () => {
     const token = await getAccessTokenForUser(makeCustomerAdmin()), payload = pendingPayload()
     payload.providerOverride = true
@@ -38266,6 +38397,25 @@ describe('post-lock pending submission mounted guards', () => {
       requestKey: '123e4567-e89b-42d3-a456-426614174501', submissionId: 'f'.repeat(64),
       expectedSubmissionDigest: 'e'.repeat(64), expectedBinding: pendingPayload().binding,
       expectedImpactHeadHash: 'd'.repeat(64), rationale: 'Carry this selected item into a draft for normal review.', confirm: true } })
+  test.each(['impact', 'admission'])('ordinary mounted v2 %s cannot use the isolated writer', async operation => {
+    const token = await getAccessTokenForUser(makeCustomerAdmin())
+    const url = '/api/v1/runtime-instances/' + RUNTIME_INSTANCE_ID
+    const impact = operation === 'impact'
+    const admission = admissionPayload()
+    Object.assign(admission.postLockAdmission, { contractVersion: 'post-lock-successor-admission.v2',
+      expectedFactsHash: 'a'.repeat(64), expectedSuccessorRevision: 2, expectedSuccessorState: 'UNCREATED' })
+    const payload = impact ? { ...impactPayload(), contractVersion: 'post-lock-impact-decision.v2',
+      expectedFactsHash: 'a'.repeat(64) } : admission
+    const response = await request.post(url + (impact ? '/post-lock-evidence/' + 'f'.repeat(64) + '/impact-decisions' : '/revisions'))
+      .query(impact ? { customerId: CUSTOMER_ID, tenantId: TENANT_ID } : {})
+      .set('Authorization', 'Bearer ' + token).send(payload)
+    expect(response.status).toBe(409)
+    expect(response.body.error.details.reason).toBe(impact ? 'POST_LOCK_IMPACT_POLICY_UNAVAILABLE' : 'POST_LOCK_ADMISSION_POLICY_UNAVAILABLE')
+    expect(response.body).not.toHaveProperty('data')
+    expect(RuntimeInstance.findOne).not.toHaveBeenCalled()
+    expect(AuditLog.createLog).not.toHaveBeenCalled()
+  })
+
   test.each([CUSTOMER_ID, OTHER_CUSTOMER_ID])('admission bounds the runtime lookup to its validated binding %s and preserves dependency failure', async customerId => {
     const token = await getAccessTokenForUser(makeCustomerAdmin()), payload = admissionPayload()
     payload.postLockAdmission.expectedBinding.customerId = customerId

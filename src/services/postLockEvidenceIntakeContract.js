@@ -4,9 +4,14 @@ import { generateChecksum, buildCanonicalJson } from './governanceAudit/checksum
 import { membershipJson } from './runtimeEvidenceSnapshotContract.js'
 import { discoveryPolicySchema, resolvePackageDiscoveryPolicy } from './discoveryPolicyContract.js'
 import { POST_LOCK_DISCOVERY_DISPOSITIONS } from './discoveryContractReadinessService.js'
+import { postLockFactReceiptReference, postLockIntakeFactReferencesSchema } from './postLockIntakeFactReferencesContract.js'
 
-export const POST_LOCK_SUBMISSION_VERSION = 'post-lock-evidence-submission.v1'
+import { POST_LOCK_SUBMISSION_VERSION, POST_LOCK_RECORDING_REFERENCE, POST_LOCK_HUMAN_IMPACT_REFERENCE, POST_LOCK_ADMISSION_REFERENCE } from './postLockRuleRegistry.js'
+
+export { POST_LOCK_SUBMISSION_VERSION, POST_LOCK_RECORDING_REFERENCE, POST_LOCK_HUMAN_IMPACT_REFERENCE, POST_LOCK_ADMISSION_REFERENCE }
 export const POST_LOCK_ASSOCIATION_VERSION = 'post-lock-evidence-association.v1'
+export const POST_LOCK_SUBMISSION_VERSION_V2 = 'post-lock-evidence-submission.v2'
+export const POST_LOCK_ASSOCIATION_VERSION_V2 = 'post-lock-evidence-association.v2'
 const object = shape => z.object(shape).strict()
 const text = max => z.string().trim().min(1).max(max)
 const id = z.string().regex(/^[a-f0-9]{24}$/)
@@ -40,14 +45,24 @@ export const postLockSourceSchema = object({
   provenance: object({ producerKey: text(180), producerVersion: text(180), receiptRef: text(1000), acquiredAt: date }),
 }).refine(value => (value.currentness === 'AS_OF') === (value.asOfAt !== undefined), 'AS_OF requires its date; other states omit it.')
 export const postLockEvidenceSchema = object({ title: text(1000), statement: text(8000), sectionKeys: unique(text(180), 100) })
-export const postLockSubmissionSchema = object({
+const submissionShape = {
   contractVersion: z.literal(POST_LOCK_SUBMISSION_VERSION), requestKey: uuid, binding: postLockBindingSchema,
   source: postLockSourceSchema, evidence: postLockEvidenceSchema, reason: text(2000),
-}).refine(value => Buffer.byteLength(buildCanonicalJson(value), 'utf8') <= 65536, 'Submission exceeds 64 KiB.')
+}
+const submissionBound = value => Buffer.byteLength(buildCanonicalJson(value), 'utf8') <= 65536
+const v2FactReferences = { intakeEvidenceId: text(240), intakeFactsV2: postLockIntakeFactReferencesSchema }
+export const postLockSubmissionSchema = object(submissionShape).refine(submissionBound, 'Submission exceeds 64 KiB.')
+export const postLockVersionedSubmissionSchema = z.discriminatedUnion('contractVersion', [
+  postLockSubmissionSchema,
+  object({ ...submissionShape, contractVersion: z.literal(POST_LOCK_SUBMISSION_VERSION_V2),
+    ...v2FactReferences }).refine(submissionBound, 'Submission exceeds 64 KiB.'),
+])
 
 export const postLockError = (reason, status = 409) => Object.assign(new Error({
   POST_LOCK_BINDING_STALE: 'The selected locked basis changed. Refresh before submitting.',
   POST_LOCK_POLICY_UNAVAILABLE: 'This revision has no supported post-lock intake policy.',
+  POST_LOCK_ACTION_EXECUTION_UNAVAILABLE: 'The v2 intake fact writers are not available for this submission.',
+  POST_LOCK_INTAKE_FACTS_UNVERIFIED: 'The evidence facts could not be verified against the captured policy.',
   POST_LOCK_IDEMPOTENCY_CONFLICT: 'This request key already identifies a different submission.',
   POST_LOCK_RETENTION_BLOCKED: 'This source does not permit retaining the submitted material.',
   POST_LOCK_RECEIPT_UNVERIFIED: 'The saved submission receipt could not be verified.',
@@ -59,12 +74,16 @@ export const postLockError = (reason, status = 409) => Object.assign(new Error({
   details: { reason },
 })
 export const parsePostLockSubmission = value => {
-  const result = postLockSubmissionSchema.safeParse(membershipJson(value))
+  const result = postLockVersionedSubmissionSchema.safeParse(membershipJson(value))
   if (!result.success) throw postLockError('POST_LOCK_SUBMISSION_INVALID', 422)
   return result.data
 }
-export const postLockSubmissionId = ({ binding, requestKey }) => generateChecksum({
-  contractVersion: POST_LOCK_SUBMISSION_VERSION, customerId: binding.customerId, tenantId: binding.tenantId,
+export const postLockSubmissionVersionForAssociation = association =>
+  association.contractVersion === POST_LOCK_ASSOCIATION_VERSION_V2 ? POST_LOCK_SUBMISSION_VERSION_V2 : POST_LOCK_SUBMISSION_VERSION
+export const postLockSubmissionId = ({ binding, requestKey, contractVersion }) => generateChecksum({
+  contractVersion: contractVersion === POST_LOCK_SUBMISSION_VERSION_V2 || contractVersion === POST_LOCK_ASSOCIATION_VERSION_V2
+    ? POST_LOCK_SUBMISSION_VERSION_V2 : POST_LOCK_SUBMISSION_VERSION,
+  customerId: binding.customerId, tenantId: binding.tenantId,
   runtimeInstanceId: binding.runtimeInstanceId, requestKey,
 })
 export const postLockRequestDigest = (submission, submittedBy) => generateChecksum({ ...submission, submittedBy })
@@ -76,9 +95,14 @@ const commonAssociation = {
   contractVersion: z.literal(POST_LOCK_ASSOCIATION_VERSION), submissionId: hash, requestKey: uuid, requestDigest: hash,
   binding: postLockBindingSchema, submittedBy: id, submittedAt: date, receiptId: id, status: z.literal('PENDING_REVIEW'),
 }
+const versionedAssociation = shape => z.discriminatedUnion('contractVersion', [
+  object({ ...commonAssociation, ...shape }),
+  object({ ...commonAssociation, ...shape, contractVersion: z.literal(POST_LOCK_ASSOCIATION_VERSION_V2),
+    ...v2FactReferences, factsHash: hash, licenceMappingReference: postLockFactReceiptReference }),
+])
 const associationSchemas = {
-  source: object({ ...commonAssociation, source: postLockSourceSchema }),
-  evidence: object({ ...commonAssociation, evidence: postLockEvidenceSchema, reason: text(2000) }),
+  source: versionedAssociation({ source: postLockSourceSchema }),
+  evidence: versionedAssociation({ evidence: postLockEvidenceSchema, reason: text(2000) }),
 }
 export const parsePostLockAssociation = (value, kind) => {
   const plain = membershipJson(value)
@@ -104,23 +128,6 @@ export const validPostLockRow = (input, kind) => {
   } catch { return false }
 }
 
-// This is an application recording contract, not a VMF semantic method or an
-// installation/activation assertion. Unrelated discovery semantics stay unresolved.
-export const POST_LOCK_RECORDING_REFERENCE = Object.freeze({
-  mappingKey: 'post-lock-pending-evidence', ownerRuntime: 'Outcome Studio', resultType: POST_LOCK_SUBMISSION_VERSION,
-  resultContractVersion: '1', sourceRef: 'https://drive.google.com/file/d/1GWIBV6O7VOoze2SMydet74ipxhNfegMv/view',
-  sourceVersion: 'Draft1.0', implementationRef: 'post-lock-evidence-intake', implementationVersion: '1',
-})
-export const POST_LOCK_HUMAN_IMPACT_REFERENCE = Object.freeze({
-  mappingKey: 'post-lock-human-impact', ownerRuntime: 'Outcome Studio', resultType: 'post-lock-impact-decision.v1',
-  resultContractVersion: '1', sourceRef: POST_LOCK_RECORDING_REFERENCE.sourceRef, sourceVersion: 'Draft1.0',
-  implementationRef: 'post-lock-impact-decision', implementationVersion: '1',
-})
-export const POST_LOCK_ADMISSION_REFERENCE = Object.freeze({
-  mappingKey: 'post-lock-successor-admission', ownerRuntime: 'Outcome Studio', resultType: 'post-lock-successor-admission.v1',
-  resultContractVersion: '1', sourceRef: POST_LOCK_RECORDING_REFERENCE.sourceRef, sourceVersion: 'Draft1.0',
-  implementationRef: 'post-lock-successor-admission', implementationVersion: '1',
-})
 export const assertPostLockRecordingBinding = ({ frameworkPackage, runtime, operation = 'recording' }) => {
   const parsed = discoveryPolicySchema.safeParse(frameworkPackage?.discoveryPolicy)
   const policy = parsed.success && parsed.data.postLockDiscoveryPolicy

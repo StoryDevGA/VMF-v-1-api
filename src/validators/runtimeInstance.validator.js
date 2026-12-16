@@ -2,9 +2,9 @@ import { researchConfigurationSelectorSchema, providerFreeSearchSelectorSchema, 
 import { publicResearchSelectorSchema } from '../services/publicResearchContract.js'
 import { isIP } from 'node:net'
 import { z } from 'zod'
-import { postLockSubmissionSchema } from '../services/postLockEvidenceIntakeContract.js'
-import { postLockImpactRequestSchema, postLockImpactHistoryQuerySchema } from '../services/postLockImpactDecisionContract.js'
-import { postLockAdmissionRequestSchema } from '../services/postLockSuccessorAdmissionContract.js'
+import { postLockVersionedSubmissionSchema } from '../services/postLockEvidenceIntakeContract.js'
+import { postLockVersionedImpactRequestSchema, postLockImpactHistoryQuerySchema } from '../services/postLockImpactDecisionContract.js'
+import { postLockVersionedAdmissionRequestSchema } from '../services/postLockSuccessorAdmissionContract.js'
 import { sourceVerificationFactsSchema } from '../services/sourceVerificationContext.js'
 import { acquisitionRequestKeySchema } from './acquisitionRun.validator.js'
 import { documentUploadPolicy, documentUploadFileLimit } from '../config/documentUploadPolicy.js'
@@ -28,8 +28,8 @@ import { evidenceDraftQualificationRequestSchema } from '../services/evidenceDra
 import { parsePostLockEvidenceListQuery, isPostLockEvidenceListError } from '../services/postLockEvidenceListContract.js'
 import { OUTCOME_ARL_REVIEW_DIMENSIONS } from '../services/outcomeArlReviewContract.js'
 
-export const validatePostLockEvidenceSubmission = createBodyValidator(postLockSubmissionSchema)
-export const validatePostLockImpactDecision = createBodyValidator(postLockImpactRequestSchema)
+export const validatePostLockEvidenceSubmission = createBodyValidator(postLockVersionedSubmissionSchema)
+export const validatePostLockImpactDecision = createBodyValidator(postLockVersionedImpactRequestSchema)
 export const validatePostLockImpactHistoryQuery = createQueryValidator(postLockImpactHistoryQuerySchema)
 export const validatePostLockSubmissionParams = createParamsValidator(z.object({
   runtimeInstanceId: z.string().min(1).max(240), submissionId: z.string().regex(/^[a-f0-9]{64}$/),
@@ -271,7 +271,7 @@ export const validateEvidenceDraftQualification = createBodyValidator(evidenceDr
 
 const createRuntimeRevisionSchema = z.object({
   expectedUpdatedAt: expectedUpdatedAtSchema,
-  postLockAdmission: postLockAdmissionRequestSchema.optional(),
+  postLockAdmission: postLockVersionedAdmissionRequestSchema.optional(),
   reason: z
     .string()
     .trim()

@@ -1,17 +1,20 @@
 import mongoose from 'mongoose'
+import { assertPostLockV2ActionPrerequisite, verifyPostLockV2ActionPrerequisite } from './postLockPolicyActionAuthorityService.js'
 import FrameworkPackage from '../models/FrameworkPackage.js'
 import RuntimeEvidenceObject from '../models/RuntimeEvidenceObject.js'
 import RuntimeEvidenceSource from '../models/RuntimeEvidenceSource.js'
 import AuditLog from '../models/AuditLog.js'
 import auditService from './auditService.js'
+import { buildPostLockHumanAuditEvent, POST_LOCK_SUBMISSION_AUDIT_V2 } from './postLockHumanActionAuditContract.js'
+import { resolvePostLockIntakeFacts } from './postLockIntakeFactsContract.js'
 import { getRuntimeInstance, assertRuntimePermission } from './runtimeInstanceService.js'
 import { assertNoControlledReplayIsolation } from './controlledReplayIsolationService.js'
 import { EVIDENCE_SNAPSHOT_INTERNAL_READ } from './runtimeEvidenceSnapshotContract.js'
 import { readVerifiedRuntimeEvidenceSnapshot } from './runtimeEvidenceSnapshotService.js'
 import { generateChecksum } from './governanceAudit/checksumService.js'
-import { POST_LOCK_SUBMISSION_VERSION, POST_LOCK_ASSOCIATION_VERSION, parsePostLockSubmission,
+import { POST_LOCK_SUBMISSION_VERSION_V2, POST_LOCK_ASSOCIATION_VERSION, parsePostLockSubmission,
   parsePostLockAssociation, postLockError, postLockSubmissionId, postLockRequestDigest,
-  postLockSourceHash, postLockSnapshotPointer, validPostLockRow, assertPostLockRecordingBinding } from './postLockEvidenceIntakeContract.js'
+  postLockSourceHash, postLockSnapshotPointer, postLockSubmissionVersionForAssociation, validPostLockRow, assertPostLockRecordingBinding } from './postLockEvidenceIntakeContract.js'
 
 const options = (session, readBudget) => ({ ...(session ? { session } : {}), maxTimeMS: 2000,
   ...(readBudget ? readBudget() : {}) })
@@ -70,27 +73,49 @@ export const parsePostLockOriginalPair = ({ evidence, source, submissionId }) =>
   const { evidence: material, reason, ...common } = ea
   const { source: sourceMaterial, ...sourceCommon } = sa
   requireValue(same(common, sourceCommon) && common.submissionId === submissionId)
-  const submission = parsePostLockSubmission({ contractVersion: POST_LOCK_SUBMISSION_VERSION,
-    requestKey: common.requestKey, binding: common.binding, source: sourceMaterial, evidence: material, reason })
+  const contractVersion = postLockSubmissionVersionForAssociation(common)
+  const v2 = contractVersion === POST_LOCK_SUBMISSION_VERSION_V2
+  const submission = parsePostLockSubmission({ contractVersion,
+    requestKey: common.requestKey, binding: common.binding, source: sourceMaterial, evidence: material, reason,
+    ...(v2 ? { intakeEvidenceId: common.intakeEvidenceId, intakeFactsV2: common.intakeFactsV2 } : {}) })
   requireValue(common.requestDigest === postLockRequestDigest(submission, common.submittedBy)
     && evidence.sourceType === source.sourceType && evidence.contentHash === source.contentHash
     && evidence.lineageRef === source.lineageRef)
-  return { common, sourceMaterial, material, reason, evidence, source }
+  return { common, submission, sourceMaterial, material, reason, evidence, source }
 }
 export const assertPostLockOriginalPairBinding = ({ pair, runtime, pointer }) => {
   requireValue(same(pair.common.binding, bindingFor(runtime, pointer, pair.common.binding.policyHash)), 'POST_LOCK_BINDING_STALE', 409)
 }
 export const verifyPostLockOriginalReceipt = ({ pair, audit, submissionId, expectedDigest }) => {
-  const { common, sourceMaterial, material, reason, source, evidence } = pair
-  requireValue(audit?.verifySignature() && same(audit.diff, { contractVersion: POST_LOCK_ASSOCIATION_VERSION,
-    submissionId, requestDigest: common.requestDigest, binding: common.binding, submittedBy: common.submittedBy,
-    submittedAt: common.submittedAt, sourceRowId: String(source._id), evidenceRowId: String(evidence._id) }))
+  const { common, submission, sourceMaterial, material, reason, source, evidence } = pair
+  const v2 = submission.contractVersion === POST_LOCK_SUBMISSION_VERSION_V2
+  const identity = { submissionId, requestDigest: common.requestDigest, submittedBy: common.submittedBy,
+    submittedAt: common.submittedAt, sourceRowId: String(source._id), evidenceRowId: String(evidence._id) }
+  let expected
+  if (v2) {
+    const human = buildPostLockHumanAuditEvent({ operation: 'intake', actorUserId: common.submittedBy, material: {
+      ...identity, contractVersion: POST_LOCK_SUBMISSION_AUDIT_V2, recordVersion: 'v2',
+      item: { evidenceId: common.intakeEvidenceId, contentHash: sourceMaterial.contentHash, binding: common.binding },
+      itemLocatorHash: generateChecksum(sourceMaterial.locator), factsHash: common.factsHash,
+      licenceMappingReference: common.licenceMappingReference,
+    } })
+    requireValue(audit?.signatureVersion === 3 && audit.actorType === 'USER' && audit.isSystemEvent === false
+      && !audit.systemActor && !audit.systemEventType && audit.action === human.action
+      && String(audit.actorUserId) === human.actorUserId
+      && audit.resourceType === human.resourceType && String(audit.resourceId) === human.resourceId
+      && Object.entries(human.scope).every(([key, value]) => String(audit.scope?.[key]) === value))
+    expected = human.diff
+  } else expected = { ...identity, contractVersion: POST_LOCK_ASSOCIATION_VERSION, binding: common.binding }
+  requireValue(audit?.verifySignature() && same(audit.diff, expected))
   if (expectedDigest !== undefined && expectedDigest !== common.requestDigest) throw postLockError('POST_LOCK_IDEMPOTENCY_CONFLICT')
-  return { contractVersion: POST_LOCK_SUBMISSION_VERSION, submissionId, status: 'PENDING_REVIEW',
+  return { contractVersion: submission.contractVersion, submissionId, status: 'PENDING_REVIEW',
+    ...(v2 ? { intakeEvidenceId: common.intakeEvidenceId, factsHash: common.factsHash,
+      licenceMappingReference: common.licenceMappingReference } : {}),
     requestDigest: common.requestDigest,
     outsideFrozenMembership: true, binding: common.binding, source: sourceMaterial, evidence: material, reason,
     submittedBy: common.submittedBy, submittedAt: common.submittedAt,
-    receipt: { id: common.receiptId, signatureVersion: audit.signatureVersion, verified: true } }
+    receipt: { id: common.receiptId, signatureVersion: audit.signatureVersion, verified: true,
+      ...(v2 ? { recordVersion: 'v2', recordHash: generateChecksum(expected) } : {}) } }
 }
 const verifiedPair = async ({ runtime, submissionId, session, expectedDigest, readBudget }) => {
   const scope = scopeFor(runtime)
@@ -128,8 +153,54 @@ export const withPostLockEvidenceTransaction = async (work, { timeoutMS = 6000 }
   } finally { await session.endSession() }
 }
 
-export const submitPostLockEvidence = async args => {
+const readSubmissionPackage = async (args, runtime, session) => {
+  const pack = await FrameworkPackage.findOne({ _id: runtime.packageId }).setOptions(options(session)).lean()
+  await assertPostLockV2ActionPrerequisite({ pack, runtime, session, actorUserId: args.actorUserId, operation: 'submission' })
+  return pack
+}
+
+export const controlledV2Scope = () => process.env.NODE_ENV === 'test' && process.env.VMF_POST_LOCK_ISOLATED === '1'
+  && mongoose.connection.readyState === 1 && mongoose.connection.host === '127.0.0.1'
+  && mongoose.connection.name === 'ss056_post_lock_intake'
+
+export const prepareControlledV2 = async (args, submission, runtime, session, readersForScope,
+  { operation = 'submission', disposition } = {}) => {
+  requireValue(controlledV2Scope(), 'POST_LOCK_ACTION_EXECUTION_UNAVAILABLE', 409)
+  const pack = await FrameworkPackage.findOne({ _id: runtime.packageId }).setOptions(options(session)).lean()
+  const policy = await verifyPostLockV2ActionPrerequisite({ pack, runtime, session, actorUserId: args.actorUserId, operation, disposition })
+  requireValue(policy, 'POST_LOCK_ACTION_EXECUTION_UNAVAILABLE', 409)
+  const { body, pointer } = await lockedBasis(runtime, session)
+  const bound = bindingFor(runtime, pointer, pack.dependencyLock.discoveryPolicyHash)
+  requireValue(same(submission.binding, bound), 'POST_LOCK_BINDING_STALE', 409)
+  const item = { evidenceId: submission.intakeEvidenceId, contentHash: submission.source.contentHash, binding: bound }
+  const readers = await readersForScope({ item, session })
+  const facts = await resolvePostLockIntakeFacts({ ...readers, references: submission.intakeFactsV2, item, policy })
+  if (facts.status !== 'VERIFIED') {
+    const error = postLockError('POST_LOCK_INTAKE_FACTS_UNVERIFIED')
+    error.details.blockers = facts.blockers
+    throw error
+  }
+  const source = submission.source
+  const licence = facts.facts.governedLicenceKey
+  const asOfAt = facts.facts.evidenceTypeKey.asOfAt
+  const age = Date.now() - Date.parse(asOfAt)
+  requireValue(policy.allowedSourceTypes.includes(source.sourceType)
+    && facts.facts.acquisitionModeKey.reference?.recordId === source.provenance.receiptRef
+    && source.currentness === 'AS_OF' && source.asOfAt === asOfAt
+    && age >= 0 && age <= policy.currentness.maxAgeDays * 86400000,
+  'POST_LOCK_INTAKE_FACTS_UNVERIFIED', 409)
+  requireValue(licence.licenceRef === source.licensing.licenceRef && licence.retentionPermitted === true
+    && (source.licensing.retainUntil === null || Date.parse(source.licensing.retainUntil) > Date.now()),
+  'POST_LOCK_RETENTION_BLOCKED', 422)
+  return { body, pointer, item, facts, readers, factsHash: facts.factsHash, licenceMappingReference: licence.mappingReference, policyHash: bound.policyHash, policy }
+}
+
+export const submitPostLockEvidence = async (args, { readersForScope } = {}) => {
   const submission = parsePostLockSubmission(args.payload)
+  const v2 = submission.contractVersion === POST_LOCK_SUBMISSION_VERSION_V2
+  if (v2 && (!controlledV2Scope() || typeof readersForScope !== 'function')) {
+    throw postLockError('POST_LOCK_ACTION_EXECUTION_UNAVAILABLE')
+  }
   if (!submission.source.licensing.retentionPermitted) throw postLockError('POST_LOCK_RETENTION_BLOCKED', 422)
   requireValue(/^[a-f0-9]{24}$/.test(String(args.actorUserId || '')), 'POST_LOCK_SUBMISSION_INVALID', 422)
   const submissionId = postLockSubmissionId(submission), digest = postLockRequestDigest(submission, String(args.actorUserId))
@@ -144,24 +215,35 @@ export const submitPostLockEvidence = async args => {
       const runtime = assertNoControlledReplayIsolation(await scopedRuntime(args, session))
       await assertRuntimePermission({ actorUserId: args.actorUserId, scopes: args.scopes, customerId: runtime.customerId,
         tenantId: runtime.tenantId, permission: 'VMF_UPDATE', session, maxTimeMS: 2000 })
+      const verified = v2 ? await prepareControlledV2(args, submission, runtime, session, readersForScope) : null
+      const pack = verified ? null : await readSubmissionPackage(args, runtime, session)
       const existing = await verifiedPair({ runtime, submissionId, expectedDigest: digest, session })
-      if (existing) return { ...existing, replayed: true }
-      const { body, pointer } = await lockedBasis(runtime, session)
-      const pack = await FrameworkPackage.findOne({ _id: runtime.packageId }).setOptions(options(session)).lean()
-      const policyHash = assertPostLockRecordingBinding({ frameworkPackage: pack, runtime })
+      if (existing) {
+        if (verified) requireValue(existing.factsHash === verified.factsHash, 'POST_LOCK_INTAKE_FACTS_UNVERIFIED', 409)
+        return { ...existing, replayed: true }
+      }
+      const { body, pointer } = verified || await lockedBasis(runtime, session)
+      const policyHash = verified?.policyHash ?? assertPostLockRecordingBinding({ frameworkPackage: pack, runtime })
       requireValue(same(submission.binding, bindingFor(runtime, pointer, policyHash)), 'POST_LOCK_BINDING_STALE', 409)
       requireValue(submission.evidence.sectionKeys.every(key => body.sections.some(section => section.sectionKey === key)),
         'POST_LOCK_BINDING_STALE', 409)
       const submittedAt = new Date().toISOString(), sourceRowId = new mongoose.Types.ObjectId(), evidenceRowId = new mongoose.Types.ObjectId()
       const scope = scopeFor(runtime)
-      const audit = await auditService.log({ action: auditService.AUDIT_ACTIONS.POST_LOCK_EVIDENCE_SUBMITTED,
-        actorUserId: args.actorUserId, resourceType: 'RuntimeInstance', resourceId: scope.runtimeInstanceId,
-        requestId: args.auditRequest?.requestId, scope: { ...scope, runtimeInstanceKey: runtime.runtimeInstanceKey },
-        diff: { contractVersion: POST_LOCK_ASSOCIATION_VERSION, submissionId, requestDigest: digest, binding: submission.binding,
-          submittedBy: String(args.actorUserId), submittedAt, sourceRowId: String(sourceRowId), evidenceRowId: String(evidenceRowId) },
-      }, { session, throwOnError: true })
+      const identity = { submissionId, requestDigest: digest, submittedBy: String(args.actorUserId), submittedAt,
+        sourceRowId: String(sourceRowId), evidenceRowId: String(evidenceRowId) }
+      const event = verified ? buildPostLockHumanAuditEvent({ operation: 'intake', actorUserId: String(args.actorUserId),
+        material: { ...identity, contractVersion: POST_LOCK_SUBMISSION_AUDIT_V2, recordVersion: 'v2', item: verified.item,
+          itemLocatorHash: generateChecksum(submission.source.locator), factsHash: verified.factsHash,
+          licenceMappingReference: verified.licenceMappingReference } })
+        : { action: auditService.AUDIT_ACTIONS.POST_LOCK_EVIDENCE_SUBMITTED,
+          actorUserId: args.actorUserId, resourceType: 'RuntimeInstance', resourceId: scope.runtimeInstanceId,
+          scope: { ...scope, runtimeInstanceKey: runtime.runtimeInstanceKey },
+          diff: { ...identity, contractVersion: POST_LOCK_ASSOCIATION_VERSION, binding: submission.binding } }
+      const audit = await auditService.log({ ...event, requestId: args.auditRequest?.requestId }, { session, throwOnError: true })
       requireValue(audit?._id && audit.verifySignature())
-      const association = { contractVersion: POST_LOCK_ASSOCIATION_VERSION, submissionId, requestKey: submission.requestKey,
+      const association = { contractVersion: verified ? POST_LOCK_SUBMISSION_AUDIT_V2 : POST_LOCK_ASSOCIATION_VERSION,
+        ...(verified ? { intakeEvidenceId: submission.intakeEvidenceId, intakeFactsV2: submission.intakeFactsV2, factsHash: verified.factsHash, licenceMappingReference: verified.licenceMappingReference } : {}),
+        submissionId, requestKey: submission.requestKey,
         requestDigest: digest, binding: submission.binding, submittedBy: String(args.actorUserId), submittedAt,
         receiptId: String(audit._id), status: 'PENDING_REVIEW' }
       const common = { ...scope, runtimeInstanceKey: runtime.runtimeInstanceKey, stateVersion: runtime.stateVersion,
@@ -182,8 +264,13 @@ export const submitPostLockEvidence = async args => {
       // neither a duplicate key nor one surviving row is a success receipt.
       return await withPostLockEvidenceTransaction(async session => {
         const runtime = assertNoControlledReplayIsolation(await scopedRuntime(args, session))
+        await assertRuntimePermission({ actorUserId: args.actorUserId, scopes: args.scopes, customerId: runtime.customerId,
+          tenantId: runtime.tenantId, permission: 'VMF_UPDATE', session, maxTimeMS: 2000 })
+        const verified = v2 ? await prepareControlledV2(args, submission, runtime, session, readersForScope) : null
+        if (!verified) await readSubmissionPackage(args, runtime, session)
         const result = await verifiedPair({ runtime, submissionId, session, expectedDigest: digest })
         requireValue(result)
+        if (verified) requireValue(result.factsHash === verified.factsHash, 'POST_LOCK_INTAKE_FACTS_UNVERIFIED', 409)
         return { ...result, replayed: true }
       })
     }

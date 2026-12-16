@@ -1,15 +1,18 @@
 import { z } from 'zod'
 import { buildCanonicalJson, generateChecksum } from './governanceAudit/checksumService.js'
 import { membershipJson } from './runtimeEvidenceSnapshotContract.js'
-import { POST_LOCK_SUBMISSION_VERSION, postLockBindingSchema, postLockSubmissionSchema,
+import { POST_LOCK_SUBMISSION_VERSION_V2, postLockSubmissionVersionForAssociation, postLockBindingSchema, postLockSubmissionSchema, postLockVersionedSubmissionSchema,
   parsePostLockAssociation, postLockSubmissionId, postLockRequestDigest, validPostLockRow } from './postLockEvidenceIntakeContract.js'
-import { postLockImpactEntrySchema, assertPostLockImpactHistory, postLockImpactDecisionId,
+import { POST_LOCK_IMPACT_V2, postLockImpactEntrySchema, postLockVersionedImpactEntrySchema, assertPostLockImpactHistory, postLockImpactDecisionId,
   postLockImpactDecisionHash, postLockImpactPayloadHash, postLockImpactRequestFromEntry } from './postLockImpactDecisionContract.js'
 
 // Material checks are not authority: the normal revision owner supplies actual
 // permission, signature verification, concurrency fencing and native readback.
 export const POST_LOCK_ADMISSION_VERSION = 'post-lock-successor-admission.v1'
 export const POST_LOCK_ORIGIN_VERSION = 'post-lock-successor-origin.v1'
+export const POST_LOCK_ADMISSION_VERSION_V2 = 'post-lock-successor-admission.v2'
+const POST_LOCK_ORIGIN_VERSION_V2 = 'post-lock-successor-origin.v2'
+export const POST_LOCK_ADMISSION_RECEIPT_V2 = 'post-lock-admission-receipt.v2'
 export const POST_LOCK_ORIGIN_MAX_BYTES = 96 * 1024
 const object = shape => z.object(shape).strict()
 const hash = z.string().regex(/^[a-f0-9]{64}$/)
@@ -34,35 +37,53 @@ export const postLockAdmissionError = (reason, status = 409) => Object.assign(ne
 const requireValue = (condition, reason = 'POST_LOCK_ADMISSION_MATERIAL_INVALID', status = 503) => {
   if (!condition) throw postLockAdmissionError(reason, status)
 }
-export const postLockAdmissionRequestSchema = object({
+const requestShape = {
   contractVersion: z.literal(POST_LOCK_ADMISSION_VERSION), requestKey: uuid, submissionId: hash,
   expectedSubmissionDigest: hash, expectedBinding: postLockBindingSchema, expectedImpactHeadHash: hash,
   rationale: text(2000), confirm: z.literal(true),
-}).refine(value => bytes(value) <= 8192, 'Admission request exceeds 8 KiB.')
+ }
+const requestBound = value => bytes(value) <= 8192
+export const postLockAdmissionRequestSchema = object(requestShape).refine(requestBound, 'Admission request exceeds 8 KiB.')
+export const postLockVersionedAdmissionRequestSchema = z.discriminatedUnion('contractVersion', [
+  postLockAdmissionRequestSchema,
+  object({ ...requestShape, contractVersion: z.literal(POST_LOCK_ADMISSION_VERSION_V2), expectedFactsHash: hash,
+    expectedSuccessorRevision: z.number().int().min(2), expectedSuccessorState: z.literal('UNCREATED') })
+    .refine(value => value.expectedSuccessorRevision === value.expectedBinding.revisionNumber + 1 && requestBound(value)),
+])
 export const parsePostLockAdmissionRequest = value => {
-  try { return postLockAdmissionRequestSchema.parse(membershipJson(value)) }
+  try { return postLockVersionedAdmissionRequestSchema.parse(membershipJson(value)) }
   catch { throw postLockAdmissionError('POST_LOCK_ADMISSION_REQUEST_INVALID', 422) }
 }
 export const postLockAdmissionId = request => `post_lock_admission_${generateChecksum({
   customerId: request.expectedBinding.customerId, tenantId: request.expectedBinding.tenantId,
   runtimeInstanceId: request.expectedBinding.runtimeInstanceId, requestKey: request.requestKey,
+  ...(request.contractVersion === POST_LOCK_ADMISSION_VERSION_V2 ? { contractVersion: request.contractVersion } : {}),
 })}`
 export const postLockAdmissionPayloadHash = (request, actorUserId) => generateChecksum({ ...request, actorUserId })
 const targetSchema = object({ runtimeInstanceId: id, runtimeInstanceKey: text(160),
   stateVersion: postLockBindingSchema.shape.basisStateVersion })
 const metadataSchema = object({ actorUserId: id, admittedAt: time, auditId: id, auditSignatureVersion: signatureVersion })
-const originSchema = object({
+const originShape = {
   contractVersion: z.literal(POST_LOCK_ORIGIN_VERSION), submission: postLockSubmissionSchema,
   submittedBy: id, submittedAt: time, receiptId: id, impact: postLockImpactEntrySchema,
   admission: object({ admissionId: z.string().regex(/^post_lock_admission_[a-f0-9]{64}$/), requestKey: uuid,
     payloadHash: hash, actorUserId: id, admittedAt: time, rationale: text(2000), target: targetSchema,
     auditId: id, auditSignatureVersion: signatureVersion }),
-})
+}
+const originSchema = z.discriminatedUnion('contractVersion', [
+  object(originShape),
+  object({ ...originShape, contractVersion: z.literal(POST_LOCK_ORIGIN_VERSION_V2),
+    submission: postLockVersionedSubmissionSchema, impact: postLockVersionedImpactEntrySchema }),
+])
 const retained = (source, at) => source.licensing.retentionPermitted === true
   && (source.licensing.retainUntil === null || Date.parse(source.licensing.retainUntil) > Date.parse(at))
 const distinctTarget = (target, binding) => target.runtimeInstanceId !== binding.runtimeInstanceId
   && target.runtimeInstanceKey !== binding.runtimeInstanceKey && target.stateVersion !== binding.basisStateVersion
-const requestFromOrigin = origin => ({ contractVersion: POST_LOCK_ADMISSION_VERSION,
+const requestFromOrigin = origin => ({
+  ...(origin.contractVersion === POST_LOCK_ORIGIN_VERSION_V2
+    ? { contractVersion: POST_LOCK_ADMISSION_VERSION_V2, expectedFactsHash: origin.impact.factsHash,
+      expectedSuccessorRevision: origin.submission.binding.revisionNumber + 1, expectedSuccessorState: 'UNCREATED' }
+    : { contractVersion: POST_LOCK_ADMISSION_VERSION }),
   requestKey: origin.admission.requestKey, submissionId: postLockSubmissionId(origin.submission),
   expectedSubmissionDigest: postLockRequestDigest(origin.submission, origin.submittedBy),
   expectedBinding: origin.submission.binding, expectedImpactHeadHash: origin.impact.decisionHash,
@@ -74,7 +95,11 @@ export const parsePostLockSuccessorOrigin = value => {
     const plain = membershipJson(value), origin = originSchema.parse(plain)
     requireValue(bytes(origin) <= POST_LOCK_ORIGIN_MAX_BYTES && equal(plain, origin))
     const request = parsePostLockAdmissionRequest(requestFromOrigin(origin)), entry = origin.impact
-    requireValue(entry.submissionId === request.submissionId && entry.submissionRequestDigest === request.expectedSubmissionDigest
+    const v2 = origin.contractVersion === POST_LOCK_ORIGIN_VERSION_V2
+    requireValue(v2 === (origin.submission.contractVersion === POST_LOCK_SUBMISSION_VERSION_V2)
+      && v2 === (entry.contractVersion === POST_LOCK_IMPACT_V2)
+      && (!v2 || entry.intakeRef.recordId === origin.receiptId)
+      && entry.submissionId === request.submissionId && entry.submissionRequestDigest === request.expectedSubmissionDigest
       && equal(entry.binding, request.expectedBinding) && entry.disposition === 'SUCCESSOR_REVISION_REQUIRED'
       && entry.decisionId === postLockImpactDecisionId(entry.submissionId, entry.requestKey)
       && entry.payloadHash === postLockImpactPayloadHash(postLockImpactRequestFromEntry(entry), entry.reviewerUserId, entry.submissionId)
@@ -104,8 +129,15 @@ export const buildPostLockSuccessorCandidatePlan = ({ request: input, sourceRow,
     }
     history = assertPostLockImpactHistory(evidenceRow.postLockImpactHistory, evidence)
   } catch { throw postLockAdmissionError('POST_LOCK_ADMISSION_MATERIAL_INVALID', 503) }
-  const submission = { contractVersion: POST_LOCK_SUBMISSION_VERSION, requestKey: source.requestKey, binding: source.binding,
-    source: source.source, evidence: evidence.evidence, reason: evidence.reason }
+  const submissionVersion = postLockSubmissionVersionForAssociation(source)
+  const v2 = submissionVersion === POST_LOCK_SUBMISSION_VERSION_V2
+  requireValue(v2 === (request.contractVersion === POST_LOCK_ADMISSION_VERSION_V2)
+    && (!v2 || (source.factsHash === evidence.factsHash && source.factsHash === request.expectedFactsHash
+      && equal(source.intakeFactsV2, evidence.intakeFactsV2) && source.intakeEvidenceId === evidence.intakeEvidenceId)),
+  'POST_LOCK_ADMISSION_STALE', 409)
+  const submission = { contractVersion: submissionVersion, requestKey: source.requestKey, binding: source.binding,
+    source: source.source, evidence: evidence.evidence, reason: evidence.reason,
+    ...(v2 ? { intakeEvidenceId: source.intakeEvidenceId, intakeFactsV2: source.intakeFactsV2 } : {}) }
   requireValue(postLockSubmissionId(submission) === source.submissionId
     && postLockRequestDigest(submission, source.submittedBy) === source.requestDigest)
   requireValue(request.submissionId === source.submissionId && request.expectedSubmissionDigest === source.requestDigest
@@ -119,7 +151,7 @@ export const buildPostLockSuccessorCandidatePlan = ({ request: input, sourceRow,
   requireValue(distinctTarget(target, source.binding), 'POST_LOCK_ADMISSION_TARGET_INVALID', 422)
   requireValue(retained(source.source, metadata.admittedAt), 'POST_LOCK_ADMISSION_RETENTION_BLOCKED', 409)
   const admissionId = postLockAdmissionId(request), payloadHash = postLockAdmissionPayloadHash(request, metadata.actorUserId)
-  const origin = parsePostLockSuccessorOrigin({ contractVersion: POST_LOCK_ORIGIN_VERSION, submission,
+  const origin = parsePostLockSuccessorOrigin({ contractVersion: v2 ? POST_LOCK_ORIGIN_VERSION_V2 : POST_LOCK_ORIGIN_VERSION, submission,
     submittedBy: source.submittedBy, submittedAt: source.submittedAt, receiptId: source.receiptId, impact,
     admission: { admissionId, requestKey: request.requestKey, payloadHash, ...metadata, rationale: request.rationale, target } })
   const sourceId = `post-lock-source:${source.submissionId}`, lineageRef = source.source.provenance.receiptRef
@@ -140,7 +172,7 @@ const initialScopeSchema = object({ customerId: id, tenantId: id, runtimeInstanc
   workspaceId: z.string().trim().max(160) })
 const initialPackageSchema = object({ packageId: id, packageKey: text(240), packageVersion: text(240),
   dependencyLockId: text(240), activationId: text(240), deploymentId: text(240) })
-const receiptSchema = object({ contractVersion: z.literal('post-lock-admission-receipt.v1'),
+const receiptShape = { contractVersion: z.literal('post-lock-admission-receipt.v1'),
   admissionId: z.string().regex(/^post_lock_admission_[a-f0-9]{64}$/), requestKey: uuid,
   nestedRequestPayloadHash: hash, operationPayloadHash: hash, request: postLockAdmissionRequestSchema,
   expectedUpdatedAt: time, revisionReason: z.string().trim().max(1000), actorUserId: id, admittedAt: time,
@@ -150,18 +182,25 @@ const receiptSchema = object({ contractVersion: z.literal('post-lock-admission-r
     membershipHash: hash, scope: initialScopeSchema, package: initialPackageSchema,
     counts: object({ sources: z.number().int().min(1).max(1000), evidence: z.number().int().min(1).max(5000),
       sections: z.number().int().min(0).max(100) }) }),
-})
+}
+const receiptSchema = z.discriminatedUnion('contractVersion', [
+  object(receiptShape),
+  object({ ...receiptShape, contractVersion: z.literal(POST_LOCK_ADMISSION_RECEIPT_V2),
+    request: postLockVersionedAdmissionRequestSchema }),
+])
 export const postLockRevisionAdmissionOperationHash = ({ postLockAdmission, actorUserId, expectedUpdatedAt, reason = '' }) => {
   try {
     const request = parsePostLockAdmissionRequest(postLockAdmission)
-    return generateChecksum({ contractVersion: 'post-lock-revision-admission-operation.v1', actorUserId: id.parse(actorUserId),
+    return generateChecksum({ contractVersion: request.contractVersion === POST_LOCK_ADMISSION_VERSION_V2
+      ? 'post-lock-revision-admission-operation.v2' : 'post-lock-revision-admission-operation.v1', actorUserId: id.parse(actorUserId),
       expectedUpdatedAt: time.parse(expectedUpdatedAt), reason: z.string().trim().max(1000).parse(reason), postLockAdmission: request })
   } catch { throw postLockAdmissionError('POST_LOCK_ADMISSION_REQUEST_INVALID', 422) }
 }
 export const parsePostLockAdmissionReceipt = value => {
   try {
     const plain = membershipJson(value), receipt = receiptSchema.parse(plain), request = receipt.request, binding = request.expectedBinding
-    requireValue(bytes(receipt) <= 16384 && equal(plain, receipt)
+    requireValue((receipt.contractVersion === POST_LOCK_ADMISSION_RECEIPT_V2) === (request.contractVersion === POST_LOCK_ADMISSION_VERSION_V2)
+      && bytes(receipt) <= 16384 && equal(plain, receipt)
       && receipt.admissionId === postLockAdmissionId(request) && receipt.requestKey === request.requestKey
       && receipt.nestedRequestPayloadHash === postLockAdmissionPayloadHash(request, receipt.actorUserId)
       && receipt.operationPayloadHash === postLockRevisionAdmissionOperationHash({ postLockAdmission: request,
@@ -231,7 +270,8 @@ export const validPostLockAdmissionRow = input => {
     const receipt = parsePostLockAdmissionReceipt(row.postLockAdmission), association = row.postLockAssociation
     requireValue(receipt.request.submissionId === association.submissionId
       && receipt.request.expectedSubmissionDigest === association.requestDigest
-      && equal(receipt.request.expectedBinding, association.binding))
+      && equal(receipt.request.expectedBinding, association.binding)
+      && (receipt.request.contractVersion !== POST_LOCK_ADMISSION_VERSION_V2 || receipt.request.expectedFactsHash === association.factsHash))
     const history = assertPostLockImpactHistory(row.postLockImpactHistory, association)
     requireValue(history.entries.some(entry => entry.decisionHash === receipt.request.expectedImpactHeadHash
       && entry.disposition === 'SUCCESSOR_REVISION_REQUIRED'))

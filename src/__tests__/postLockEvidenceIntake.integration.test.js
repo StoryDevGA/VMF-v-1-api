@@ -1,3 +1,11 @@
+import User from '../models/User.js'
+import Role from '../models/Role.js'
+import KnowledgePackActivation from '../models/KnowledgePackActivation.js'
+import KnowledgePackVersion from '../models/KnowledgePackVersion.js'
+import { buildCanonicalJson, generateChecksum } from '../services/governanceAudit/checksumService.js'
+import { makePostLockDiscoveryPolicyV2Fixture } from './fixtures/postLockDiscoveryPolicyV2.js'
+import { createPostLockSignedIntakeReaders, POST_LOCK_FACT_RECEIPT_VERSION,
+  POST_LOCK_LICENCE_MAPPING_RECORD_VERSION } from '../services/postLockSignedIntakeReaders.js'
 import { beforeAll, afterAll, beforeEach, describe, test, expect, jest } from '@jest/globals'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -12,7 +20,7 @@ import RuntimeStateMigrationReceipt from '../models/RuntimeStateMigrationReceipt
 import RuntimeGraphSnapshot from '../models/RuntimeGraphSnapshot.js'
 import RuntimeGraphElement from '../models/RuntimeGraphElement.js'
 import auditService from '../services/auditService.js'
-import { discoveryPolicySnapshot } from '../services/discoveryPolicyContract.js'
+import { discoveryPolicySnapshot, inspectInstalledDiscoveryPolicy, captureInstalledDiscoveryPolicy } from '../services/discoveryPolicyContract.js'
 import { membershipHash } from '../services/runtimeEvidenceSnapshotContract.js'
 import { prepareRuntimeEvidenceSnapshot, persistRuntimeEvidenceSnapshot, readVerifiedRuntimeEvidenceSnapshot } from '../services/runtimeEvidenceSnapshotService.js'
 import { POST_LOCK_RECORDING_REFERENCE, POST_LOCK_HUMAN_IMPACT_REFERENCE, POST_LOCK_ADMISSION_REFERENCE, postLockSubmissionId } from '../services/postLockEvidenceIntakeContract.js'
@@ -46,6 +54,8 @@ const inventory = [
   [RuntimeStateSection, 'runtime_section_states'], [AuditLog, 'auditlogs'],
   [RuntimeStateMigrationReceipt, 'runtime_state_migration_receipts'],
   [RuntimeGraphSnapshot, 'runtime_graph_snapshots'], [RuntimeGraphElement, 'runtime_graph_elements'],
+  [User, 'users'], [Role, 'roles'], [KnowledgePackActivation, 'knowledge_pack_activations'],
+  [KnowledgePackVersion, 'knowledge_pack_versions'],
 ]
 const oid = n => new mongoose.Types.ObjectId(String(n).padStart(24, '0'))
 const at = '2026-11-06T12:00:00.000Z', state = 'rsv2:123e4567-e89b-42d3-a456-426614174000'
@@ -118,6 +128,40 @@ isolated('post-lock pending recording on one owned loopback replica', () => {
         ...(humanImpact ? { allowedDispositions: Object.values(POST_LOCK_DISCOVERY_DISPOSITIONS) } : {}) } }
     pack = { _id: oid(104), frameworkKey: 'SS056_SYNTHETIC', packageKey: 'post-lock-contract-proof', version: '1.0',
       discoveryPolicy: policy, dependencyLock: { ...discoveryPolicySnapshot(policy), snapshotId: 'synthetic-dependency', snapshotHash: 'f'.repeat(64) } }
+    if (name.includes('controlled v2 submit')) {
+      const v2 = makePostLockDiscoveryPolicyV2Fixture()
+      const policy = v2.postLockDiscoveryPolicy
+      Object.assign(policy.effectiveScope, { frameworkKeys: [pack.frameworkKey], packageKeys: [pack.packageKey], packageVersions: [pack.version] })
+      policy.allowedSourceTypes = ['MANUAL_DOCUMENT']
+      policy.allowedAcquisitionModes = ['UPLOAD']
+      policy.authorisedReviewerRoles = ['TEST_SUBMITTER', 'TEST_REVIEWER', 'TEST_ADMITTER']
+      policy.actionAuthorities = {
+        submission: { roleKeys: ['TEST_SUBMITTER'], permission: 'VMF_UPDATE' },
+        impact: { roleKeys: ['TEST_REVIEWER'], permission: 'VMF_UPDATE', allowedDispositions: ['CORROBORATIVE', 'SUCCESSOR_REVISION_REQUIRED'] },
+        admission: { roleKeys: ['TEST_ADMITTER'], permission: 'VMF_UPDATE', allowedDispositions: ['SUCCESSOR_REVISION_REQUIRED'] },
+      }
+      const content = buildCanonicalJson(v2)
+      const contentHash = 'sha256:' + createHash('sha256').update(content).digest('hex')
+      v2.cataloguePin = { activationId: 'test-v2-catalogue', versionId: 'test-v2-catalogue-version', contentHash }
+      const catalogue = { versionId: v2.cataloguePin.versionId, contentHash, scopeType: 'PACKAGE',
+        scopeKey: 'PACKAGE:SS056_SYNTHETIC:POST-LOCK-CONTRACT-PROOF:1.0', packType: 'VALIDATION_EVIDENCE', packKey: 'test-only-catalogue' }
+      await KnowledgePackVersion.collection.insertOne({ ...catalogue, status: 'VALIDATED', reviewStatus: 'APPROVED', content })
+      await KnowledgePackActivation.collection.insertOne({ ...catalogue, activationId: v2.cataloguePin.activationId, status: 'ACTIVE',
+        frameworkKey: pack.frameworkKey, packageKey: pack.packageKey, packageVersion: pack.version })
+      await Role.collection.insertMany(['TEST_SUBMITTER', 'TEST_REVIEWER', 'TEST_ADMITTER']
+        .map(key => ({ key, isActive: true, scope: 'TENANT', permissions: ['VMF_UPDATE'] })))
+      await User.collection.insertOne({ _id: oid(109), isActive: true, tenantMemberships: [
+        { customerId: oid(102), tenantId: oid(103), roles: ['TEST_SUBMITTER'] },
+      ] })
+      await User.collection.insertMany([[111, 'TEST_REVIEWER'], [112, 'TEST_ADMITTER']].map(([number, role]) => ({
+        _id: oid(number), isActive: true, tenantMemberships: [{ customerId: oid(102), tenantId: oid(103), roles: [role] }],
+      })))
+      pack.discoveryPolicy = v2
+      pack.status = 'ACTIVE'
+      const report = await inspectInstalledDiscoveryPolicy(pack)
+      expect(report.status).toBe('CONFIGURED_LOCAL')
+      Object.assign(pack.dependencyLock, discoveryPolicySnapshot(v2), captureInstalledDiscoveryPolicy(pack, report), { status: 'PASS' })
+    }
     runtime = { _id: oid(101), customerId: oid(102), tenantId: oid(103), runtimeInstanceKey: 'ss056-pending-synthetic',
       runtimeType: 'VALUE_NARRATIVE', status: 'LOCKED', executionStatus: 'IDLE', stateVersion: state,
       revision: { revisionNumber: 1 }, workspaceId: '', packageId: pack._id, frameworkKey: pack.frameworkKey,
@@ -183,6 +227,155 @@ isolated('post-lock pending recording on one owned loopback replica', () => {
     runtime: await RuntimeInstance.collection.findOne({ _id: oid(101) }), pack: await FrameworkPackage.collection.findOne({ _id: oid(104) }),
     source: await RuntimeEvidenceSource.collection.findOne({ _id: oid(106) }), evidence: await RuntimeEvidenceObject.collection.findOne({ _id: oid(107) }),
     snapshots: await RuntimeEvidenceSnapshot.collection.find({}).toArray(), audits: await AuditLog.collection.find({ action: 'RUNTIME_ACTION_EXECUTED' }).toArray(),
+  })
+
+  test('controlled v2 submit, impact and successor admission commit signed receipts, reverify replay and roll back failed writes', async () => {
+    const input = payload()
+    input.contractVersion = 'post-lock-evidence-submission.v2'
+    input.intakeEvidenceId = 'isolated-evidence-object'
+    input.source.currentness = 'AS_OF'
+    input.source.asOfAt = new Date().toISOString()
+    const item = { evidenceId: input.intakeEvidenceId, contentHash: input.source.contentHash, binding: input.binding }
+    const recordVersion = 'test-v2'
+    const scope = { customerId: String(oid(102)), tenantId: String(oid(103)), runtimeInstanceId: String(oid(101)),
+      runtimeInstanceKey: runtime.runtimeInstanceKey }
+    const sign = async (action, signer, diff, licence = false) => {
+      const audit = await AuditLog.createLog({ action, systemEventType: action, systemActor: signer,
+        isSystemEvent: true, actorType: 'SERVICE', actorUserId: oid(109), signatureVersion: 3,
+        resourceType: licence ? 'FrameworkPackage' : 'RuntimeInstance',
+        resourceId: licence ? oid(104) : oid(101), scope, diff })
+      return { recordId: String(audit._id), recordVersion, recordHash: generateChecksum(diff) }
+    }
+    const facts = {
+      evidenceTypeKey: ['EVIDENCE_PRODUCTION', { evidenceTypeKey: 'FIXTURE_EVIDENCE', asOfAt: input.source.asOfAt }],
+      acquisitionModeKey: ['ACQUISITION_EVENT', 'UPLOAD'],
+      regionKey: ['GOVERNED_REGION', { regionKey: 'GB', regionBasis: 'STORAGE' }],
+      disclosureKey: ['DISCLOSURE_CLASSIFICATION', 'INTERNAL_TEST_ONLY'],
+      governedLicenceKey: ['LICENCE_PROVENANCE', { issuerKey: 'TEST_ISSUER', licenceRef: input.source.licensing.licenceRef }],
+    }
+    input.intakeFactsV2 = { contractVersion: 'post-lock-intake-facts.v2' }
+    for (const [field, [purpose, value]] of Object.entries(facts)) {
+      input.intakeFactsV2[field] = await sign('POST_LOCK_INTAKE_FACT_ATTESTED', purpose, {
+        contractVersion: POST_LOCK_FACT_RECEIPT_VERSION, recordVersion, item, purpose, value,
+      })
+    }
+    input.source.provenance.receiptRef = input.intakeFactsV2.acquisitionModeKey.recordId
+    const { packageId, packageVersion, dependencySnapshotId, dependencySnapshotHash, policyHash } = input.binding
+    const map = { version: 'test-v2', entries: [
+      { issuerKey: 'TEST_ISSUER', licenceRef: input.source.licensing.licenceRef, governedLicenceKey: 'FIXTURE_INTERNAL', retentionPermitted: true },
+    ] }
+    const signLicenceMapping = () => sign('POST_LOCK_LICENCE_MAPPING_ATTESTED', 'TEST_LICENCE_GOVERNOR', {
+      contractVersion: POST_LOCK_LICENCE_MAPPING_RECORD_VERSION, recordVersion,
+      packageBinding: { packageId, packageVersion, dependencySnapshotId, dependencySnapshotHash, policyHash },
+      mapping: { ...map, hash: generateChecksum(map) },
+    }, true)
+    const licenceMappingPin = await signLicenceMapping()
+    const replacementPin = await signLicenceMapping()
+    const readersWithPin = licenceMappingPin => ({ item, session }) => ({
+      ...createPostLockSignedIntakeReaders({ item, session, licenceMappingPin, licenceMappingAuthority: 'TEST_LICENCE_GOVERNOR',
+        authorityByPurpose: Object.fromEntries(Object.values(facts).map(([purpose]) => [purpose, purpose])) }),
+      regionBasis: 'STORAGE',
+    })
+    const controlled = { readersForScope: readersWithPin(licenceMappingPin) }
+    const substituted = { readersForScope: readersWithPin(replacementPin) }
+    const unchanged = await immutableAdmissionPredecessor(), initial = await counts()
+    const result = await submitPostLockEvidence(args(input), controlled).catch(error => { throw new Error(JSON.stringify(error.details), { cause: error }) })
+    expect(result).toMatchObject({ contractVersion: 'post-lock-evidence-submission.v2', outsideFrozenMembership: true,
+      replayed: false, factsHash: expect.stringMatching(/^[a-f0-9]{64}$/), receipt: { verified: true, signatureVersion: 3 } })
+    expect(await readPostLockEvidence({ ...args(input), submissionId: result.submissionId })).toMatchObject({
+      factsHash: result.factsHash, licenceMappingReference: licenceMappingPin, requestDigest: result.requestDigest, receipt: result.receipt,
+    })
+    expect(await submitPostLockEvidence(args(input), controlled)).toMatchObject({ replayed: true, factsHash: result.factsHash })
+    expect(await counts()).toEqual({ sources: initial.sources + 1, evidence: initial.evidence + 1, audits: initial.audits + 1 })
+    await expect(submitPostLockEvidence(args({ ...input, intakeFactsV2: { ...input.intakeFactsV2, regionKey: undefined } }), controlled))
+      .rejects.toMatchObject({ details: { reason: 'POST_LOCK_INTAKE_FACTS_UNVERIFIED' } })
+    const beforeRollback = await counts()
+    const insert = jest.spyOn(RuntimeEvidenceObject, 'create').mockRejectedValueOnce(new Error('Synthetic write failure after audit/source'))
+    try {
+      await expect(submitPostLockEvidence(args({ ...input, requestKey: '123e4567-e89b-42d3-a456-426614174099' }), controlled))
+        .rejects.toThrow('Synthetic write failure after audit/source')
+    } finally { insert.mockRestore() }
+    expect(await counts()).toEqual(beforeRollback)
+
+    const impactInput = { ...args(input), actorUserId: String(oid(111)), submissionId: result.submissionId, payload: {
+      contractVersion: 'post-lock-impact-decision.v2', requestKey: '123e4567-e89b-42d3-a456-426614174201',
+      expectedBinding: result.binding, expectedSubmissionDigest: result.requestDigest, expectedHeadHash: null,
+      expectedFactsHash: result.factsHash, disposition: 'SUCCESSOR_REVISION_REQUIRED',
+      rationale: 'Test-only impact decision on the same verified item.', confirm: true,
+    } }
+    await expect(recordPostLockImpactDecision({ ...impactInput, actorUserId: String(oid(109)) }, controlled))
+      .rejects.toMatchObject({ details: { reason: 'POST_LOCK_ACTION_ROLE_REQUIRED' } })
+    await expect(recordPostLockImpactDecision({ ...impactInput, payload: { ...impactInput.payload, expectedFactsHash: '0'.repeat(64) } }, controlled))
+      .rejects.toMatchObject({ details: { reason: 'POST_LOCK_IMPACT_STALE' } })
+    await expect(recordPostLockImpactDecision(impactInput, substituted))
+      .rejects.toMatchObject({ details: { reason: 'POST_LOCK_IMPACT_STALE' } })
+    const interrupt = jest.spyOn(RuntimeEvidenceObject.collection, 'updateOne').mockRejectedValueOnce(new Error('Synthetic impact history write failure'))
+    try {
+      await expect(recordPostLockImpactDecision(impactInput, controlled)).rejects.toThrow('Synthetic impact history write failure')
+    } finally { interrupt.mockRestore() }
+    expect(await counts()).toEqual(beforeRollback)
+
+    const reviewed = await recordPostLockImpactDecision(impactInput, controlled)
+    expect(reviewed).toMatchObject({ contractVersion: 'post-lock-impact-decision.v2', replayed: false,
+      decision: { reviewerUserId: String(oid(111)), verified: true, disposition: 'SUCCESSOR_REVISION_REQUIRED' } })
+    expect(await recordPostLockImpactDecision(impactInput, controlled)).toMatchObject({
+      replayed: true, decision: { decisionHash: reviewed.decision.decisionHash },
+    })
+    const impactAudit = await AuditLog.findById(reviewed.decision.audit.id)
+    expect(impactAudit.verifySignature()).toBe(true)
+    expect(impactAudit.diff).toMatchObject({
+      contractVersion: 'post-lock-impact-decision.v2', factsHash: result.factsHash, submissionRequestDigest: result.requestDigest,
+      intakeRef: { recordId: result.receipt.id, recordHash: result.receipt.recordHash },
+    })
+    expect(await immutableAdmissionPredecessor()).toBe(unchanged)
+
+    const admit = { ...args(), actorUserId: String(oid(112)), payload: {
+      expectedUpdatedAt: runtime.updatedAt.toISOString(), reason: 'Synthetic explicit successor admission',
+      postLockAdmission: { contractVersion: 'post-lock-successor-admission.v2',
+        requestKey: '123e4567-e89b-42d3-a456-426614174602', submissionId: result.submissionId,
+        expectedSubmissionDigest: result.requestDigest, expectedBinding: result.binding, expectedFactsHash: result.factsHash,
+        expectedImpactHeadHash: reviewed.observedHeadHash, expectedSuccessorRevision: 2, expectedSuccessorState: 'UNCREATED',
+        rationale: 'Admit the exact reviewed material to a separate synthetic successor.', confirm: true },
+    } }
+    const beforeAdmission = await allOwnedMaterial()
+    await expect(createRuntimeRevision({ ...admit, actorUserId: String(oid(111)) }, controlled))
+      .rejects.toMatchObject({ details: { reason: 'POST_LOCK_ACTION_ROLE_REQUIRED' } })
+    await expect(createRuntimeRevision({ ...admit, payload: { ...admit.payload, postLockAdmission: {
+      ...admit.payload.postLockAdmission, expectedFactsHash: '0'.repeat(64),
+    } } }, controlled)).rejects.toMatchObject({ details: { reason: 'POST_LOCK_ADMISSION_STALE' } })
+    await expect(createRuntimeRevision(admit, substituted))
+      .rejects.toMatchObject({ details: { reason: 'POST_LOCK_ADMISSION_STALE' } })
+    const originalAudit = auditService.log
+    const admissionFailure = jest.spyOn(auditService, 'log').mockImplementation((event, options) => {
+      if (event.action === 'RUNTIME_REVISION_CREATED') throw new Error('Synthetic signed successor audit failure')
+      return originalAudit(event, options)
+    })
+    try {
+      await expect(createRuntimeRevision(admit, controlled)).rejects.toMatchObject({
+        details: { reason: 'POST_LOCK_ADMISSION_AUDIT_WRITE_FAILED' },
+      })
+    } finally { admissionFailure.mockRestore() }
+    expect(await allOwnedMaterial()).toBe(beforeAdmission)
+
+    const admitted = await createRuntimeRevision(admit, controlled)
+    expect(admitted).toMatchObject({ admission: { contractVersion: 'post-lock-successor-admission.v2', replayed: false },
+      runtimeInstance: { status: 'ACTIVE', revision: { revisionNumber: 2 } } })
+    expect(admitted.runtimeInstance.id).not.toBe(String(oid(101)))
+    const successor = await RuntimeInstance.findById(admitted.runtimeInstance.id).lean()
+    const receipt = parsePostLockAdmissionReceipt(successor.revision.postLockAdmission)
+    expect(receipt).toMatchObject({ contractVersion: 'post-lock-admission-receipt.v2',
+      request: { expectedFactsHash: result.factsHash, expectedImpactHeadHash: reviewed.observedHeadHash } })
+    const admissionAudit = await AuditLog.findById(receipt.auditId)
+    expect(admissionAudit.verifySignature()).toBe(true)
+    expect(admissionAudit.diff.postLockAdmission).toEqual(receipt)
+    const candidate = await RuntimeEvidenceObject.collection.findOne({
+      runtimeInstanceId: successor._id, evidenceObjectId: 'post-lock:' + result.submissionId, current: true,
+    })
+    expect(candidate).toMatchObject({ acceptanceState: 'CANDIDATE', postLockOrigin: { contractVersion: 'post-lock-successor-origin.v2',
+      impact: { factsHash: result.factsHash, intakeRef: { recordId: result.receipt.id, recordHash: result.receipt.recordHash } } } })
+    expect(await createRuntimeRevision(admit, controlled)).toMatchObject({ runtimeInstance: { id: admitted.runtimeInstance.id },
+      admission: { admissionId: admitted.admission.admissionId, replayed: true } })
+    expect(await immutableAdmissionPredecessor()).toBe(unchanged)
   })
 
   // Admission fixtures obtain a genuine native-initialization receipt, then use

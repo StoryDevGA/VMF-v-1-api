@@ -1,5 +1,8 @@
 import { z } from 'zod'
 import { generateChecksum } from './governanceAudit/checksumService.js'
+import { inspectPostLockDiscoveryPolicy, postLockDiscoveryPolicySchema,
+  POST_LOCK_CAPABILITY_POLICY_BYTES, POST_LOCK_DISCOVERY_POLICY_VERSION } from './postLockDiscoveryPolicyContract.js'
+import { readPostLockPolicyCatalogue, fencePostLockPolicyCatalogue } from './postLockPolicyCatalogueService.js'
 
 export const DISCOVERY_POLICY_CONTRACT_VERSION = 'framework-package-discovery-policy-v1'
 
@@ -105,6 +108,30 @@ export const discoveryPolicySchema = object({
   }).optional(),
 })
 
+export const frameworkPackageDiscoveryPolicySchema = z.discriminatedUnion('contractVersion',
+  [discoveryPolicySchema, postLockDiscoveryPolicySchema])
+
+const inspectVersionedPostLockPolicy = value => {
+  const { policy, policyHash, issues } = inspectPostLockDiscoveryPolicy(value)
+  if (!policy) return {
+    status: 'INVALID', unresolvedReferences: [],
+    errors: issues.map(issue => ({
+      path: ['discoveryPolicy', ...issue.path].join('.'),
+      message: issue.message,
+      ...(issue.params?.reason ? { reason: issue.params.reason } : {}),
+    })),
+  }
+
+  return {
+    status: 'UNRESOLVED', policyKey: policy.policyKey, policyVersion: policy.policyVersion, policyHash, errors: [],
+    unresolvedReferences: policy.postLockDiscoveryPolicy.references.map((reference, index) => ({
+      path: `discoveryPolicy.postLockDiscoveryPolicy.references.${index}`,
+      mappingKey: reference.mappingKey, status: 'UNRESOLVED', reason: 'POST_LOCK_POLICY_UNRESOLVED',
+      question: 'Verify the versioned post-lock rule against its installed governing catalogue before activation.',
+    })),
+  }
+}
+
 const referenceCollections = [
   ['sourcePolicy', 'semanticExtraction', 'references'],
   ['evidencePolicy', 'acceptedObjectTypes'], ['evidencePolicy', 'ownerMappings'],
@@ -115,6 +142,61 @@ const referenceCollections = [
   ['postLockDiscoveryPolicy', 'references'],
 ]
 const installedReports = new WeakSet()
+const installedCatalogues = new WeakMap()
+
+const discoveryPolicyPackageIdentity = frameworkPackage => ({
+  packageId: String(frameworkPackage._id || frameworkPackage.id || ''),
+  frameworkKey: frameworkPackage.frameworkKey, packageKey: frameworkPackage.packageKey,
+  packageVersion: frameworkPackage.version,
+})
+
+const projectInstalledPolicyBindings = report => ({
+  packageIdentity: report.packageIdentity, policyHash: report.policyHash,
+  references: report.resolvedReferences.map(row => ({ path: row.path, mappingKey: row.mappingKey,
+    binding: row.semanticTarget.localProducerBinding })),
+})
+
+const largestDependencySnapshotId = '\u0000'.repeat(240)
+
+const exceedsPostLockPolicyReadBudget = (policy, report) => {
+  const { packageId, frameworkKey, packageKey, packageVersion } = report.packageIdentity
+  // Match the fields selected for v2. Use maximum escaped bytes for the future dependency snapshot ID.
+  const packageRead = {
+    _id: packageId, frameworkKey, packageKey, version: packageVersion, status: 'ACTIVE', discoveryPolicy: policy,
+    dependencyLock: {
+      status: 'PASS', snapshotId: largestDependencySnapshotId, snapshotHash: '0'.repeat(64),
+      discoveryPolicy: policy, discoveryPolicyHash: report.policyHash, discoveryPolicyBindings: projectInstalledPolicyBindings(report),
+    },
+  }
+  return Buffer.byteLength(JSON.stringify(packageRead), 'utf8') > POST_LOCK_CAPABILITY_POLICY_BYTES
+}
+
+const inspectInstalledPostLockPolicy = async (frameworkPackage, report, session, readBudget) => {
+  if (report.status === 'INVALID') return report
+  // An oversized declaration can also contain unknown rules. Keep the capacity
+  // failure actionable and avoid copying its private material into a failed lock.
+  const oversizedCopies = 2 * Buffer.byteLength(JSON.stringify(frameworkPackage.discoveryPolicy), 'utf8') > POST_LOCK_CAPABILITY_POLICY_BYTES
+  const catalogue = oversizedCopies ? null : await readPostLockPolicyCatalogue(frameworkPackage, { session, readBudget })
+  if (!catalogue && !oversizedCopies) return report
+  const installed = {
+    ...report, status: 'CONFIGURED_LOCAL', packageIdentity: discoveryPolicyPackageIdentity(frameworkPackage),
+    unresolvedReferences: [],
+    resolvedReferences: oversizedCopies ? [] : report.unresolvedReferences.map(row => ({
+      path: row.path, mappingKey: row.mappingKey, status: 'RESOLVED_LOCAL',
+      semanticTarget: { localProducerBinding: catalogue.pin },
+    })),
+  }
+  if (oversizedCopies || exceedsPostLockPolicyReadBudget(frameworkPackage.discoveryPolicy, installed)) {
+    installed.status = 'INVALID'
+    installed.errors = [{
+      path: 'discoveryPolicy.postLockDiscoveryPolicy', reason: 'POST_LOCK_POLICY_CAPACITY_EXCEEDED',
+      message: 'The installed post-lock policy exceeds the 512 KiB v2 package read budget. Reduce private reference material and publish a new catalogue version.',
+    }]
+  }
+  installedReports.add(installed)
+  if (catalogue) installedCatalogues.set(installed, catalogue)
+  return installed
+}
 // One support boundary for lifecycle verification and candidate acquisition.
 // Schema-valid authoring does not imply an implemented runtime interpretation.
 export const unsupportedLocalDiscoveryPolicyFields = (policy) => {
@@ -192,8 +274,11 @@ const inspectReference = (row) => {
 
 // Live source lookup enriches the reference matrix, never promotes consumption
 // support into method-producer or package-readiness authority.
-export const inspectInstalledDiscoveryPolicy = async (frameworkPackage, { session = null, dependencies = {} } = {}) => {
+export const inspectInstalledDiscoveryPolicy = async (frameworkPackage, { session = null, dependencies = {}, readBudget } = {}) => {
   const report = inspectDiscoveryPolicy(frameworkPackage.discoveryPolicy)
+  if (frameworkPackage.discoveryPolicy?.contractVersion === POST_LOCK_DISCOVERY_POLICY_VERSION) {
+    return inspectInstalledPostLockPolicy(frameworkPackage, report, session, readBudget)
+  }
   if (!report.unresolvedReferences.some((row) => row.semanticTarget?.capability === 'VE02')) return report
   const { resolveVE02ContractBinding, resolveVE02GradingBinding } = await import('./runtimeValidation/ve02ContractBindingRegistry.js')
   const { assertVE02LocalEnvironment, buildVE02LocalActivation, VE02_LOCAL_ASSESSOR } = await import('./runtimeValidation/ve02LocalAssessorRegistration.js')
@@ -281,16 +366,12 @@ export const captureInstalledDiscoveryPolicy = (frameworkPackage, report) => {
   if (Object.keys(details).length || report.status !== 'CONFIGURED_LOCAL') {
     throw Object.assign(new Error(Object.values(details).join(' ') || 'Discovery Policy installation is not verified.'), { code: 'DISCOVERY_POLICY_MAPPING_UNVERIFIED', status: 409 })
   }
-  return { discoveryPolicyBindings: {
-    packageIdentity: report.packageIdentity, policyHash: report.policyHash,
-    references: report.resolvedReferences.map(row => ({ path: row.path, mappingKey: row.mappingKey,
-      binding: row.semanticTarget.localProducerBinding })),
-  } }
+  return { discoveryPolicyBindings: projectInstalledPolicyBindings(report) }
 }
 
-export const assertInstalledDiscoveryPolicySnapshot = async (frameworkPackage, { session = null } = {}) => {
+export const assertInstalledDiscoveryPolicySnapshot = async (frameworkPackage, { session = null, readBudget } = {}) => {
   if (frameworkPackage.discoveryPolicy === undefined) return undefined
-  const report = await inspectInstalledDiscoveryPolicy(frameworkPackage, { session })
+  const report = await inspectInstalledDiscoveryPolicy(frameworkPackage, { session, readBudget })
   const current = captureInstalledDiscoveryPolicy(frameworkPackage, report).discoveryPolicyBindings
   const snapshot = frameworkPackage.dependencyLock
   if (snapshot?.discoveryPolicyHash !== report.policyHash
@@ -305,6 +386,8 @@ export const fenceInstalledDiscoveryPolicy = async (frameworkPackage, { session 
   if (frameworkPackage.discoveryPolicy === undefined) return
   if (!session?.inTransaction()) throw Object.assign(new Error('Discovery Policy lifecycle requires a transaction.'), { code: 'DISCOVERY_POLICY_TRANSACTION_REQUIRED', status: 409 })
   const report = await assertInstalledDiscoveryPolicySnapshot(frameworkPackage, { session })
+  const catalogue = installedCatalogues.get(report)
+  if (catalogue) return fencePostLockPolicyCatalogue(catalogue, { session })
   const { default: Activation } = await import('../models/KnowledgePackActivation.js')
   const { default: Version } = await import('../models/KnowledgePackVersion.js')
   const bindings = new Map(report.resolvedReferences.map(row => {
@@ -324,6 +407,7 @@ export const fenceInstalledDiscoveryPolicy = async (frameworkPackage, { session 
 
 export const inspectDiscoveryPolicy = (value) => {
   if (value === undefined) return { status: 'LEGACY_FALLBACK', unresolvedReferences: [], errors: [] }
+  if (value?.contractVersion === POST_LOCK_DISCOVERY_POLICY_VERSION) return inspectVersionedPostLockPolicy(value)
   const parsed = discoveryPolicySchema.safeParse(value)
   if (!parsed.success) return {
     status: 'INVALID', unresolvedReferences: [],
@@ -380,7 +464,8 @@ export const discoveryPolicyReadinessDetails = (value) => {
 }
 
 export const discoveryPolicySnapshot = (value) => value === undefined ? {} : {
-  discoveryPolicy: discoveryPolicySchema.parse(value),
+  discoveryPolicy: (value?.contractVersion === POST_LOCK_DISCOVERY_POLICY_VERSION
+    ? postLockDiscoveryPolicySchema : discoveryPolicySchema).parse(value),
   discoveryPolicyHash: inspectDiscoveryPolicy(value).policyHash,
 }
 
@@ -423,6 +508,10 @@ export const summarizeDiscoveryPolicyResolution = (resolution) => ({
 
 export const resolveInstalledPackageDiscoveryPolicy = async ({ frameworkPackage, runtimeInstance, session = null } = {}) => {
   const resolution = resolvePackageDiscoveryPolicy({ frameworkPackage, runtimeInstance })
+  if (frameworkPackage?.discoveryPolicy?.contractVersion === POST_LOCK_DISCOVERY_POLICY_VERSION
+    || frameworkPackage?.dependencyLock?.discoveryPolicy?.contractVersion === POST_LOCK_DISCOVERY_POLICY_VERSION) {
+    return { ...resolution, status: 'BLOCKED', reason: 'DISCOVERY_POLICY_MAPPING_UNVERIFIED' }
+  }
   if (resolution.reason !== 'DISCOVERY_POLICY_MAPPING_UNVERIFIED') return resolution
   try {
     const report = await assertInstalledDiscoveryPolicySnapshot(frameworkPackage, { session })
@@ -430,6 +519,23 @@ export const resolveInstalledPackageDiscoveryPolicy = async ({ frameworkPackage,
   } catch (error) {
     return { ...resolution, reason: error.code || 'DISCOVERY_POLICY_INSTALLED_BINDING_UNAVAILABLE' }
   }
+}
+
+// A new frozen basis may use an attested v2 package without enabling generic discovery.
+export const resolveDiscoveryPolicyForEvidenceFreeze = async ({ frameworkPackage, runtimeInstance, session }) => {
+  const authored = frameworkPackage?.discoveryPolicy
+  const captured = frameworkPackage?.dependencyLock?.discoveryPolicy
+  if (![authored, captured].some(value => value?.contractVersion === POST_LOCK_DISCOVERY_POLICY_VERSION)) {
+    return resolveInstalledPackageDiscoveryPolicy({ frameworkPackage, runtimeInstance, session })
+  }
+  const resolution = resolvePackageDiscoveryPolicy({ frameworkPackage, runtimeInstance })
+  if (session?.inTransaction?.() !== true
+    || ![authored, captured].every(value => value?.contractVersion === POST_LOCK_DISCOVERY_POLICY_VERSION)
+    || resolution.reason !== 'DISCOVERY_POLICY_MAPPING_UNVERIFIED') {
+    return { ...resolution, status: 'BLOCKED', reason: 'DISCOVERY_POLICY_CAPTURED_BINDING_MISMATCH' }
+  }
+  const report = await assertInstalledDiscoveryPolicySnapshot(frameworkPackage, { session })
+  return { ...resolution, ...report, status: 'CONFIGURED_LOCAL' }
 }
 
 // This binding governs quality assessment, not evidence admission or readiness.

@@ -1946,10 +1946,12 @@ import { readPostLockOperationalCapability, normalizePostLockOperationalCapabili
 import { assertPostLockOperationalCapabilityEnvelope } from '../services/postLockEvidenceOperationalCapabilityContract.js'
 
 export const getRuntimePostLockOperationalCapability = async (req, res, next) => {
+  res.set('Cache-Control', 'private, no-store')
   const readBudget = createPostLockReadBudget()
   try {
     const data = await readPostLockOperationalCapability({ scopes: getRuntimeStateRequestScopes(req),
-      runtimeInstanceId: req.params.runtimeInstanceId, actorUserId: req.context?.userId || req.userId }, { readBudget })
+      runtimeInstanceId: req.params.runtimeInstanceId, actorUserId: req.context?.userId || req.userId,
+      capabilityVersion: req.query.capabilityVersion }, { readBudget })
     const response = { data, meta: { requestId: req.requestId, version: 'v1' } }
     readBudget.check()
     assertPostLockOperationalCapabilityEnvelope(response)

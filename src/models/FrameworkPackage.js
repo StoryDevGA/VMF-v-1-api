@@ -1,5 +1,5 @@
 import mongoose from 'mongoose'
-import { discoveryPolicySchema, assertInstalledDiscoveryPolicySnapshot, fenceInstalledDiscoveryPolicy } from '../services/discoveryPolicyContract.js'
+import { frameworkPackageDiscoveryPolicySchema, assertInstalledDiscoveryPolicySnapshot, fenceInstalledDiscoveryPolicy } from '../services/discoveryPolicyContract.js'
 import { validateRuntimeManagedSectionDeclarations } from '../services/runtimeManagedSectionContract.js'
 import {
   DEPRECATED_FRAMEWORK_PACKAGE_FIELD_MESSAGES,
@@ -1164,7 +1164,7 @@ frameworkPackageSchema.statics.findActiveByFrameworkKey = function findActiveByF
 
 frameworkPackageSchema.pre('validate', function normalizeFrameworkPackage(next) {
   if (this.discoveryPolicy !== undefined) {
-    const parsed = discoveryPolicySchema.safeParse(this.discoveryPolicy)
+    const parsed = frameworkPackageDiscoveryPolicySchema.safeParse(this.discoveryPolicy)
     if (!parsed.success) this.invalidate('discoveryPolicy', parsed.error.message)
     else {
       if (this.isNew || this.isModified('discoveryPolicy')) this.discoveryPolicy = parsed.data

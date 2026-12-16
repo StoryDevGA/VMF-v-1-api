@@ -1,4 +1,5 @@
 import FrameworkPackage from '../models/FrameworkPackage.js'
+import { buildPostLockPolicyReadiness, POST_LOCK_OPERATIONAL_CAPABILITY_V2 } from './postLockPolicyReadinessService.js'
 import RuntimeEvidenceSource from '../models/RuntimeEvidenceSource.js'
 import RuntimeEvidenceObject from '../models/RuntimeEvidenceObject.js'
 import { assertRuntimePermission } from './runtimeInstanceService.js'
@@ -63,7 +64,9 @@ export const readPostLockOperationalIndexes = async readBudget => {
 export const readPostLockOperationalCapability = async (args, { readBudget = createPostLockReadBudget() } = {}) => {
   try {
     readBudget.check()
-    const recording = await withPostLockEvidenceTransaction(async session => {
+    const wantsPolicy = args.capabilityVersion === 'v2'
+    const readAt = wantsPolicy ? new Date().toISOString() : undefined
+    const { recording, policyReadiness } = await withPostLockEvidenceTransaction(async session => {
       readBudget.check()
       const runtime = await readPostLockScopedRuntime(args, session, readBudget)
       const checks = { authority: 'VMF_UPDATE_VERIFIED', isolation: 'CLEAR', frozenBasis: 'NOT_CHECKED',
@@ -81,15 +84,23 @@ export const readPostLockOperationalCapability = async (args, { readBudget = cre
         checks.isolation = 'BLOCKED'
       }
       let binding = null
+      let policyReadiness
       if (checks.isolation === 'CLEAR') {
         const basisStatus = postLockOperationalBasisStatus(runtime)
         if (basisStatus !== 'VERIFY_RECORDED') checks.frozenBasis = basisStatus
         else {
           const { pointer } = await readPostLockLockedBasis(runtime, session, readBudget)
           checks.frozenBasis = 'VERIFIED'
-          const pack = await FrameworkPackage.findOne({ _id: runtime.packageId }).select('_id frameworkKey packageKey version discoveryPolicy dependencyLock.snapshotId dependencyLock.snapshotHash dependencyLock.discoveryPolicy dependencyLock.discoveryPolicyHash')
+          const fields = '_id frameworkKey packageKey version discoveryPolicy dependencyLock.snapshotId dependencyLock.snapshotHash dependencyLock.discoveryPolicy dependencyLock.discoveryPolicyHash'
+          const pack = await FrameworkPackage.findOne({ _id: runtime.packageId })
+            .select(wantsPolicy ? fields + ' status dependencyLock.status dependencyLock.discoveryPolicyBindings' : fields)
             .setOptions({ session, ...readBudget() }).lean()
           assertPostLockOperationalMaterial(pack, OPERATIONAL_CAPABILITY_POLICY_BYTES, 'POLICY_CAPACITY_EXCEEDED')
+          if (wantsPolicy) {
+            policyReadiness = await buildPostLockPolicyReadiness({ runtime, pack, pointer, readAt, session, readBudget })
+            checks.policy = policyReadiness.blockedBy[0]?.code === 'POST_LOCK_POLICY_NOT_RECORDED' ? 'NOT_RECORDED' : 'UNAVAILABLE'
+            return { recording: { checks, binding }, policyReadiness }
+          }
           const parsed = discoveryPolicySchema.safeParse(pack?.discoveryPolicy)
           const absent = pack && (pack.discoveryPolicy === undefined || parsed.success && !parsed.data.postLockDiscoveryPolicy)
           checks.policy = absent ? 'NOT_RECORDED' : 'UNAVAILABLE'
@@ -103,7 +114,8 @@ export const readPostLockOperationalCapability = async (args, { readBudget = cre
         }
       }
       readBudget.check()
-      return { checks, binding }
+      if (wantsPolicy) policyReadiness = await buildPostLockPolicyReadiness({ runtime, readAt, session, readBudget })
+      return { recording: { checks, binding }, policyReadiness }
     }, { timeoutMS: readBudget.remainingMS() })
     if (recording.checks.policy === 'VERIFIED') recording.checks.storageIndexes = await readPostLockOperationalIndexes(readBudget)
       ? 'VERIFIED_AS_WRITER' : 'MISMATCH'
@@ -114,12 +126,12 @@ export const readPostLockOperationalCapability = async (args, { readBudget = cre
       POST_LOCK_INDEX_REQUIRED: checks.storageIndexes === 'MISMATCH' }
     const blockedBy = OPERATIONAL_CAPABILITY_BLOCKERS.filter(reason => reasons[reason])
     const result = parsePostLockOperationalCapability({ contractVersion: POST_LOCK_OPERATIONAL_CAPABILITY_VERSION,
-      readAt: new Date().toISOString(), currency: 'AS_READ', recording: { ...recording,
+      readAt: readAt ?? new Date().toISOString(), currency: 'AS_READ', recording: { ...recording,
         eligibility: blockedBy.length ? 'BLOCKED' : 'ELIGIBLE_AS_READ', blockedBy },
       impact: { eligibility: 'ITEM_REQUIRED' }, admission: { eligibility: 'ITEM_REQUIRED' },
       execution: { mode: 'EXPLICIT_SUBMIT_REQUIRED', recheck: 'SERVER_RECHECKS_ON_SUBMIT',
         indexRead: 'OUTSIDE_TRANSACTION_NOT_ATOMIC', submissionMaterial: 'NOT_CHECKED' } })
     readBudget.check()
-    return result
+    return wantsPolicy ? { ...result, contractVersion: POST_LOCK_OPERATIONAL_CAPABILITY_V2, policyReadiness } : result
   } catch (error) { throw normalizePostLockOperationalCapabilityError(error, readBudget) }
 }

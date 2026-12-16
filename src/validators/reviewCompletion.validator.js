@@ -36,6 +36,17 @@ const reviewCompletionScopeSchema = z.object({
   customerId: z.string().regex(/^[a-f0-9]{24}$/i), tenantId: z.string().regex(/^[a-f0-9]{24}$/i),
 }).strict()
 export const validateReviewCompletionScope = createQueryValidator(reviewCompletionScopeSchema)
+const postLockCapabilityVersion = z.enum(['v1', 'v2']).optional()
+const validateVersionedPostLockScope = createQueryValidator(reviewCompletionScopeSchema.extend({
+  capabilityVersion: postLockCapabilityVersion,
+}))
+export const validatePostLockCapabilityScope = (req, res, next) => {
+  if (!postLockCapabilityVersion.safeParse(req.query.capabilityVersion).success) return res.status(400).json({
+    error: { code: 'VALIDATION_FAILED', message: 'Choose a single capabilityVersion of v1 or v2.',
+      details: { capabilityVersion: 'Expected v1 or v2.' }, requestId: req.requestId },
+  })
+  return validateVersionedPostLockScope(req, res, next)
+}
 export const validateReviewCompletionReadQuery = createQueryValidator(reviewCompletionScopeSchema.extend({
   receiptId: z.string().uuid().optional(),
 }))

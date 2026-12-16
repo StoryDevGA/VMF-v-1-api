@@ -1,3 +1,4 @@
+import { fillPostLockPolicyReadinessBudget, makePostLockDiscoveryPolicyV2Fixture } from './fixtures/postLockDiscoveryPolicyV2.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -803,6 +804,96 @@ describe('Framework Package Routes', () => {
     const createdAudit = AuditLog.createLog.mock.calls.map(([entry]) => entry).find((entry) => entry.action === 'FRAMEWORK_PACKAGE_CREATED')
     expect(createdAudit.diff.discoveryPolicy).toEqual(unresolvedPolicy())
     expect(createdAudit.diff).not.toHaveProperty('discoveryPolicySummary')
+  })
+
+
+  test('accepts a v2 draft and prevents validation before its installed catalogue is verified', async () => {
+    const token = await getAccessTokenForUser(makeFakeUser())
+    const policy = makePostLockDiscoveryPolicyV2Fixture()
+    const version = '2.4.1'
+    const packageKey = 'vmf-2-4-1'
+    policy.postLockDiscoveryPolicy.effectiveScope.frameworkKeys = ['VMF']
+    policy.postLockDiscoveryPolicy.effectiveScope.packageKeys = [packageKey]
+    policy.postLockDiscoveryPolicy.effectiveScope.packageVersions = [version]
+    mockFindOneSelect(null)
+    const created = await request.post('/api/v1/super-admin/runtime-control/framework-packages')
+      .set('Authorization', `Bearer ${token}`).send({ frameworkKey: 'VMF', frameworkName: 'VMF', version, packageKey, discoveryPolicy: policy })
+    expect(created.status).toBe(201)
+    expect(created.body.data.discoveryPolicy).toEqual(policy)
+    expect(created.body.data.discoveryPolicySummary.status).toBe('UNRESOLVED')
+
+    const doc = makeFrameworkPackageDoc({ status: 'DRAFT', discoveryPolicy: policy })
+    FrameworkPackage.findById.mockResolvedValue(doc)
+    const refused = await request.patch(`/api/v1/super-admin/runtime-control/framework-packages/${FRAMEWORK_PACKAGE_ID}`)
+      .set('Authorization', `Bearer ${token}`).send({ status: 'VALIDATED' })
+    expect(refused.status).toBe(422)
+    expect(refused.body.error.details['discoveryPolicy.postLockDiscoveryPolicy.references.0'])
+      .toMatch(/installed governing catalogue/)
+    expect(doc.save).not.toHaveBeenCalled()
+  })
+
+  test('authoring rejects a v2 policy one byte over its readiness budget', async () => {
+    const token = await getAccessTokenForUser(makeFakeUser())
+    const discoveryPolicy = fillPostLockPolicyReadinessBudget(makePostLockDiscoveryPolicyV2Fixture(), 1)
+    const result = await request.post('/api/v1/super-admin/runtime-control/framework-packages')
+      .set('Authorization', 'Bearer ' + token)
+      .send({ frameworkKey: 'VMF', frameworkName: 'VMF', version: '2.4.1', packageKey: 'vmf-2-4-1', discoveryPolicy })
+
+    expect(result.status).toBe(422)
+    expect(result.body.error.details['discoveryPolicy.postLockDiscoveryPolicy']).toMatch(/16 KiB/)
+  })
+
+  test.each(['response', 'package read'])('activation rejects an oversized %s without a successful activation or audit', async limit => {
+    const token = await getAccessTokenForUser(makeFakeUser())
+    const { default: Activation } = await import('../models/KnowledgePackActivation.js')
+    const { default: Version } = await import('../models/KnowledgePackVersion.js')
+    const { buildCanonicalJson } = await import('../services/governanceAudit/checksumService.js')
+    const { inspectPostLockDiscoveryPolicy } = await import('../services/postLockDiscoveryPolicyContract.js')
+    const discoveryPolicy = makePostLockDiscoveryPolicyV2Fixture()
+    const frameworkPackage = makeFrameworkPackageDoc({
+      certificationFixture: true, _id: FRAMEWORK_PACKAGE_ID, status: 'VALIDATED',
+    })
+    const { frameworkKey, packageKey, version } = frameworkPackage
+    const rules = discoveryPolicy.postLockDiscoveryPolicy
+    Object.assign(rules.effectiveScope, { frameworkKeys: [frameworkKey], packageKeys: [packageKey], packageVersions: [version] })
+    if (limit === 'response') fillPostLockPolicyReadinessBudget(discoveryPolicy, 1)
+    else {
+      rules.references.push(...Array.from({ length: 25 }, (_, index) => ({
+        mappingKey: String(index), ownerRuntime: 'r', resultType: 'r', resultContractVersion: '1',
+        sourceRef: '\u0000'.repeat(2000), sourceVersion: '1', implementationRef: 'r', implementationVersion: '1',
+      })))
+      expect(inspectPostLockDiscoveryPolicy(discoveryPolicy).issues).toEqual([])
+    }
+    const content = buildCanonicalJson(discoveryPolicy)
+    discoveryPolicy.cataloguePin = {
+      activationId: 'test-activation', versionId: 'test-version',
+      contentHash: 'sha256:' + createHash('sha256').update(content).digest('hex'),
+    }
+    frameworkPackage.discoveryPolicy = discoveryPolicy
+    const activationLookup = jest.spyOn(Activation, 'findOne')
+      .mockImplementation(() => buildSessionQueryChain({ packType: 'VALIDATION_EVIDENCE', packKey: 'test-only' }))
+    const versionLookup = jest.spyOn(Version, 'findOne').mockImplementation(() => buildSessionQueryChain({ content }))
+    const previousHydrate = FrameworkPackage.hydrate
+    try {
+      installCertifiedPackageLookups(frameworkPackage)
+      FrameworkPackage.find.mockReturnValue({ session: jest.fn().mockResolvedValue([]) })
+      UIContract.findOne.mockReturnValue(buildCertifiedUIContractQuery(frameworkPackage))
+
+      const result = await request.post('/api/v1/super-admin/runtime-control/framework-packages/' + FRAMEWORK_PACKAGE_ID + '/activate')
+        .set('Authorization', 'Bearer ' + token)
+      expect(result.status).toBe(422)
+      expect(JSON.stringify(result.body.error.checkpoint)).toContain(limit === 'response' ? '16 KiB' : '512 KiB')
+      expect(activationLookup).not.toHaveBeenCalled()
+      expect(versionLookup).not.toHaveBeenCalled()
+      expect(frameworkPackage.status).toBe('VALIDATED')
+      expect(frameworkPackage.save).not.toHaveBeenCalled()
+      expect(RuntimeActivationSnapshot.create).not.toHaveBeenCalled()
+      expect(AuditLog.createLog.mock.calls.map(([entry]) => entry.action)).not.toContain('FRAMEWORK_PACKAGE_ACTIVATED')
+    } finally {
+      activationLookup.mockRestore()
+      versionLookup.mockRestore()
+      FrameworkPackage.hydrate = previousHydrate
+    }
   })
 
   test('status validation checks persisted policy omitted from PATCH', async () => {
@@ -3939,6 +4030,88 @@ test('POST /api/v1/super-admin/runtime-control/framework-packages returns 422 fo
       auditActions: AuditLog.createLog.mock.calls.map(([payload]) => payload.action),
     }
   }
+
+  test.each(['approved', 'withdrawn', 'unregistered'])('mounted v2 activation checks %s catalogue', async scenario => {
+    const approved = scenario !== 'withdrawn'
+    const { default: Activation } = await import('../models/KnowledgePackActivation.js')
+    const { default: Version } = await import('../models/KnowledgePackVersion.js')
+    const { buildCanonicalJson } = await import('../services/governanceAudit/checksumService.js')
+    const { captureInstalledDiscoveryPolicy, discoveryPolicySnapshot, inspectInstalledDiscoveryPolicy } =
+      await import('../services/discoveryPolicyContract.js')
+    const token = await getAccessTokenForUser(makeFakeUser())
+    const base = makeFrameworkPackageDoc({ _id: FRAMEWORK_PACKAGE_ID, status: 'VALIDATED' })
+    const policy = makePostLockDiscoveryPolicyV2Fixture()
+    const { frameworkKey, packageKey, version } = base
+    Object.assign(policy.postLockDiscoveryPolicy.effectiveScope, {
+      frameworkKeys: [frameworkKey], packageKeys: [packageKey], packageVersions: [version],
+    })
+    if (scenario === 'unregistered') policy.postLockDiscoveryPolicy.references[0].resultContractVersion = 'unknown'
+    const content = buildCanonicalJson(policy)
+    policy.cataloguePin = {
+      activationId: 'ss050-test-only-activation', versionId: 'ss050-test-only-version',
+      contentHash: 'sha256:' + createHash('sha256').update(content).digest('hex'),
+    }
+    const catalogueRow = { packType: 'VALIDATION_EVIDENCE', packKey: 'ss050-test-only' }
+    const activationLookup = jest.spyOn(Activation, 'findOne').mockImplementation(() => buildSessionQueryChain(catalogueRow))
+    const versionLookup = jest.spyOn(Version, 'findOne').mockImplementation(() => buildSessionQueryChain({ content }))
+    const activationFence = jest.spyOn(Activation, 'updateOne').mockResolvedValue({ matchedCount: 1 })
+    const versionFence = jest.spyOn(Version, 'updateOne').mockResolvedValue({ matchedCount: 1 })
+    const previousHydrate = FrameworkPackage.hydrate
+    const path = '/api/v1/super-admin/runtime-control/framework-packages/' + FRAMEWORK_PACKAGE_ID
+    try {
+      base.discoveryPolicy = policy
+      const report = await inspectInstalledDiscoveryPolicy(base)
+      const capture = scenario === 'unregistered' ? {} : captureInstalledDiscoveryPolicy(base, report)
+      const frameworkPackage = makeFrameworkPackageDoc({
+        certificationFixture: true, _id: FRAMEWORK_PACKAGE_ID, status: 'VALIDATED', discoveryPolicy: policy,
+        dependencyLock: { ...base.toObject().dependencyLock, ...discoveryPolicySnapshot(policy), ...capture },
+      })
+      installCertifiedPackageLookups(frameworkPackage)
+      FrameworkPackage.find.mockReturnValue({ session: jest.fn().mockResolvedValue([]) })
+      UIContract.findOne.mockReturnValue(buildCertifiedUIContractQuery(frameworkPackage))
+      if (!approved) versionLookup.mockImplementation(() => buildSessionQueryChain(null))
+
+      const result = await request.post(path + '/activate').set('Authorization', 'Bearer ' + token)
+      expect(activationLookup).toHaveBeenCalledWith(expect.objectContaining({
+        status: 'ACTIVE', scopeType: 'PACKAGE', frameworkKey, packageKey, packageVersion: version, ...policy.cataloguePin,
+      }))
+      expect(versionLookup).toHaveBeenCalledWith(expect.objectContaining({
+        status: { $in: ['VALIDATED', 'ACTIVE'] }, reviewStatus: 'APPROVED', versionId: policy.cataloguePin.versionId,
+      }))
+      const auditActions = AuditLog.createLog.mock.calls.map(([entry]) => entry.action)
+      if (scenario !== 'approved') {
+        expect(result.status).toBe(422)
+        expect(result.body.error.checkpoint).toMatchObject({ status: 'FAIL' })
+        expect(frameworkPackage.status).toBe('VALIDATED')
+        expect(frameworkPackage.save).not.toHaveBeenCalled()
+        expect(RuntimeActivationSnapshot.create).not.toHaveBeenCalled()
+        expect(activationFence).not.toHaveBeenCalled()
+        expect(versionFence).not.toHaveBeenCalled()
+        expect(auditActions).not.toContain('FRAMEWORK_PACKAGE_ACTIVATED')
+        return
+      }
+
+      expect(result.status).toBe(200)
+      expect(activationFence).toHaveBeenCalledWith(expect.objectContaining({ status: 'ACTIVE', ...policy.cataloguePin }),
+        { $inc: { __v: 1 } }, expect.objectContaining({ session: expect.any(Object) }))
+      expect(versionFence).toHaveBeenCalledWith(expect.objectContaining({ reviewStatus: 'APPROVED', content }),
+        { $inc: { __v: 1 } }, expect.objectContaining({ session: expect.any(Object) }))
+      expect(frameworkPackage.status).toBe('ACTIVE')
+      expect(frameworkPackage.save).toHaveBeenCalledWith(expect.objectContaining({ session: expect.any(Object) }))
+      expect(auditActions).toContain('FRAMEWORK_PACKAGE_ACTIVATED')
+      FrameworkPackage.findById.mockResolvedValue(frameworkPackage)
+      const lock = await request.get(path + '/dependency-lock').set('Authorization', 'Bearer ' + token)
+      expect(lock.status).toBe(200)
+      expect(lock.body.data).toMatchObject({ ...discoveryPolicySnapshot(policy), ...capture })
+      expect(result.body.meta.runtimeActivation.activationSnapshot.dependencySnapshotHash).toBe(lock.body.data.snapshotHash)
+    } finally {
+      activationLookup.mockRestore()
+      versionLookup.mockRestore()
+      activationFence.mockRestore()
+      versionFence.mockRestore()
+      FrameworkPackage.hydrate = previousHydrate
+    }
+  })
 
   test('POST /api/v1/super-admin/runtime-control/framework-packages/:packageId/activate activates a validated package and clears the previous default pointer', async () => {
     const token = await getAccessTokenForUser(makeFakeUser())

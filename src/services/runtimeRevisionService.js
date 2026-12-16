@@ -20,9 +20,9 @@ import {
 } from './runtimeStateVersionService.js'
 import { stageRuntimeStateRevisionProvisioning } from './runtimeStateRevisionProvisioningService.js'
 import AuditLog from '../models/AuditLog.js'
-import { withPostLockEvidenceTransaction } from './postLockEvidenceIntakeService.js'
-import { postLockAdmissionError, parsePostLockAdmissionRequest, postLockAdmissionId } from './postLockSuccessorAdmissionContract.js'
-import { assertPostLockRevisionIndexes, readPostLockRevisionAdmissionContext, requirePostLockRevisionAdmissionPolicy,
+import { controlledV2Scope, withPostLockEvidenceTransaction } from './postLockEvidenceIntakeService.js'
+import { postLockAdmissionError, parsePostLockAdmissionRequest, postLockAdmissionId, POST_LOCK_ADMISSION_VERSION_V2 } from './postLockSuccessorAdmissionContract.js'
+import { assertPostLockRevisionIndexes, readPostLockRevisionAdmissionContext, requirePostLockRevisionAdmissionPolicy, verifyControlledV2Successor,
   stagePostLockSuccessorCandidates, createPostLockAdmissionReceipt, fencePostLockAdmission,
   verifyPostLockAdmissionReadback, readPostLockAdmissionReplay } from './postLockSuccessorAdmissionService.js'
 import {
@@ -553,9 +553,9 @@ export const createRuntimeRevision = async ({
   scopes,
   runtimeInstanceId,
   payload,
-} = {}) => {
+} = {}, { readersForScope } = {}) => {
   if (Object.hasOwn(payload || {}, 'postLockAdmission')) return createAdmittedRuntimeRevision({
-    actorUserId, auditRequest, scopes, runtimeInstanceId, payload,
+    actorUserId, auditRequest, scopes, runtimeInstanceId, payload, readersForScope,
   })
   const sourceRuntimeInstance = await resolveQueryValue(RuntimeInstance.findOne(buildRuntimeLookupFilter(runtimeInstanceId)))
 
@@ -616,6 +616,10 @@ export const createRuntimeRevision = async ({
 // Admission helpers only verify, stage and read back its selected material.
 const createAdmittedRuntimeRevision = async args => {
   const request = parsePostLockAdmissionRequest(args.payload.postLockAdmission)
+  if (request.contractVersion === POST_LOCK_ADMISSION_VERSION_V2
+    && (!controlledV2Scope() || typeof args.readersForScope !== 'function')) {
+    throw postLockAdmissionError('POST_LOCK_ADMISSION_POLICY_UNAVAILABLE', 409)
+  }
   await assertPostLockRevisionIndexes()
   const response = (runtimeInstance, receipt, replayed) => ({ runtimeInstance: serializeRuntimeInstance(runtimeInstance),
     admission: { contractVersion: request.contractVersion, admissionId: receipt.admissionId, replayed } })
@@ -629,6 +633,7 @@ const createAdmittedRuntimeRevision = async args => {
       const frameworkPackage = await requirePostLockRevisionAdmissionPolicy(ctx, session)
       const child = buildRevisionRuntimeInstance({ actorUserId: args.actorUserId, frameworkPackage,
         reason: String(args.payload.reason || '').trim(), sourceRuntimeInstance: ctx.sourceRuntimeInstance, now: new Date() })
+      await verifyControlledV2Successor(ctx, child)
       const auditId = new mongoose.Types.ObjectId(), auditSignatureVersion = new AuditLog().signatureVersion
       const plan = stagePostLockSuccessorCandidates({ ctx, child, auditId, auditSignatureVersion, admittedAt: new Date().toISOString() })
       child.framework_state.intelligence_graph = buildRuntimeIntelligenceGraphForFrameworkState({ actorUserId: args.actorUserId,

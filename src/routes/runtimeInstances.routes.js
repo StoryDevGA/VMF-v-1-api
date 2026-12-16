@@ -51,7 +51,7 @@ import { getRuntimeStateSourceSummary, getRuntimeStateEvidenceInventory, getRunt
 import { validateContradictionHistoryQuery } from '../validators/contradictionHistory.validator.js'
 import { validateIntelligenceFindingQuery } from '../validators/intelligenceFinding.validator.js'
 import { validateAcquisitionCancellation, validateAcquisitionRunScope, validateAcquisitionRunParams, validateResearchConfigurationScope, validateResearchConfigurationSave } from '../validators/acquisitionRun.validator.js'
-import { validateReviewCompletionBody, validateReviewCompletionScope, validateReviewCompletionReadQuery, validatePublishedDispositionBody,
+import { validateReviewCompletionBody, validateReviewCompletionScope, validatePostLockCapabilityScope, validateReviewCompletionReadQuery, validatePublishedDispositionBody,
   validateSupplementalFindingBody, validateRuntimeProductAuthorityBody, validateSnapshotRecoveryBody } from '../validators/reviewCompletion.validator.js'
 import { validateGraphNeighbourhoodQuery } from '../validators/graphNeighbourhood.validator.js'
 import { planRuntimeOutcomeRequest, confirmRuntimeOutcomeRequestPlan, retrieveRuntimeOutcomeRequestPlan } from '../controllers/runtimeInstance.controller.js'
@@ -241,7 +241,7 @@ router.get('/:runtimeInstanceId/state/evidence-inventory', validateRuntimeInstan
 router.get('/:runtimeInstanceId/state/discovery-health', validateRuntimeInstanceId, validateReviewCompletionScope, getRuntimeStateDiscoveryHealth)
 router.get('/:runtimeInstanceId/state/lock-basis', validateRuntimeInstanceId, validateReviewCompletionScope, getRuntimeStateLockBasis)
 router.get('/:runtimeInstanceId/post-lock-evidence-capability', validateRuntimeInstanceId,
-  validateReviewCompletionScope, getRuntimePostLockOperationalCapability)
+  validatePostLockCapabilityScope, getRuntimePostLockOperationalCapability)
 router.post('/:runtimeInstanceId/post-lock-evidence', validateRuntimeInstanceId, validateReviewCompletionScope,
   validatePostLockEvidenceSubmission, submitRuntimePostLockEvidence)
 router.get('/:runtimeInstanceId/post-lock-evidence', validateRuntimeInstanceId,
