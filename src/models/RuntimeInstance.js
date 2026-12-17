@@ -443,6 +443,7 @@ const runtimeInstanceSchema = new mongoose.Schema(
       enum: Object.values(RUNTIME_MODES),
       default: RUNTIME_MODES.INTERACTIVE,
     },
+    sectionSpendingPlanHash: { type: String, match: /^[a-f0-9]{64}$/, select: false, immutable: true },
     runtimeCapacitySlot: {
       type: Number,
       min: 1,
@@ -526,6 +527,7 @@ const runtimeInstanceSchema = new mongoose.Schema(
         delete ret._id
         delete ret.__v
         delete ret.lockedEvidenceSnapshot
+        delete ret.sectionSpendingPlanHash
         return ret
       },
     },

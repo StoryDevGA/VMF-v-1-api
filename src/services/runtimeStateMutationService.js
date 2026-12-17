@@ -9,10 +9,11 @@ import { assertSourceEvidenceMetadataPairs, validateSourceCapture, validateEvide
 import { readContradictionReviewBasis, reconcileContradictionReviewBasis } from './contradictionReviewBasis.js'
 import { acceptanceContradictionReviewEpoch, acquisitionContradictionReviewEpoch, preserveDiscoveryEvidenceDecisions } from './discoveryEvidenceContinuityService.js'
 import { assertRetainedWebsiteMaterial, reconcileWebsiteMaterial } from './discoveryWebsiteMaterialService.js'
+import { assertWebsiteInputs } from './singleUseWebsiteGrant.js'
 import { isInboundEmailEvidence, retainedInboundEmailMaterial } from './inboundEmailMaterial.js'
 import { assertPostLockOriginPairs, postLockAdmissionError } from './postLockSuccessorAdmissionContract.js'
 import { assertResolvedControlledReplay, buildResolvedControlledReplay } from './controlledReplayAcquisitionService.js'
-import { lookupAcquisitionRequest, startAcquisitionRun, executeAcquisitionBuild, withAcquisitionTransaction,
+import { lookupAcquisitionRequest, startAcquisitionRun, executeAcquisitionBuild, withAcquisitionTransaction, dispatchWebsiteGrant,
   recordAcquisitionTerminal, readCommittedAcquisition, handleAcquisitionFailure, bindAcquisitionSourceProcessing,
   assertFreshPublicResearchPermission } from './acquisitionRunService.js'
 import crypto from 'node:crypto'
@@ -1260,8 +1261,14 @@ const acquireSubmittedWebsiteSources = async ({
 
   for (const websiteUrl of websiteSources) {
     let result
+    const grant = acquisitionExecution?.websiteGrant
+    if (grant) {
+      if (!originalAcquisitions || preAcquired || websiteSources.length !== 1) throw new Error('Invalid single-use capture plan.')
+      await dispatchWebsiteGrant(acquisitionExecution, websiteUrl)
+    }
     try {
       const acquiredWebsite = preAcquired ? preAcquired.get(websiteUrl) : await acquireWebsiteDiscoveryEvidence({
+        ...(grant ? { exactWebsiteUrl: grant.url } : {}),
         acquisitionProfile,
         acquiredAt: capturedAt,
         websiteUrl,
@@ -1278,6 +1285,7 @@ const acquireSubmittedWebsiteSources = async ({
       }
       acquisitionResults.acquiredSourceCount += 1
     } catch (err) {
+      if (grant) throw err
       result = buildFailedWebsiteSource({
         acquisitionProfile,
         capturedAt,
@@ -1356,6 +1364,13 @@ export const buildDiscoveryEvidencePack = async ({
   customerReportUrl,
   scopes,
 }) => {
+  if (acquisitionExecution?.websiteGrant) {
+    assertWebsiteInputs(acquisitionExecution, inputs)
+    if (runtimeInstance !== acquisitionExecution.runtime || String(actorUserId) !== String(acquisitionExecution.actorUserId)
+      || acquisitionProfile !== 'STANDARD' || controlledContext || customerSuppliedResearch || customerReportUrl
+      || documentSources?.length || !Array.isArray(originalAcquisitions) || originalAcquisitions.length)
+      throw new Error('Invalid single-use capture plan.')
+  }
   if (controlledContext !== undefined) {
     if (retainedInboundEmailMaterial(previousEvidencePack).sources.length) {
       throw buildMutationError({ status: 409, code: 'CONFLICT', reason: 'ACQUISITION_CONTINUITY_BLOCKED',

@@ -41,6 +41,7 @@ import { getRuntimeInstance, assertRuntimePermission } from './runtimeInstanceSe
 import { isRuntimeLocked, isRuntimeLifecycleTruthImmutable } from './runtimeActionPolicyService.js'
 import { requireCanonicalRuntimeStateVersion } from './runtimeStateVersionService.js'
 import { snapshotHash } from '../utils/outcomeEvidenceSnapshot.js'
+import { bindWebsiteGrant, claimWebsiteGrant, assertWebsiteInputs, consumeWebsiteDispatch } from './singleUseWebsiteGrant.js'
 import { assertAcquisitionTerminalProof, assertStoppedRecoveryWitness, STOPPED_WORKER_RECOVERY_REASON,
   ORIGINAL_EXTRACTION_UNCONFIRMED } from './acquisitionReceiptProof.js'
 
@@ -372,7 +373,7 @@ export const assertFreshPublicResearchPermission = async ({ actorUserId, scopes,
 
 // The caller has already performed its actual authorization/entitlement checks.
 // Lookup before resolving defaults or checking current write lifecycle enables honest replay.
-export const lookupAcquisitionRequest = async ({ runtimeInstance, payload = {}, actorUserId, actionKey, auditRequest, controlledContext }) => {
+export const lookupAcquisitionRequest = async ({ runtimeInstance, payload = {}, actorUserId, actionKey, auditRequest, controlledContext, websiteGrant }) => {
   if (controlledContext === undefined) assertControlledReplayNotActivated(payload)
   else {
     const controlled = assertResolvedControlledReplay(controlledContext)
@@ -389,6 +390,7 @@ export const lookupAcquisitionRequest = async ({ runtimeInstance, payload = {}, 
   const context = { runtime: runtimeInstance, scope: scopeFor(runtimeInstance), actorUserId, actionKey, auditRequest,
     requestKey, requestFingerprint: acquisitionRequestFingerprint({ payload, actionKey, actorUserId, controlledContext }),
     runId: randomUUID(), executionAttemptId: randomUUID(), payload, ...(controlledContext ? { controlledContext } : {}) }
+  if (websiteGrant !== undefined) bindWebsiteGrant(context, websiteGrant)
   const existing = await readExact({ ...context.scope, requestKey }, deadline)
   if (existing) {
     if (existing.requestFingerprint !== context.requestFingerprint)
@@ -583,7 +585,10 @@ const assertCurrentControl = async (context, session) => {
     customerId: context.scope.customerId, tenantId: context.scope.tenantId, am02PreviewBinding: { $exists: false } }, { session, maxTimeMS: 2000,
     projection: { stateVersion: 1, updatedAt: 1, status: 1, executionStatus: 1, lockedAt: 1,
       'framework_state.lock': 1, 'framework_state.lifecycle': 1,
-      ...(context.controlledContext || context.publicResearchExecution ? { customerId: 1, tenantId: 1, runtimeInstanceKey: 1, controlledReplayIsolation: 1, revision: 1 } : {}) } })
+      ...(context.controlledContext || context.publicResearchExecution || context.websiteGrant ? { customerId: 1, tenantId: 1, runtimeInstanceKey: 1, controlledReplayIsolation: 1, revision: 1 } : {}) } })
+  if (context.websiteGrant && (row?.runtimeInstanceKey !== context.runtime.runtimeInstanceKey
+    || row?.revision?.revisionNumber !== context.websiteGrant.revisionNumber))
+    fail('ACQUISITION_RUN_STALE', 'The approved revision changed before dispatch.', 409)
   if (!row || requireCanonicalRuntimeStateVersion(row) !== context.basisStateVersion
     || new Date(row.updatedAt).getTime() !== new Date(context.payload.expectedUpdatedAt).getTime())
     fail('ACQUISITION_RUN_STALE', 'The revision changed before acquisition. Refresh its current basis.', 409, context.runId)
@@ -600,7 +605,26 @@ const assertCurrentControl = async (context, session) => {
     if (context.publicResearchExecution.assertActionAvailable) await context.publicResearchExecution.assertActionAvailable()
   }
 }
+// Commit all three fences before the caller touches transport. No retry on an ambiguous result.
+export const dispatchWebsiteGrant = async (context, websiteUrl) => {
+  assertWebsiteInputs(context, context.payload.inputs)
+  await withAcquisitionTransaction(async session => {
+    await assertCurrentControl(context, session)
+    const { runtimeInstanceId, customerId, tenantId } = context.scope
+    const runtime = await RuntimeInstance.collection.updateOne({ _id: runtimeInstanceId, customerId, tenantId,
+      stateVersion: context.basisStateVersion, sectionSpendingPlanHash: { $exists: false } },
+    { $inc: { __v: 1 }, $set: { sectionSpendingPlanHash: context.websiteGrant.planHash } }, { session, maxTimeMS: 2000 })
+    const run = await RuntimeAcquisitionRun.collection.updateOne({ ...identity(context), requestKey: context.requestKey,
+      active: true, status: 'RUNNING', startAuditId: context.row.startAuditId, websiteDispatchedAt: { $exists: false } },
+    { $currentDate: { websiteDispatchedAt: true } }, { session, maxTimeMS: 2000 })
+    if (runtime.modifiedCount !== 1 || run.modifiedCount !== 1)
+      fail('WEBSITE_GRANT_UNAVAILABLE', 'Website dispatch is unavailable. Inspect the original Run.', 409)
+    await consumeWebsiteDispatch(context, websiteUrl, session)
+  }, context)
+}
+
 export const startAcquisitionRun = async (context, inputs) => {
+  if (context.websiteGrant) assertWebsiteInputs(context, inputs)
   const controlled = context.controlledContext ? assertResolvedControlledReplay(context.controlledContext) : undefined
   if (controlled) assertControlledReplayCurrent(controlled, context.runtime, context.payload)
   const combined = context.publicResearchExecution
@@ -669,6 +693,7 @@ export const startAcquisitionRun = async (context, inputs) => {
           || snapshotHash(predecessor.controlledReplayProvenance || null) !== snapshotHash(controlled.descriptor)))
           fail('ACQUISITION_PREDECESSOR_INVALID', 'Research retry requires the exact verified failed, unsaved predecessor and unchanged configuration.', 409, context.runId)
       }
+      if (context.websiteGrant) await claimWebsiteGrant(context, plan, session)
       const audit = await recordedAudit({ context, phase: 'QUEUED', session })
       const row = new RuntimeAcquisitionRun({ ...base, admissionAuditId: audit._id, admissionAuditSignatureVersion: audit.signatureVersion })
       await row.save({ session })

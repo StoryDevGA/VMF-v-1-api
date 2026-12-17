@@ -2496,6 +2496,7 @@ export const acquireWebsiteFixtureEvidence = ({ html, ...options }) => {
   return acquireWebsiteDiscoveryEvidence(options)
 }
 const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
+  exactWebsiteUrl,
   acquisitionProfile,
   acquiredAt,
   websiteUrl,
@@ -2514,6 +2515,10 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
 } = {}) => {
   if (typeof recordSourceCapture !== 'boolean') throw new Error('Website source capture mode must be a boolean.')
   const normalizedUrl = normalizeDiscoveryWebsiteUrl(websiteUrl)
+  if (exactWebsiteUrl !== undefined && (websiteUrl !== exactWebsiteUrl || normalizedUrl !== exactWebsiteUrl
+    || !recordSourceCapture || !retainOriginalBytes || !acquisitionIdentity || fixtureHtml !== undefined)) {
+    throw new Error('Single-use website capture requires the exact approved request.')
+  }
 
   if (typeof globalThis.fetch !== 'function') {
     throw new Error('Website acquisition is not available in this runtime.')
@@ -2525,13 +2530,16 @@ const acquireWebsiteDiscoveryEvidenceWithinDeadline = async ({
       normalizedUrl,
       signal,
       nativeGithubCapture,
-      ...(researchTransport || researchSource ? { maxRedirects: 0 } : {}),
+      ...(researchTransport || researchSource || exactWebsiteUrl !== undefined ? { maxRedirects: 0 } : {}),
     })
   } catch (err) {
     throw new Error(err?.message || 'Website acquisition could not fetch the requested website.')
   }
 
   const finalUrl = response?.url || normalizedUrl
+  if (exactWebsiteUrl !== undefined && (response.redirected || finalUrl !== exactWebsiteUrl || response.status !== 200)) {
+    throw new Error('Single-use website capture did not return the approved page.')
+  }
   assertWebsiteDomainBoundary({ requestedUrl: normalizedUrl, finalUrl })
   if (researchSource !== undefined && finalUrl !== normalizedUrl) {
     throw new Error('Public-source fixtures must not redirect.')

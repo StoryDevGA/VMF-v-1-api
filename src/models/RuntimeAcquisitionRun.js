@@ -52,6 +52,7 @@ const schema = new mongoose.Schema({
   inputs: { type: [inputSchema], required: true, immutable: true },
   status: { type: String, required: true, enum: ['QUEUED', 'RUNNING', ...ACQUISITION_TERMINAL_STATES] },
   active: { type: Boolean, required: true },
+  websiteDispatchedAt: Date,
   createdAt: { type: Date, required: true, immutable: true }, startedAt: Date, completedAt: Date,
   outcomes: { type: [outcomeSchema], default: undefined },
   canonicalSaved: Boolean, outputStateVersion: { type: String, maxlength: 100 },

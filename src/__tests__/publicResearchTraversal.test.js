@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, test } from '@jest/globals'
 import { acquirePublicResearchFixturePages, extractPublicResearchPageLinks } from '../services/publicResearchTraversalService.js'
-import { readAcquiredWebsiteOriginal, ordinaryWebsiteCaptureText } from '../services/discoveryIntelligenceService.js'
+import { acquireWebsiteDiscoveryEvidence, readAcquiredWebsiteOriginal, ordinaryWebsiteCaptureText } from '../services/discoveryIntelligenceService.js'
 import { coverageSources, researchSourceFor } from './fixtures/publicResearchCoverageFixture.js'
 
 const home = coverageSources[0], about = coverageSources[1], third = 'https://coverage.example/team'
@@ -28,6 +28,53 @@ const transport = (pages = {}, handler) => {
   return globalThis.fetch
 }
 const markup = links => home.html.replace('<a href="/about">About this fixture</a>', links)
+
+const singlePage = lifecycle => options({ approvedUrls: [home.url],
+  limits: { ...options().limits, maxPages: 1, maxDepth: 0 }, lifecycle })
+
+test('one approved page keeps its exact original and ignores embedded destinations', async () => {
+  const fetch = transport()
+  const result = await acquirePublicResearchFixturePages(singlePage())
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([home.url])
+  expect(fetch.mock.calls[0][1].redirect).toBe('manual')
+  expect(result.materials).toHaveLength(1)
+  const [material] = result.materials
+  const original = readAcquiredWebsiteOriginal(material)
+  expect(original.bytes).toEqual(Buffer.from(home.html))
+  expect(original.binding.sourceId).toBe(material.source.sourceId)
+  expect(() => readAcquiredWebsiteOriginal(structuredClone(material))).toThrow()
+})
+
+test.each([301, 302, 303, 307, 308, 'lost response'])(
+  'single-page acquisition stops after %s without another dispatch', async status => {
+    const fetch = transport({}, () => {
+      if (status === 'lost response') throw new Error('connection lost after dispatch')
+      return new Response(null, { status, headers: { location: about.url } })
+    })
+    const result = await acquirePublicResearchFixturePages(singlePage())
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([home.url])
+    expect(result.outcome).toBe('UNAVAILABLE')
+    expect(result.byteUsageComplete).toBe(false)
+    expect(result.materials).toHaveLength(0)
+  })
+
+test('competing starts respect a rejected reservation before transport even when completion is uncertain', async () => {
+  // A simulated reservation owner checks callback ordering only. Database atomicity requires separate proof.
+  const fetch = transport()
+  const lifecycle = {
+    reserve: jest.fn().mockRejectedValue(new Error('already claimed')).mockResolvedValueOnce(undefined),
+    capture: jest.fn(acquireWebsiteDiscoveryEvidence),
+    complete: jest.fn().mockRejectedValue(new Error('receipt uncertain')),
+  }
+  const start = () => acquirePublicResearchFixturePages(singlePage(lifecycle))
+  const [first, second] = await Promise.allSettled([start(), start()])
+  expect(first.reason?.message).toBe('receipt uncertain')
+  expect(second.reason?.message).toBe('already claimed')
+  await expect(start()).rejects.toThrow('already claimed')
+  expect(lifecycle.capture).toHaveBeenCalledTimes(1)
+  expect(lifecycle.complete).toHaveBeenCalledTimes(1)
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([home.url])
+})
 
 test('follows the homepage anchor to a distinct original in breadth-first order without cloning retained material', async () => {
   const fetch = transport({ [home.url]: markup('<a href="/about">About</a><a href="/team">Team</a>'),

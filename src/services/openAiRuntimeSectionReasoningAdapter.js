@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { sectionAllowancePolicy } from '../config/sectionAllowancePolicy.js'
+import { beginSectionCharge } from './singleUseSectionAllowance.js'
 
 import logger from '../config/logger.js'
 import { VMF_SECTION_REASONING_CONTRACT_VERSION } from '../constants/runtimeSectionReasoningContract.js'
@@ -518,6 +520,7 @@ const isTransientNetworkError = (error) => error?.name === 'AbortError'
 
 export const createOpenAiRuntimeSectionReasoningAdapter = ({
   apiKey,
+  sectionAllowance,
   fetchImpl = globalThis.fetch,
   maxOutputTokens = 7000,
   maxRetries = 1,
@@ -531,7 +534,9 @@ export const createOpenAiRuntimeSectionReasoningAdapter = ({
     throw new TypeError('VMF section reasoning provider configuration is incomplete.')
   }
   const effort = validateSectionReasoningEffort(text(model), reasoningEffort)
-  const retryCount = Math.max(0, Math.min(1, Number(maxRetries) || 0))
+  const guarded = sectionAllowance !== undefined
+  const planHash = sectionAllowance?.planHash
+  const retryCount = guarded ? 0 : Math.max(0, Math.min(1, Number(maxRetries) || 0))
   const descriptor = {
     providerKey: text(providerKey),
     model: text(model),
@@ -540,8 +545,11 @@ export const createOpenAiRuntimeSectionReasoningAdapter = ({
     ...(effort ? { reasoningEffort: effort } : {}),
   }
 
-  return async ({ providerContext, allowedEvidenceIds = [], reasoningArtefactDeclarations = [] } = {}) => {
+  return async ({ providerContext, spendScope, allowedEvidenceIds = [], reasoningArtefactDeclarations = [] } = {}) => {
     const requestBody = buildRequestBody({ maxOutputTokens, model: descriptor.model, reasoningEffort: effort, providerContext, allowedEvidenceIds, reasoningArtefactDeclarations })
+    if (guarded) requestBody.service_tier = sectionAllowancePolicy.tier
+    const serialized = JSON.stringify(requestBody)
+    const settle = guarded ? await beginSectionCharge({ apiKey, planHash, scope: spendScope, requestBody, serialized }) : null
     const startedAt = Date.now()
     let response
     let body
@@ -552,7 +560,8 @@ export const createOpenAiRuntimeSectionReasoningAdapter = ({
         response = await fetchImpl(OPENAI_RESPONSES_URL, {
           method: 'POST',
           headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify(requestBody),
+          body: serialized,
+          ...(guarded ? { redirect: 'error' } : {}),
           signal: controller.signal,
         })
         if (response.ok) {
@@ -583,6 +592,7 @@ export const createOpenAiRuntimeSectionReasoningAdapter = ({
     if (!response?.ok) throw createProviderError('PROVIDER_TRANSIENT_FAILURE')
 
     if (byteLength(body) > MAX_PROVIDER_RESPONSE_BYTES) throw createProviderError('PROVIDER_RESPONSE_TOO_LARGE')
+    if (settle) await settle(response, body)
     let parsed
     try {
       parsed = JSON.parse(extractResponseText(body))

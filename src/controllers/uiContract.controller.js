@@ -731,6 +731,10 @@ export const cloneUIContractRecord = async (req, res, next) => {
   }
 }
 
+const staleContract = (res, req) => sendConflict(res, req,
+  'This UI Contract has changed. Copy your edits and reload before saving.',
+  { reason: 'UI_CONTRACT_STALE' })
+
 const applyUIContractUpdate = async (req, res, next, payload, auditAction) => {
   try {
     const uiContract = await findUIContractById(req.params.uiContractId)
@@ -758,6 +762,11 @@ const applyUIContractUpdate = async (req, res, next, payload, auditAction) => {
     const frameworkDetails = await validateFrameworkKeys(nextFrameworkKeys)
     if (Object.keys(frameworkDetails).length > 0) {
       return sendValidationFailed(res, req, frameworkDetails)
+    }
+
+    if (req.method === 'PATCH' && (!uiContract.updatedAt ||
+        payload.expectedUpdatedAt !== uiContract.updatedAt.toISOString())) {
+      return staleContract(res, req)
     }
 
     const nextSourcePackageKey = payload.sourcePackageKey ?? uiContract.sourcePackageKey
@@ -822,7 +831,16 @@ const applyUIContractUpdate = async (req, res, next, payload, auditAction) => {
 
     uiContract.updatedBy = req.context?.userId || req.userId
     uiContract.markResolved()
-    await uiContract.save()
+    // Mongoose includes document.$where in the same update as the validated changes.
+    const baseline = uiContract.updatedAt
+    uiContract.$where = { updatedAt: baseline ?? null, isLocked: { $ne: true }, isProtected: { $ne: true } }
+    uiContract.updatedAt = new Date(Math.max(Date.now(), (baseline?.getTime() ?? 0) + 1))
+    try {
+      await uiContract.save({ timestamps: false })
+    } catch (error) {
+      if (['DocumentNotFoundError', 'VersionError'].includes(error.name)) return staleContract(res, req)
+      throw error
+    }
     await uiContract.populate([
       { path: 'createdBy', select: 'name email' },
       { path: 'updatedBy', select: 'name email' },

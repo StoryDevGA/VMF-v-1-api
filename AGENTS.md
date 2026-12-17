@@ -7,6 +7,15 @@
 3. Touch only what you must. Clean up only your own mess.
 4. Define success criteria. Loop until verified.
 
+## Mandatory release hygiene review
+
+Apply this to every code review and handover, including uncommitted work. Report each check as PASS, FAIL or UNVERIFIED with evidence. An unresolved material finding blocks release clearance. Never infer clearance from a green test suite.
+
+1. Reconcile both repositories against HEAD, including staged, unstaged, untracked, renamed and deleted files. Inspect ignored inputs, public directories, build scripts, deployment configuration and copy rules. Classify temporary tools, logs, local data, generated files, backups and unexplained names. Require functional names and a maintained caller. Identify inherited items separately. Never delete by filename alone.
+2. Inspect new and changed code, Help, configuration and fixtures for credentials, personal paths or names, emails, endpoints, tenant or revision identifiers, fixed dates, environment labels, provider identifiers, prices, budgets and limits. Redact sensitive results. Distinguish contractual constants from deployment settings. Require a named authoritative configuration source, validation and safe failure for changeable values.
+3. Verify the actual deliverable in isolation. For client changes inspect the production asset graph and bundled content with mock opt-in set and an adverse inherited NODE_ENV, including fixture identifiers and private text. For API changes reconcile image or host inputs against intended runtime files, including hidden and ignored paths. State which checks used a built artifact and which used only source rules. Keep diagnostics and raw evidence outside repositories. Never deploy to prove cleanliness.
+4. Add repeatable negative tests for discovered gaps. Record commands, reviewed source identity, artifact inventory, unresolved exceptions and owners. Independently recheck after corrections. Include a distinct release hygiene verdict and limitations in the review and Human Comprehension Plan.
+
 ## Repository Housekeeping
 
 - The API logger writes to the console. Keep captured server output, test logs, browser captures and temporary diagnostic tools outside this repository, under C:\Dev\StoryLineOS\VMF-Evidence\<workstream>\<dated-run>\. Do not redirect them into the API root, logs/, tmp/ or .tmp/.

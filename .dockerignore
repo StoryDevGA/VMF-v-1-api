@@ -3,10 +3,27 @@
 !package.json
 !package-lock.json
 !src/
-!src/**
+src/**
+!src/**/*.js
+!src/**/*.json
+!src/runtime-contracts/ve02/VE02_EvidenceAssessmentResult_v1.0.md
+!src/runtime-contracts/ve02/VE02_Grading_Aggregation_Direction_v1.0_StorylineOS.md
+src/help/**
+!src/help/framework-package-editor.md
+!src/help/ui-contract-editor.md
+!src/help/discovery-evidence-readiness.md
 
 # Keep these exclusions after the source inclusion rules.
 src/**/__tests__/
+src/**/testFixtures/
+src/**/tmp/
+src/**/temp/
+src/**/.*
+src/**/*.tmp.*
+src/**/*.bak.*
+src/**/*.local.*
+src/**/*.test.json
+src/**/*.spec.json
 src/**/*.test.js
 src/**/*.spec.js
 src/**/node_modules/

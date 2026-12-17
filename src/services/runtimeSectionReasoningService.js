@@ -1,4 +1,5 @@
-import { buildRuntimeSectionReasoningProviderRuntime } from '../config/runtimeSectionReasoningProvider.js'
+import { resolveSectionProvider } from '../config/runtimeSectionReasoningProvider.js'
+import { sectionSpendScope } from './singleUseSectionAllowance.js'
 import {
   buildEnrichedGeneratedSection,
   getAcceptedDiscoveryEvidenceObjects,
@@ -256,6 +257,8 @@ export const prepareRuntimeSectionEvidenceQualificationContext = (args = {}) => 
 }
 
 const buildPackageReasonedGeneratedSection = async ({
+  actorUserId,
+  runtimeInstance,
   frameworkPackage,
   generatedAt,
   input,
@@ -265,12 +268,13 @@ const buildPackageReasonedGeneratedSection = async ({
   declarations,
   preparedContext,
 } = {}) => {
-  const runtime = providerRuntime || buildRuntimeSectionReasoningProviderRuntime()
+  const runtime = await resolveSectionProvider(runtimeInstance, providerRuntime)
   if (runtime?.status?.configured !== true || typeof runtime.providerAdapter !== 'function') {
     throw providerConfigurationError(runtime?.status)
   }
   const { base, coverage, admittedEvidenceIds: evidenceIds, evidenceQualifications, evidenceQualificationHash, evidence } = preparedContext
   const providerResult = await runtime.providerAdapter({
+    spendScope: sectionSpendScope(runtimeInstance, actorUserId),
     providerContext: {
       evidenceQualifications,
       evidence,
@@ -443,7 +447,7 @@ export const buildReasonedGeneratedSection = async ({
     : []
   if (supportAssets.length === 0) throw providerConfigurationError({ reason: 'RUNTIME_SUPPORT_ASSETS_MISSING' })
   const { coverage, evidenceQualifications, evidenceQualificationHash } = preparedContext
-  const runtime = providerRuntime || buildRuntimeSectionReasoningProviderRuntime()
+  const runtime = await resolveSectionProvider(runtimeInstance, providerRuntime)
   if (runtime?.status?.configured !== true || typeof runtime.providerAdapter !== 'function') {
     throw providerConfigurationError(runtime?.status)
   }
@@ -472,6 +476,7 @@ export const buildReasonedGeneratedSection = async ({
     reasoningCoverage: coverage,
   }
   const providerResult = await runtime.providerAdapter({
+    spendScope: sectionSpendScope(runtimeInstance, actorUserId),
     providerContext,
     allowedEvidenceIds: coverage.evidence.map((item) => item.evidenceObjectId),
   })

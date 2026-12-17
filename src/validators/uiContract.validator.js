@@ -239,6 +239,7 @@ const createUIContractSchema = z.object({
 })
 
 const updateUIContractSchema = z.object({
+  expectedUpdatedAt: z.string().datetime().optional(),
   uiContractKey: governedMetadataFieldSchema('uiContractKey'),
   name: z.string().trim().min(1, 'Name is required.').max(160).optional(),
   description: z.string().trim().max(800).optional(),
@@ -258,7 +259,7 @@ const updateUIContractSchema = z.object({
   isProtected: z.boolean().optional(),
   ...governedMetadataFieldsSchema,
 }).refine(
-  (value) => Object.keys(value).length > 0,
+  (value) => Object.keys(value).some(key => key !== 'expectedUpdatedAt'),
   { message: 'At least one updatable field is required.', path: ['name'] },
 )
 

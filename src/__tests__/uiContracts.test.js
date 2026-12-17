@@ -115,6 +115,7 @@ const getAccessTokenForUser = async (user) => {
 const makeUIContractDoc = (overrides = {}) => {
   const uiContract = new UIContract({
     _id: UI_CONTRACT_ID,
+    updatedAt: new Date('2026-04-29T08:00:00.000Z'),
     uiContractKey: 'vmf-ui-contract-v1',
     name: 'VMF UI Contract',
     description: 'Presentation contract for VMF.',
@@ -708,6 +709,46 @@ describe('UI Contract Routes', () => {
     expect(res.body.data.sections[0].isCustom).toBe(true)
   })
 
+  test('Mongoose sends the version and lock guards with the same write and rejects zero matches', async () => {
+    const token = await getAccessTokenForUser(makeFakeUser())
+    const doc = UIContract.hydrate(makeUIContractDoc().toObject())
+    doc.save = originalUIContractSave
+    UIContract.findById.mockResolvedValue(doc)
+    const write = jest.spyOn(UIContract.collection, 'updateOne').mockResolvedValue({ matchedCount: 0 })
+    const baseline = doc.updatedAt.toISOString()
+    try {
+      const res = await request.patch('/api/v1/super-admin/runtime-control/ui-contracts/' + UI_CONTRACT_ID)
+        .set('Authorization', 'Bearer ' + token).send({ expectedUpdatedAt: baseline, name: 'Concurrent edit' })
+      expect(write).toHaveBeenCalledTimes(1)
+      const [filter, update] = write.mock.calls[0]
+      expect(filter).toMatchObject({
+        _id: doc._id, updatedAt: new Date(baseline), isLocked: { $ne: true }, isProtected: { $ne: true },
+      })
+      expect(update.$set.name).toBe('Concurrent edit')
+      expect(update.$set.updatedAt.getTime()).toBeGreaterThan(Date.parse(baseline))
+      expect(res.status).toBe(409)
+      expect(res.body.error.details.reason).toBe('UI_CONTRACT_STALE')
+    } finally {
+      write.mockRestore()
+    }
+  })
+
+  test.each([undefined, '2026-04-29T07:00:00.000Z', '2026-04-29T08:00:00.000Z'])(
+    'rejects missing, stale or concurrently replaced contract %s', async expectedUpdatedAt => {
+      const token = await getAccessTokenForUser(makeFakeUser())
+      const doc = makeUIContractDoc()
+      UIContract.findById.mockResolvedValue(doc)
+      doc.save.mockRejectedValue(Object.assign(new Error('Replaced'), { name: 'DocumentNotFoundError' }))
+      const res = await request.patch('/api/v1/super-admin/runtime-control/ui-contracts/' + UI_CONTRACT_ID)
+        .set('Authorization', 'Bearer ' + token).send({ expectedUpdatedAt, name: 'Stale' })
+      expect(res.status).toBe(409)
+      expect(res.body.error.details.reason).toBe('UI_CONTRACT_STALE')
+      if (expectedUpdatedAt === '2026-04-29T08:00:00.000Z') {
+        expect(doc.$where.updatedAt).toEqual(new Date(expectedUpdatedAt))
+        expect(doc.save).toHaveBeenCalledTimes(1)
+      } else expect(doc.save).not.toHaveBeenCalled()
+    })
+
   test('PATCH /api/v1/super-admin/runtime-control/ui-contracts/:uiContractId keeps omitted fields unchanged', async () => {
     const token = await getAccessTokenForUser(makeFakeUser())
     const previousResolvedAt = '2026-04-29T08:00:00.000Z'
@@ -722,6 +763,7 @@ describe('UI Contract Routes', () => {
       .patch(`/api/v1/super-admin/runtime-control/ui-contracts/${UI_CONTRACT_ID}`)
       .set('Authorization', `Bearer ${token}`)
       .send({
+        expectedUpdatedAt: previousResolvedAt,
         name: 'Updated VMF UI Contract',
       })
 
